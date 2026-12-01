@@ -49,11 +49,24 @@ def health_ready_admin_readiness(
         self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
         return True
     try:
-        lifecycle = owner.kernel.lifecycle.current().state
         at_rest = None if owner.at_rest is None else owner.at_rest.request_health()
-        at_rest_ready = not bool(
-            at_rest is not None and at_rest.get("enforced") and not at_rest.get("ready")
-        )
+        if at_rest is not None and at_rest.get("enforced") and not at_rest.get("ready"):
+            # Readiness is polled even when the data mount has disappeared.
+            # Reading SQLite or probing writable storage here is unsafe.
+            degraded: dict[str, Any] = {
+                "status": "degraded",
+                "service": "noyra",
+                "reason_code": (
+                    "integrity_boot_recovery_review_required"
+                    if owner.boot_recovery_review_required
+                    else "at_rest_unavailable"
+                ),
+            }
+            if detailed:
+                degraded["at_rest"] = {"mode": "required", "enforced": True, "ready": False}
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, degraded)
+            return True
+        lifecycle = owner.kernel.lifecycle.current().state
         quarantine = owner.quarantine_checker
         integrity_ready = not bool(quarantine()) if callable(quarantine) else True
         integrity_summary, integrity_watchdog = _integrity_health(owner)
@@ -70,7 +83,6 @@ def health_ready_admin_readiness(
         ready = (
             storage_runtime_ready
             and (owner.settings.storage_profile != "recovery_capable" or storage_backup_ready)
-            and at_rest_ready
             and integrity_ready
             and checker_healthy
             and cloud_ready
@@ -176,7 +188,6 @@ def health_ready_admin_readiness(
                         and not storage_backup_ready,
                         storage.backup_reason_code or "backup_unavailable",
                     ),
-                    (not at_rest_ready, "at_rest_unavailable"),
                     (not integrity_ready, "integrity_quarantine"),
                     (not checker_healthy, "integrity_checker_unhealthy"),
                     (not cloud_ready, "cloud_archive_unavailable"),

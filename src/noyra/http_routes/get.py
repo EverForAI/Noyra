@@ -117,8 +117,16 @@ def dispatch(self: RequestHandler, owner: NoyraHTTPServer) -> None:
         if health.health_ready_admin_readiness(self, owner, parsed):
             return
     if parsed.path == "/health":
-        if health.health_cached(self, owner):
-            return
+        if not self._at_rest_available():
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                self._health_projection(
+                    {"status": "degraded", "service": "noyra", "reason_code": "at_rest_unavailable"}
+                ),
+            )
+        elif not health.health_cached(self, owner):
+            health.health_status(self, owner)
+        return
     if parsed.path.startswith("/api/v1/"):
         self.path = self.path.replace("/api/v1/", "/api/", 1)
         parsed = urlsplit(self.path)
@@ -153,17 +161,10 @@ def dispatch(self: RequestHandler, owner: NoyraHTTPServer) -> None:
     if parsed.path.startswith("/api/admin/migration/tasks/"):
         if read_migration.admin_migration_tasks_item(self, owner, parsed):
             return
-    if (
-        parsed.path != "/health"
-        and parsed.path.startswith("/api/")
-        and (not self._at_rest_available())
-    ):
+    if parsed.path.startswith("/api/") and not self._at_rest_available():
         self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "at_rest_boundary_unavailable"})
         return
-    if parsed.path == "/health":
-        if health.health_status(self, owner):
-            return
-    elif parsed.path.startswith("/api/public/"):
+    if parsed.path.startswith("/api/public/"):
         if read_public.public_item(self, owner, parsed):
             return
     elif parsed.path == "/api/admin/sleep-recovery":

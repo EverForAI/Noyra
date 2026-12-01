@@ -282,6 +282,8 @@ def test_wechat_challenge_already_checks_storage_before_secrets_and_recovers(
 
 
 def test_static_assets_and_degraded_health_remain_available(site: Site) -> None:
+    # Prime the legacy health cache before removing the storage proof.
+    assert site.request("/health")[0] == 200
     site.boundary.ready = False
     for path in (
         "/",
@@ -296,20 +298,29 @@ def test_static_assets_and_degraded_health_remain_available(site: Site) -> None:
         assert status == 200, (path, body)
     assert site.request("/favicon.ico")[0] == 204
     assert site.request("/admin/session")[0] == 200
-    status, _headers, body = site.request("/health")
-    assert status == 503 and json.loads(body)["status"] == "degraded"
-    assert PRIVATE_REASON.encode() not in body
-    for path in ("/health/ready", "/api/admin/readiness", "/api/v1/admin/readiness"):
-        status, _headers, body = site.request(path, operator=True)
+    with (
+        patch.object(site.owner.kernel.database, "_connect") as connect,
+        patch.object(site.owner, "_current_storage") as storage,
+    ):
+        status, _headers, body = site.request("/health")
         assert status == 503
-        payload = json.loads(body)
-        assert payload["status"] == "degraded"
-        assert payload["reason_code"] == "at_rest_unavailable"
-        assert PRIVATE_REASON.encode() not in body
-    assert site.request("/api/admin/readiness")[0] == 401
+        assert json.loads(body) == {"status": "degraded", "service": "noyra"}
+        for path in ("/health", "/health/ready", "/api/admin/readiness", "/api/v1/admin/readiness"):
+            status, _headers, body = site.request(path, operator=True)
+            assert status == 503
+            payload = json.loads(body)
+            assert payload["status"] == "degraded"
+            assert payload["reason_code"] == "at_rest_unavailable"
+            assert PRIVATE_REASON.encode() not in body
+        assert site.request("/api/admin/readiness")[0] == 401
+        connect.assert_not_called()
+        storage.assert_not_called()
     for path in ("/api/state", "/api/v1/public/overview"):
         status, _headers, body = site.request(path)
         assert status == 503 and json.loads(body) == {"error": "at_rest_boundary_unavailable"}
+    site.boundary.ready = True
+    assert site.request("/health")[0] == 200
+    assert site.request("/health/ready")[0] == 200
 
 
 @pytest.mark.parametrize("mode", ["absent", "development", "required-ready"])
