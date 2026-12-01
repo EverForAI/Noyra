@@ -454,7 +454,7 @@ $volume = Get-BitLockerVolume -MountPoint $drive
             if result.returncode != 0:
                 raise OSError(result.stderr.strip() or "BitLocker command failed")
             payload = json.loads(result.stdout)
-        except (OSError, ValueError, json.JSONDecodeError) as error:
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             return VolumeEncryptionStatus(
                 False, "bitlocker", f"probe unavailable: {type(error).__name__}"
             )
@@ -2225,6 +2225,9 @@ foreach ($item in $targets) {{
     }} catch {{
       $sid = $entry.IdentityReference.Value
     }}
+    # OWNER RIGHTS (used by Python for mode 0700) applies to the item's
+    # actual owner. Apply the same trusted-principal checks to that owner.
+    if ($sid -eq 'S-1-3-4') {{ $sid = $owner }}
     if ($allowed -notcontains $sid) {{
       [pscustomobject]@{{Ready=$false; Detail='access granted to another principal'}} |
         ConvertTo-Json -Compress

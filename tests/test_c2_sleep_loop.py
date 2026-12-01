@@ -3,12 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta, tzinfo
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import SecretStr
 
-from noyra.autonomy import AutonomyLoop, LoopConfig
+from noyra.autonomy import AutonomyLoop, LoopConfig, TickResult
 from noyra.cognition import CognitionSettings, SleepReflectionCognition
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.admission import OperationInvalidated
@@ -61,6 +61,8 @@ async def test_transient_storage_block_rechecks_earlier_than_healthy_cadence(
     assert blocked.action == block_reason
     assert blocked.next_interval_seconds == expected_interval
 
+    if block_reason == "at_rest_boundary_unavailable":
+        assert loop.health()["last_successful_tick_at"] is None
     if block_reason == "storage_pressure":
         # Once the maintenance preflight succeeds, the original configured
         # interval resumes instead of retaining a stale pressure retry cadence.
@@ -80,6 +82,24 @@ async def test_transient_storage_block_never_slows_a_faster_configured_cadence(
         active_hook=AsyncMock(return_value="storage_pressure"),
     )
     assert (await loop.tick()).next_interval_seconds == 30
+
+
+@pytest.mark.asyncio
+async def test_boundary_retry_ignores_a_due_integrity_wakeup(kernel: SubjectKernel) -> None:
+    stop_event = asyncio.Event()
+
+    async def deny_boundary() -> TickResult:
+        stop_event.set()
+        return TickResult("unknown", "at_rest_boundary_unavailable", None, 60)
+
+    pre_tick = AsyncMock()
+    next_wakeup = Mock(return_value=0.0)
+    loop = AutonomyLoop(
+        kernel, boundary_hook=deny_boundary, pre_tick_hook=pre_tick, next_wakeup_hook=next_wakeup
+    )
+    await loop.run_forever(stop_event)
+    pre_tick.assert_not_awaited()
+    next_wakeup.assert_not_called()
 
 
 @pytest.mark.asyncio

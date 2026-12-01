@@ -43,6 +43,7 @@ class AutonomyLoop:
         config: LoopConfig | None = None,
         active_hook: ActiveHook | None = None,
         reflection_hook: ReflectionHook | None = None,
+        boundary_hook: PreTickHook | None = None,
         pre_tick_hook: PreTickHook | None = None,
         next_wakeup_hook: NextWakeupHook | None = None,
         clock: WallClock = _utc_datetime,
@@ -51,6 +52,7 @@ class AutonomyLoop:
         self.config = config or LoopConfig()
         self.active_hook = active_hook
         self.reflection_hook = reflection_hook
+        self.boundary_hook = boundary_hook
         self.pre_tick_hook = pre_tick_hook
         self.next_wakeup_hook = next_wakeup_hook
         self.events = EventStore(kernel.database)
@@ -74,6 +76,12 @@ class AutonomyLoop:
 
     async def tick(self) -> TickResult:
         async with self._tick_lock:
+            # The boundary check must precede the watchdog, sleep reconciliation,
+            # and tick bookkeeping, which can all access the subject database.
+            if self.boundary_hook is not None:
+                blocked = await self.boundary_hook()
+                if blocked is not None:
+                    return blocked
             if self.pre_tick_hook is not None:
                 remaining = self.integrity_watchdog.remaining()
                 if remaining > 0:
@@ -111,6 +119,8 @@ class AutonomyLoop:
                 if not isinstance(error, IntegrityError):
                     self._finish_failed_sleep()
                 raise
+            if result.action == "at_rest_boundary_unavailable":
+                return result
             self._finish_failed_sleep()
             if (
                 result.lifecycle in {"winding_down", "reflective_sleep", "deep_sleep", "waking"}
@@ -174,7 +184,9 @@ class AutonomyLoop:
             # cognition cadence is intentionally much longer.
             next_interval = min(next_interval, TRANSIENT_BLOCK_RECHECK_SECONDS)
         return TickResult(
-            self.kernel.lifecycle.current().state,
+            lifecycle
+            if hook_result == "at_rest_boundary_unavailable"
+            else self.kernel.lifecycle.current().state,
             hook_result or "heartbeat",
             None,
             next_interval,
@@ -274,11 +286,12 @@ class AutonomyLoop:
 
     async def run_forever(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
-            watchdog_deferred = False
+            fixed_retry = False
             try:
                 result = await self.tick()
                 interval = result.next_interval_seconds
-                watchdog_deferred = result.action in {
+                fixed_retry = result.action in {
+                    "at_rest_boundary_unavailable",
                     "integrity_check_backoff",
                     "integrity_check_deferred",
                 }
@@ -298,7 +311,7 @@ class AutonomyLoop:
                 saturation = max(0, math.ceil(math.log2(maximum / base)))
                 exponent = min(max(0, failures - 1), saturation)
                 interval = min(maximum, base * 2**exponent)
-            if self.next_wakeup_hook is not None and not watchdog_deferred:
+            if self.next_wakeup_hook is not None and not fixed_retry:
                 next_wakeup = self.next_wakeup_hook()
                 if next_wakeup is not None:
                     interval = min(interval, max(0.1, next_wakeup))

@@ -2032,6 +2032,7 @@ class NoyraService:
             ),
             active_hook=self._active_tick,
             reflection_hook=self._sleep_reflection,
+            boundary_hook=self._check_autonomy_boundary,
             pre_tick_hook=self._integrity_pre_tick,
             next_wakeup_hook=self.integrity.seconds_until_due,
         )
@@ -2802,6 +2803,26 @@ class NoyraService:
                         break
                 self._thread_workers.discard(worker)
 
+    async def _check_autonomy_boundary(self) -> TickResult | None:
+        if not self.at_rest.required:
+            return None
+        try:
+            await self._tracked_to_thread(self.at_rest.require_ready)
+        except (AtRestError, OSError):
+            reason = "at_rest_boundary_unavailable"
+            state = self._transient_block_state(reason)
+            self.http.autonomy_block_state = state
+            # Reading even the lifecycle would cross the unverified boundary.
+            return TickResult("unknown", reason, None, state["next_recheck_interval_seconds"])
+        previous_block = self.http.autonomy_block_state
+        if (
+            previous_block is not None
+            and previous_block.get("reason_code") == "at_rest_boundary_unavailable"
+        ):
+            self.http.autonomy_block_state = None
+            self.http.runtime_observer.invalidate()
+        return None
+
     async def _active_tick(self) -> str | None:
         if self._integrity_stop.is_set():
             return "shutdown_pending"
@@ -2831,6 +2852,13 @@ class NoyraService:
             else:
                 await self._tracked_to_thread(self._run_retention_if_due)
             return "storage_pressure" if not storage.cognition_allowed else None
+        # Integrity work may have awaited a filesystem scan. Revalidate before
+        # dispatching migration or active maintenance and provider work.
+        blocked = await self._check_autonomy_boundary()
+        if blocked is not None:
+            return blocked.action
+        if self._integrity_stop.is_set():
+            return "shutdown_pending"
         migration_runtime = getattr(self.http, "migration_runtime", None)
         if migration_runtime is not None:
             try:
@@ -2844,16 +2872,6 @@ class NoyraService:
         except OperationInvalidated:
             return "shutdown_pending"
         try:
-            at_rest = getattr(self, "at_rest", None)
-            if at_rest is not None and at_rest.required:
-                try:
-                    at_rest.require_ready()
-                except AtRestError:
-                    lease.assert_current()
-                    self.http.autonomy_block_state = self._transient_block_state(
-                        "at_rest_boundary_unavailable"
-                    )
-                    return "at_rest_boundary_unavailable"
             with bind_lease(lease):
                 storage = await self._tracked_to_thread(
                     self.storage_lifecycle.maintain,

@@ -782,11 +782,20 @@ test("transient storage blockers explain their automatic recheck without implyin
   assert.ok(!capacity.join(" ").includes("自动重检间隔"));
 });
 
-test("encrypted-storage denial replaces stale healthy observations without inventing a recheck", async () => {
-  const { sandbox, nodes } = observationContext({request: async () => {
-    throw Object.assign(new Error("at_rest_boundary_unavailable"), {
-      status: 503, code: "at_rest_boundary_unavailable",
-    });
+test("encrypted-storage denial replaces stale observations and the next healthy read clears it", async () => {
+  let degraded = true;
+  const { sandbox, nodes } = observationContext({request: async (path) => {
+    if (degraded) {
+      throw Object.assign(new Error("at_rest_boundary_unavailable"), {
+        status: 503, code: "at_rest_boundary_unavailable",
+      });
+    }
+    if (path === "/api/admin/runtime-summary") return {
+      format: "noyra-runtime-observation/v1", database_observation: "ok",
+      cognition: {enabled:true}, autonomy: {status:"running",reason_code:"running",blockers:[]},
+      attention: {},
+    };
+    throw Object.assign(new Error("Other reads unavailable"), {status:503});
   }});
   sandbox.$("#overview-observation").innerHTML = "Healthy fixture";
   await sandbox.loadOverview();
@@ -795,6 +804,10 @@ test("encrypted-storage denial replaces stale healthy observations without inven
   assert.match(message, /重检间隔暂不可读取/);
   assert.doesNotMatch(message, /Healthy fixture|自动重检间隔约/);
   assert.equal(nodes.get("#overview-attention").innerHTML.match(/data-priority="blocker"/g)?.length, 1);
+  degraded = false;
+  await sandbox.loadOverview();
+  assert.match(nodes.get("#overview-observation").innerHTML, /自主循环近期有完成记录/);
+  assert.doesNotMatch(nodes.get("#overview-attention").innerHTML, /加密存储|重检间隔/);
 });
 
 test("planned sleep stays informational while concrete autonomy blockers alert", () => {
