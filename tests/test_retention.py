@@ -16,12 +16,26 @@ from noyra.core.retention import (
     RetentionPolicyConflict,
     RetentionSettings,
     retention_registry_diagnostics,
+    retention_retry_delay_seconds,
     validate_retention_run_row,
 )
 from noyra.core.types import content_hash
 from noyra.model.ledger import ModelLedger
 from noyra.research.provider import SearchProviderStore
 from noyra.research.types import SearchProviderInput
+
+
+def test_retention_retry_delay_is_exponential_and_bounded() -> None:
+    assert [retention_retry_delay_seconds(count) for count in range(1, 6)] == [
+        60,
+        120,
+        240,
+        480,
+        900,
+    ]
+    assert retention_retry_delay_seconds(100_000) == 900
+    with pytest.raises(ValueError, match="positive integer"):
+        retention_retry_delay_seconds(0)
 
 
 def test_settings_defaults_and_bounds() -> None:
@@ -496,15 +510,23 @@ def test_retention_failure_is_persisted_for_diagnostics(tmp_path: Any) -> None:
     subject = "Noyra-retention-failure"
     IdentityStore(db).ensure(subject, content_hash({"subject": subject}))
     manager = RetentionManager(db)
+    now = datetime.now(UTC).replace(microsecond=0)
 
     with patch.object(manager, "_delete_table", side_effect=RuntimeError("locked")):
-        result = manager.run_batch(subject)
+        result = manager.run_batch(subject, now=now, allow_compaction=False)
+        repeated = manager.run_batch(subject, now=now, allow_compaction=False)
 
     assert result["failed_reason"] == "RuntimeError"
+    assert result["failure_count"] == 1
+    assert result["retry_at"] == (now + timedelta(seconds=60)).isoformat()
+    assert repeated["failed_reason"] == "RuntimeError"
+    assert repeated["failure_count"] == 2
+    assert repeated["retry_at"] == (now + timedelta(seconds=120)).isoformat()
     latest = manager.latest(subject)
     assert latest is not None
     assert latest["failed_reason"] == "RuntimeError"
     assert latest["failure_stage"] == "delete"
+    assert latest["retry_at"] == repeated["retry_at"]
 
 
 def test_retention_resumes_from_previous_keyset_cursor(tmp_path: Any) -> Any:

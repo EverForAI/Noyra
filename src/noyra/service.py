@@ -67,7 +67,7 @@ from noyra.core.private_sources import WITHDRAWN_PARTICIPANT_INVITATION
 from noyra.core.provider_health import ProviderHealthStore
 from noyra.core.redaction import redact_secrets
 from noyra.core.release_assurance import upgrade_channel, wallet_automation_opted_in
-from noyra.core.retention import RetentionManager, RetentionSettings
+from noyra.core.retention import RetentionManager, RetentionSettings, retention_retry_delay_seconds
 from noyra.core.runtime import SubjectKernel
 from noyra.core.runtime_export import RuntimeLogExporter
 from noyra.core.runtime_observation import RuntimeObserver
@@ -2038,6 +2038,8 @@ class NoyraService:
         self._boot_recovery_pending = False
         self._boot_recovery_restart_required = False
         self._last_retention_run_at: datetime | None = None
+        self._retention_retry_after: datetime | None = None
+        self._retention_failure_count = 0
         self._construction_complete = True
 
     def _http_quarantine_active(self) -> bool:
@@ -2972,20 +2974,59 @@ class NoyraService:
         interval = timedelta(
             seconds=manager.effective_settings(self.kernel.subject_id).interval_seconds
         )
-        if self._last_retention_run_at is not None and now - self._last_retention_run_at < interval:
+        retry_after = getattr(self, "_retention_retry_after", None)
+        if retry_after is not None:
+            if now < retry_after:
+                return
+        elif (
+            self._last_retention_run_at is not None and now - self._last_retention_run_at < interval
+        ):
             return
-        self._last_retention_run_at = now
         try:
             result = manager.run_batch(
                 self.kernel.subject_id, now=now, allow_compaction=allow_compaction
             )
-            LOGGER.info(
-                "retention batch completed: deleted=%s sqlite_space=%s",
-                result.get("deleted_by_table", {}),
-                result.get("sqlite_space", {}),
-            )
         except Exception as error:
-            LOGGER.warning("retention batch deferred: %s", type(error).__name__)
+            failures = min(getattr(self, "_retention_failure_count", 0) + 1, 5)
+            delay = retention_retry_delay_seconds(failures)
+            self._retention_failure_count = failures
+            self._retention_retry_after = now + timedelta(seconds=delay)
+            LOGGER.warning(
+                "retention batch deferred: %s; retry scheduled in %s seconds",
+                type(error).__name__,
+                delay,
+            )
+            return
+
+        failed_reason = result.get("failed_reason")
+        if failed_reason:
+            failures = max(1, int(result.get("failure_count") or 0))
+            self._retention_failure_count = failures
+            retry_value = result.get("retry_at")
+            try:
+                retry_after = datetime.fromisoformat(str(retry_value))
+                if retry_after.tzinfo is None:
+                    retry_after = retry_after.replace(tzinfo=UTC)
+                self._retention_retry_after = retry_after.astimezone(UTC)
+            except (TypeError, ValueError):
+                delay = retention_retry_delay_seconds(failures)
+                self._retention_retry_after = now + timedelta(seconds=delay)
+            LOGGER.warning(
+                "retention batch partially deferred: stage=%s error=%s retry_at=%s",
+                result.get("failure_stage") or "unknown",
+                str(failed_reason)[:128],
+                self._retention_retry_after.isoformat(timespec="seconds"),
+            )
+            return
+
+        self._last_retention_run_at = now
+        self._retention_failure_count = 0
+        self._retention_retry_after = None
+        LOGGER.info(
+            "retention batch completed: deleted=%s sqlite_space=%s",
+            result.get("deleted_by_table", {}),
+            result.get("sqlite_space", {}),
+        )
 
     def _advance_autonomous_reward_workflows(self, subject_id: str, *, limit: int = 4) -> int:
         """Create and, when explicitly enabled, publish bounded help bounties.

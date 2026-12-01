@@ -10,6 +10,7 @@ import threading
 import unittest
 import zipfile
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self, cast
@@ -293,6 +294,75 @@ class StorageLifecycleTestCase(unittest.TestCase):
         self.assertEqual(asyncio.run(service._active_tick()), "storage_pressure")
         self.assertEqual(order, ["maintain:True", "cloud:False", "reassess"])
         self.assertEqual(service._thread_workers, set())
+
+    def test_retention_failure_uses_bounded_retry_without_advancing_success_cadence(
+        self: Self,
+    ) -> None:
+        calls: list[int] = []
+        now = datetime.now(UTC)
+
+        class Retention:
+            def effective_settings(self: Self, subject_id: str) -> SimpleNamespace:
+                del subject_id
+                return SimpleNamespace(interval_seconds=86_400)
+
+            def run_batch(
+                self: Self, subject_id: str, *, now: datetime, allow_compaction: bool
+            ) -> dict[str, Any]:
+                del subject_id, allow_compaction
+                calls.append(1)
+                if len(calls) == 1:
+                    raise RuntimeError("transient retention interruption")
+                if len(calls) == 2:
+                    return {
+                        "failed_reason": "RuntimeError",
+                        "failure_stage": "delete",
+                        "failure_count": 2,
+                        "retry_at": (now + timedelta(seconds=120)).isoformat(),
+                    }
+                return {
+                    "failed_reason": None,
+                    "failure_stage": None,
+                    "failure_count": 0,
+                    "retry_at": None,
+                    "deleted_by_table": {"provider_health_buckets": 3},
+                    "sqlite_space": {},
+                }
+
+        service = object.__new__(NoyraService)
+        service.http = SimpleNamespace(retention=Retention())
+        service.kernel = SimpleNamespace(subject_id="Noyra-retention-retry")
+        service._last_retention_run_at = None
+        service._retention_retry_after = None
+        service._retention_failure_count = 0
+
+        service._run_retention_if_due()
+        assert len(calls) == 1
+        assert service._last_retention_run_at is None
+        assert service._retention_failure_count == 1
+        assert service._retention_retry_after is not None
+        assert 59 <= (service._retention_retry_after - now).total_seconds() <= 61
+
+        service._run_retention_if_due()
+        assert len(calls) == 1, "repeated failures must respect the bounded retry delay"
+
+        service._retention_retry_after = datetime.now(UTC) - timedelta(seconds=1)
+        service._run_retention_if_due()
+        assert len(calls) == 2
+        assert service._last_retention_run_at is None
+        assert service._retention_failure_count == 2
+        assert service._retention_retry_after is not None
+        assert service._retention_retry_after > datetime.now(UTC) + timedelta(seconds=100)
+
+        service._retention_retry_after = datetime.now(UTC) - timedelta(seconds=1)
+        service._run_retention_if_due()
+        assert len(calls) == 3
+        assert service._last_retention_run_at is not None
+        assert service._retention_failure_count == 0
+        assert service._retention_retry_after is None
+
+        service._run_retention_if_due()
+        assert len(calls) == 3, "a successful run must retain the configured daily cadence"
 
     def test_warning_clears_cache_and_compacts_snapshots(self: Self) -> None:
         with tempfile.TemporaryDirectory() as directory:
