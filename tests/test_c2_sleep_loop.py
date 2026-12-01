@@ -40,6 +40,49 @@ from test_c2_sleep_recovery import kernel as kernel
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("block_reason", "expected_interval"),
+    [
+        ("storage_pressure", 60.0),
+        ("at_rest_boundary_unavailable", 60.0),
+        ("evidence_capacity_reached", 3_600.0),
+    ],
+)
+async def test_transient_storage_block_rechecks_earlier_than_healthy_cadence(
+    kernel: SubjectKernel, block_reason: str, expected_interval: float
+) -> None:
+    loop = AutonomyLoop(
+        kernel,
+        config=LoopConfig(active_interval_seconds=3_600),
+        active_hook=AsyncMock(return_value=block_reason),
+    )
+
+    blocked = await loop.tick()
+    assert blocked.action == block_reason
+    assert blocked.next_interval_seconds == expected_interval
+
+    if block_reason == "storage_pressure":
+        # Once the maintenance preflight succeeds, the original configured
+        # interval resumes instead of retaining a stale pressure retry cadence.
+        loop.active_hook = AsyncMock(return_value=None)
+        recovered = await loop.tick()
+        assert recovered.action == "heartbeat"
+        assert recovered.next_interval_seconds == 3_600
+
+
+@pytest.mark.asyncio
+async def test_transient_storage_block_never_slows_a_faster_configured_cadence(
+    kernel: SubjectKernel,
+) -> None:
+    loop = AutonomyLoop(
+        kernel,
+        config=LoopConfig(active_interval_seconds=30),
+        active_hook=AsyncMock(return_value="storage_pressure"),
+    )
+    assert (await loop.tick()).next_interval_seconds == 30
+
+
+@pytest.mark.asyncio
 async def test_no_reflection_hook_does_not_stop_an_already_reflected_sleep(
     kernel: SubjectKernel,
 ) -> None:
