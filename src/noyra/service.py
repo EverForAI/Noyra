@@ -32,7 +32,12 @@ from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 
 from pydantic import SecretStr
 
-from noyra.autonomy import AutonomyLoop, LoopConfig, TickResult
+from noyra.autonomy import (
+    TRANSIENT_BLOCK_RECHECK_SECONDS,
+    AutonomyLoop,
+    LoopConfig,
+    TickResult,
+)
 from noyra.capability import CapabilityStore
 from noyra.cognition import (
     CognitionCycle,
@@ -2844,6 +2849,10 @@ class NoyraService:
                 try:
                     at_rest.require_ready()
                 except AtRestError:
+                    lease.assert_current()
+                    self.http.autonomy_block_state = self._transient_block_state(
+                        "at_rest_boundary_unavailable"
+                    )
                     return "at_rest_boundary_unavailable"
             with bind_lease(lease):
                 storage = await self._tracked_to_thread(
@@ -2883,8 +2892,7 @@ class NoyraService:
             lease.assert_current()
             if not storage.cognition_allowed:
                 self.http.autonomy_block_state = {
-                    "reason_code": "storage_pressure",
-                    "observed_at": utc_now(),
+                    **self._transient_block_state("storage_pressure"),
                     "free_bytes": storage.usage.free_bytes,
                     "over_quota": list(storage.over_quota),
                 }
@@ -2963,6 +2971,16 @@ class NoyraService:
             return "shutdown_pending"
         finally:
             self.kernel.admission.finish(lease)
+
+    def _transient_block_state(self, reason_code: str) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        return {
+            "reason_code": reason_code,
+            "observed_at": now.isoformat(timespec="milliseconds"),
+            "next_recheck_interval_seconds": min(
+                self.settings.active_interval_seconds, TRANSIENT_BLOCK_RECHECK_SECONDS
+            ),
+        }
 
     def _run_retention_if_due(self, *, allow_compaction: bool = True) -> None:
         """Prune derived aggregates at a low frequency without blocking cognition."""

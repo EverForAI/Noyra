@@ -755,6 +755,48 @@ test("autonomy progress explanation keeps planned sleep distinct from blockers",
   }
 });
 
+test("transient storage blockers explain their automatic recheck without implying capacity auto-clears", () => {
+  const { sandbox } = observationContext();
+  const pressure = sandbox.runtimeExplanation({
+    database_observation:"ok",
+    autonomy:{reason_code:"storage_pressure",next_recheck_interval_seconds:60},
+    loop:{reason_code:"recent_success"},
+  });
+  assert.ok(pressure.join(" ").includes("自动重检间隔约 60 秒"));
+
+  const encrypted = sandbox.runtimeExplanation({
+    database_observation:"ok",
+    autonomy:{reason_code:"at_rest_boundary_unavailable",next_recheck_interval_seconds:30},
+    loop:{reason_code:"recent_success"},
+  });
+  assert.ok(encrypted.join(" ").includes("加密数据卷暂未就绪"));
+  assert.ok(encrypted.join(" ").includes("自动重检间隔约 30 秒"));
+
+  const capacity = sandbox.runtimeExplanation({
+    database_observation:"ok",
+    autonomy:{reason_code:"evidence_capacity",next_recheck_interval_seconds:60},
+    loop:{reason_code:"recent_success"},
+  });
+  assert.ok(capacity.join(" ").includes("需要人工处理"));
+  assert.ok(capacity.join(" ").includes("不会自动清理"));
+  assert.ok(!capacity.join(" ").includes("自动重检间隔"));
+});
+
+test("encrypted-storage denial replaces stale healthy observations without inventing a recheck", async () => {
+  const { sandbox, nodes } = observationContext({request: async () => {
+    throw Object.assign(new Error("at_rest_boundary_unavailable"), {
+      status: 503, code: "at_rest_boundary_unavailable",
+    });
+  }});
+  sandbox.$("#overview-observation").innerHTML = "Healthy fixture";
+  await sandbox.loadOverview();
+  const message = nodes.get("#overview-observation").innerHTML;
+  assert.match(message, /加密存储未就绪/);
+  assert.match(message, /重检间隔暂不可读取/);
+  assert.doesNotMatch(message, /Healthy fixture|自动重检间隔约/);
+  assert.equal(nodes.get("#overview-attention").innerHTML.match(/data-priority="blocker"/g)?.length, 1);
+});
+
 test("planned sleep stays informational while concrete autonomy blockers alert", () => {
   const { sandbox, nodes } = observationContext();
   sandbox.renderOverviewAttention({

@@ -295,6 +295,21 @@ class StorageLifecycleTestCase(unittest.TestCase):
         self.assertEqual(order, ["maintain:True", "cloud:False", "reassess"])
         self.assertEqual(service._thread_workers, set())
 
+    def test_transient_block_state_reports_the_scheduler_recheck_interval(self: Self) -> None:
+        service = object.__new__(NoyraService)
+        service.settings = SimpleNamespace(active_interval_seconds=300)
+
+        paused = service._transient_block_state("at_rest_boundary_unavailable")
+        assert paused["reason_code"] == "at_rest_boundary_unavailable"
+        assert paused["next_recheck_interval_seconds"] == 60
+        assert paused["observed_at"]
+
+        service.settings.active_interval_seconds = 30
+        assert (
+            service._transient_block_state("storage_pressure")["next_recheck_interval_seconds"]
+            == 30
+        )
+
     def test_retention_failure_uses_bounded_retry_without_advancing_success_cadence(
         self: Self,
     ) -> None:

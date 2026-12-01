@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field
 
+TRANSIENT_BLOCK_RECHECK_SECONDS = 60.0
+
 
 class LoopConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)

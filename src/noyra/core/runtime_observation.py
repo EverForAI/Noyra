@@ -136,12 +136,20 @@ def autonomy_progress_observation(
     observed_block = None
     if isinstance(block_state, dict):
         blocked_at = _timestamp(block_state.get("observed_at"))
+        block_reason = block_state.get("reason_code")
+        max_age = (
+            180.0
+            if block_reason in ("storage_pressure", "at_rest_boundary_unavailable")
+            else max(stale_after, 180.0)
+        )
         if blocked_at is not None and timedelta(0) <= now - blocked_at <= timedelta(
-            seconds=max(stale_after, 180.0)
+            seconds=max_age
         ):
-            observed_block = block_state.get("reason_code")
+            observed_block = block_reason
     if disk_pressure or observed_block == "storage_pressure":
         blockers.append("storage_pressure")
+    if observed_block == "at_rest_boundary_unavailable":
+        blockers.append("at_rest_boundary_unavailable")
     if capacity_blocks_cognition or observed_block == "evidence_capacity":
         blockers.append("evidence_capacity")
 
@@ -180,6 +188,8 @@ def autonomy_progress_observation(
         reason = "starting"
     elif not admission_accepting:
         reason = "admission_closed"
+    elif observed_block == "at_rest_boundary_unavailable":
+        reason = "at_rest_boundary_unavailable"
     elif observed_block == "evidence_capacity":
         reason = "evidence_capacity"
     elif observed_block == "storage_pressure" or disk_pressure:
@@ -228,6 +238,21 @@ def autonomy_progress_observation(
     elif loop.get("reason_code") == "insufficient_evidence":
         reason = "starting" if loop.get("last_successful_tick_at") is None else "unknown"
 
+    recheck_interval = None
+    if (
+        reason in {"storage_pressure", "at_rest_boundary_unavailable"}
+        and reason == observed_block
+        and block_state is not None
+        and loop.get("reason_code") not in {"cooling_down", "recovering"}
+    ):
+        interval = block_state.get("next_recheck_interval_seconds")
+        if (
+            isinstance(interval, (int, float))
+            and not isinstance(interval, bool)
+            and (1 <= interval <= 86_400)
+        ):
+            recheck_interval = float(interval)
+
     return {
         "status": {
             "running": "running",
@@ -237,6 +262,7 @@ def autonomy_progress_observation(
             "loop_cooldown": "waiting",
             "loop_recovering": "recovering",
             "storage_pressure": "blocked",
+            "at_rest_boundary_unavailable": "blocked",
             "evidence_capacity": "blocked",
             "safety_quarantine": "blocked",
             "migration_fenced": "blocked",
@@ -259,6 +285,7 @@ def autonomy_progress_observation(
         "last_successful_tick_at": loop.get("last_successful_tick_at"),
         "last_success_age_seconds": loop.get("last_success_age_seconds"),
         "next_action_at": next_action_at,
+        "next_recheck_interval_seconds": recheck_interval,
         "blockers": list(dict.fromkeys(blockers)),
         "evidence_capacity": {
             "available": capacity_available,

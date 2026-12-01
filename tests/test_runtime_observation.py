@@ -15,6 +15,7 @@ import pytest
 from pydantic import SecretStr
 
 from noyra.core import Database, IdentityStore, SubjectKernel
+from noyra.core.at_rest import AtRestError
 from noyra.core.database import CURRENT_SCHEMA_VERSION
 from noyra.core.runtime_observation import (
     ATTEMPT_LIMIT,
@@ -240,6 +241,80 @@ def test_autonomy_progress_distinguishes_planned_waits_from_blockers(
 
 
 @pytest.mark.parametrize(
+    ("reason_code", "interval"),
+    [
+        ("storage_pressure", 60.0),
+        ("at_rest_boundary_unavailable", 30.0),
+    ],
+)
+def test_transient_block_exposes_recheck_interval_without_claiming_resolution(
+    reason_code: str, interval: float
+) -> None:
+    observation = {
+        "database_observation": "ok",
+        "lifecycle": "active",
+        "cognition": {"enabled": True},
+        "loop": {"reason_code": "recent_success", "last_successful_tick_at": NOW.isoformat()},
+        "sleep": {"available": False},
+        "evidence_capacity": {"available": True, "blocked": False},
+        "resources": {"data_free_bytes": 10_000_000_000},
+    }
+    result = autonomy_progress_observation(
+        observation,
+        now=NOW,
+        minimum_free_bytes=500_000_000,
+        block_state={
+            "reason_code": reason_code,
+            "observed_at": NOW.isoformat(),
+            "next_recheck_interval_seconds": interval,
+        },
+    )
+    assert result["reason_code"] == reason_code
+    assert result["status"] == "blocked"
+    assert result["next_recheck_interval_seconds"] == interval
+    assert reason_code in result["blockers"]
+    assert result["next_action_at"] is None
+
+    quarantined = autonomy_progress_observation(
+        observation,
+        now=NOW,
+        minimum_free_bytes=500_000_000,
+        safety_quarantined=True,
+        block_state={
+            "reason_code": reason_code,
+            "observed_at": NOW.isoformat(),
+            "next_recheck_interval_seconds": interval,
+        },
+    )
+    assert quarantined["reason_code"] == "safety_quarantine"
+    assert quarantined["next_recheck_interval_seconds"] is None
+
+
+def test_invalid_transient_block_recheck_interval_is_not_exposed() -> None:
+    observation = {
+        "database_observation": "ok",
+        "lifecycle": "active",
+        "cognition": {"enabled": True},
+        "loop": {"reason_code": "recent_success"},
+        "sleep": {"available": False},
+        "evidence_capacity": {"available": True, "blocked": False},
+        "resources": {"data_free_bytes": 10_000_000_000},
+    }
+    result = autonomy_progress_observation(
+        observation,
+        now=NOW,
+        minimum_free_bytes=500_000_000,
+        block_state={
+            "reason_code": "storage_pressure",
+            "observed_at": NOW.isoformat(),
+            "next_recheck_interval_seconds": float("inf"),
+        },
+    )
+    assert result["reason_code"] == "storage_pressure"
+    assert result["next_recheck_interval_seconds"] is None
+
+
+@pytest.mark.parametrize(
     "observed_at",
     [
         NOW - timedelta(seconds=181),
@@ -270,12 +345,14 @@ def test_expired_or_future_storage_block_signal_is_not_carried_forward(
         block_state={
             "reason_code": "storage_pressure",
             "observed_at": observed_at.isoformat(),
+            "next_recheck_interval_seconds": 60,
         },
-        stale_after=180,
+        stale_after=86_400,
     )
 
     assert result["reason_code"] == "running"
     assert "storage_pressure" not in result["blockers"]
+    assert result["next_recheck_interval_seconds"] is None
 
 
 def test_autonomy_progress_keeps_sleep_admission_closed_and_reports_migration_fence() -> None:
@@ -564,6 +641,9 @@ def test_unavailable_resource_values_are_not_reported_as_healthy_zero(tmp_path: 
 
 
 def test_summary_authentication_and_no_expensive_or_external_probes(tmp_path: Path) -> None:
+    def blocked_volume() -> None:
+        raise AtRestError("synthetic volume guard")
+
     kernel = SubjectKernel(tmp_path / "noyra.sqlite3", "observation-http", content_hash("observe"))
     settings = ServiceSettings(
         data_dir=tmp_path,
@@ -596,6 +676,7 @@ def test_summary_authentication_and_no_expensive_or_external_probes(tmp_path: Pa
             "observed_at": datetime.now(UTC).isoformat(),
             "free_bytes": 1,
             "over_quota": [],
+            "next_recheck_interval_seconds": 30,
         }
         with (
             patch.object(server, "diagnostics", side_effect=AssertionError("heavy diagnostics")),
@@ -609,6 +690,7 @@ def test_summary_authentication_and_no_expensive_or_external_probes(tmp_path: Pa
         assert body["autonomy"]["status"] == "blocked"
         assert body["autonomy"]["reason_code"] == "storage_pressure"
         assert body["autonomy"]["blockers"] == ["storage_pressure"]
+        assert body["autonomy"]["next_recheck_interval_seconds"] == 30
         assert "observation-operator-token-long-enough" not in json.dumps(body)
         with (
             patch.object(server, "cognition_is_enabled", return_value=True),
@@ -622,6 +704,22 @@ def test_summary_authentication_and_no_expensive_or_external_probes(tmp_path: Pa
             Request(url.replace("/api/v1/", "/api/"), headers=headers), timeout=5
         ) as alias:
             assert json.load(alias)["format"] == body["format"]
+        with (
+            patch.object(
+                server,
+                "at_rest",
+                SimpleNamespace(required=True, require_ready=blocked_volume),
+            ),
+            patch.object(
+                server.runtime_observer, "snapshot", side_effect=AssertionError("guard bypassed")
+            ) as snapshot,
+            pytest.raises(HTTPError) as blocked,
+        ):
+            urlopen(Request(url, headers=headers), timeout=5)
+        with blocked.value as response:
+            assert response.code == 503
+            assert json.load(response) == {"error": "at_rest_boundary_unavailable"}
+        snapshot.assert_not_called()
         server.runtime_observer._lock.acquire()
         try:
             with pytest.raises(HTTPError) as busy:

@@ -18,10 +18,9 @@ from noyra.sleep.errors import (
 )
 
 from .sleep_recovery import failures, record_failure
-from .types import LoopConfig, TickResult
+from .types import TRANSIENT_BLOCK_RECHECK_SECONDS, LoopConfig, TickResult
 
 _TRANSIENT_ACTIVE_BLOCKS = frozenset({"at_rest_boundary_unavailable", "storage_pressure"})
-_TRANSIENT_BLOCK_RECHECK_SECONDS = 60.0
 
 ActiveHook = Callable[[], Awaitable[str | None]]
 ReflectionHook = Callable[[SleepRunRecord], Awaitable[SleepReflectionPlan]]
@@ -173,7 +172,7 @@ class AutonomyLoop:
             # volume may become ready without a process restart. Recheck these
             # external conditions promptly even when the configured healthy
             # cognition cadence is intentionally much longer.
-            next_interval = min(next_interval, _TRANSIENT_BLOCK_RECHECK_SECONDS)
+            next_interval = min(next_interval, TRANSIENT_BLOCK_RECHECK_SECONDS)
         return TickResult(
             self.kernel.lifecycle.current().state,
             hook_result or "heartbeat",
