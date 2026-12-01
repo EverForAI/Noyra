@@ -362,14 +362,28 @@ class RuntimeObserver:
         self._lock = threading.Lock()
         self._cached: dict[str, Any] | None = None
         self._cached_at = 0.0
+        self._revision = object()
+        self._cached_revision: object | None = None
+
+    def invalidate(self) -> None:
+        # The scheduler must not wait for a reader to finish collecting.
+        self._revision = object()
 
     def snapshot(self, *, cognition_enabled: bool, interval_seconds: float) -> dict[str, Any]:
         if not self._lock.acquire(timeout=0.05):
             raise ObservationBusy("runtime_observation_busy")
         try:
-            if self._cached is None or time.monotonic() - self._cached_at >= CACHE_SECONDS:
+            # Capture the revision before collection so an invalidation during
+            # collection still forces the next reader to take a fresh sample.
+            revision = self._revision
+            if (
+                self._cached is None
+                or self._cached_revision is not revision
+                or time.monotonic() - self._cached_at >= CACHE_SECONDS
+            ):
                 self._cached = self._collect(cognition_enabled, interval_seconds)
                 self._cached_at = time.monotonic()
+                self._cached_revision = revision
             result = copy.deepcopy(self._cached)
             result["cache_age_seconds"] = round(time.monotonic() - self._cached_at, 3)
             return result

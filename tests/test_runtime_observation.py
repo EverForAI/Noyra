@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
@@ -14,7 +15,8 @@ from urllib.request import Request, urlopen
 import pytest
 from pydantic import SecretStr
 
-from noyra.core import Database, IdentityStore, SubjectKernel
+from noyra.cognition import CognitionCycle, CognitionSettings
+from noyra.core import Database, EventStore, IdentityStore, SubjectKernel
 from noyra.core.at_rest import AtRestError
 from noyra.core.database import CURRENT_SCHEMA_VERSION
 from noyra.core.runtime_observation import (
@@ -28,8 +30,9 @@ from noyra.core.runtime_observation import (
 )
 from noyra.core.schema.migrations import MIGRATIONS
 from noyra.core.types import content_hash
+from noyra.model import BudgetLimits, FakeProvider, ModelGateway, ModelUsage, ProviderResponse
 from noyra.model.ledger import ModelLedger
-from noyra.service import NoyraHTTPServer, ServiceSettings
+from noyra.service import NoyraHTTPServer, NoyraService, ServiceSettings
 from noyra.sleep import FatigueInputs, FatigueTracker, SleepEngine, SleepReflectionPlan
 
 NOW = datetime(2026, 10, 22, tzinfo=UTC)
@@ -601,6 +604,31 @@ def test_cache_coalesces_and_does_not_expose_mutable_shared_results(tmp_path: Pa
     assert third["cognition"]["enabled"] is False
 
 
+def test_cache_invalidation_during_collection_refreshes_the_next_sample(tmp_path: Path) -> None:
+    observer = RuntimeObserver(tmp_path / "noyra.sqlite3", tmp_path, "subject")
+
+    def in_flight_sample(*_args: Any) -> dict[str, Any]:
+        observer.invalidate()
+        return {"sample": "in_flight"}
+
+    with (
+        patch("noyra.core.runtime_observation.CACHE_SECONDS", 300),
+        patch.object(observer, "_collect", side_effect=in_flight_sample) as collect,
+    ):
+        assert (
+            observer.snapshot(cognition_enabled=True, interval_seconds=30)["sample"] == "in_flight"
+        )
+        collect.side_effect = None
+        collect.return_value = {"sample": "refreshed"}
+        assert (
+            observer.snapshot(cognition_enabled=True, interval_seconds=30)["sample"] == "refreshed"
+        )
+        assert (
+            observer.snapshot(cognition_enabled=True, interval_seconds=30)["sample"] == "refreshed"
+        )
+        assert collect.call_count == 2
+
+
 def test_busy_observation_fails_with_bounded_wait(tmp_path: Path) -> None:
     observer = RuntimeObserver(tmp_path / "missing.sqlite3", tmp_path, "subject")
     observer._lock.acquire()
@@ -611,6 +639,121 @@ def test_busy_observation_fails_with_bounded_wait(tmp_path: Path) -> None:
         assert time.monotonic() - begin < 1
     finally:
         observer._lock.release()
+
+
+@pytest.mark.asyncio
+async def test_storage_recovery_resumes_cognition_and_refreshes_admin_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "fixture-only-storage-recovery-operator"
+    settings = ServiceSettings(
+        data_dir=tmp_path,
+        backup_root=tmp_path / "backups",
+        subject_id="storage-recovery-observation",
+        genesis_hash=content_hash("storage-recovery-observation"),
+        port=0,
+        operator_token=SecretStr(token),
+        active_interval_seconds=300,
+        integrity_mode="off",
+    )
+    service = NoyraService(settings)
+    try:
+        service.boot()
+        event = EventStore(service.kernel.database).append(
+            service.kernel.subject_id, "experience", "self", {"question": "Consider the evidence"}
+        )
+        provider = FakeProvider(
+            [
+                ProviderResponse(
+                    json.dumps(
+                        {
+                            "disposition": "reflect",
+                            "summary": "Review an existing observation.",
+                            "insight": "I can reconsider an observation when conditions change.",
+                            "next_question": None,
+                            "source_event_ids": [event.event_id],
+                            "source_memory_ids": [],
+                            "source_belief_ids": [],
+                            "source_goal_ids": [],
+                            "source_relationship_ids": [],
+                            "goal_candidate": None,
+                        }
+                    ),
+                    ModelUsage(100, 80),
+                )
+            ]
+        )
+        service.cognition = CognitionCycle(
+            service.kernel,
+            ModelGateway(
+                provider,
+                ModelLedger(service.kernel.database),
+                model="fixture-model",
+                limits=BudgetLimits(20, 500_000, 100_000, 5_000_000),
+            ),
+            CognitionSettings(
+                enabled=True, autonomous_expression_enabled=False, web_read_public_by_default=False
+            ),
+        )
+        service.http.start()
+        request = Request(
+            f"http://127.0.0.1:{service.http.address[1]}/api/v1/admin/runtime-summary",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        def summary() -> dict[str, Any]:
+            with urlopen(request, timeout=5) as response:
+                result: dict[str, Any] = json.load(response)
+            return result
+
+        real_disk_usage = shutil.disk_usage
+        healthy_usage = real_disk_usage(tmp_path)
+        free_bytes = settings.minimum_free_storage_bytes - 1
+
+        def disk_usage(path: Any) -> Any:
+            if Path(path) == tmp_path:
+                return healthy_usage._replace(free=free_bytes)
+            return real_disk_usage(path)
+
+        monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+        # The recovery assertions must exercise invalidation, even on a slow runner.
+        monkeypatch.setattr("noyra.core.runtime_observation.CACHE_SECONDS", 300)
+        blocked = await service.loop.tick()
+        assert (blocked.lifecycle, blocked.action, blocked.next_interval_seconds) == (
+            "active",
+            "storage_pressure",
+            60,
+        )
+        assert not provider.requests
+        before = summary()
+        assert before["autonomy"]["reason_code"] == "storage_pressure"
+        assert before["autonomy"]["next_recheck_interval_seconds"] == 60
+        assert before["resources"]["data_free_bytes"] == free_bytes
+
+        free_bytes = settings.minimum_free_storage_bytes * 4
+        # A recovered probe alone must not clear the loop's block before the next tick.
+        assert summary()["autonomy"]["reason_code"] == "storage_pressure"
+        recovered = await service.loop.tick()
+        assert (recovered.lifecycle, recovered.action, recovered.next_interval_seconds) == (
+            "active",
+            "intrinsic_thought_reflect",
+            300,
+        )
+        assert len(provider.requests) == 1
+        assert service.cognition.intrinsic_thought.verify_integrity()["thought_episodes"] == 1
+        assert service.http.autonomy_block_state is None
+
+        after = summary()
+        assert "storage_pressure" not in after["autonomy"]["blockers"]
+        assert after["autonomy"]["next_recheck_interval_seconds"] is None
+        assert after["resources"]["data_free_bytes"] == free_bytes
+        assert summary()["observed_at"] == after["observed_at"]
+    finally:
+        try:
+            if service.cognition is not None:
+                await service.cognition.aclose()
+        finally:
+            service.close()
 
 
 def test_missing_locked_and_query_limited_databases_are_unknown_not_zero(tmp_path: Path) -> None:

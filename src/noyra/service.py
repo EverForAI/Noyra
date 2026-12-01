@@ -2904,6 +2904,7 @@ class NoyraService:
             lease.assert_current()
             evidence_exhausted = evidence_status["blocked"]
             cognition_capacity_blocked = evidence_status["blocks_cognition"]
+            previous_block = self.http.autonomy_block_state
             if cognition_capacity_blocked:
                 self.http.autonomy_block_state = {
                     "reason_code": "evidence_capacity",
@@ -2911,6 +2912,12 @@ class NoyraService:
                 }
             else:
                 self.http.autonomy_block_state = None
+            if (
+                previous_block is not None
+                and previous_block.get("reason_code") == "storage_pressure"
+            ):
+                # Refresh the free-space sample along with the live recovery signal.
+                self.http.runtime_observer.invalidate()
             try:
                 with bind_lease(lease):
                     await self._tracked_to_thread(
