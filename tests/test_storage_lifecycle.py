@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from noyra.core import (
     EventStore,
@@ -27,6 +27,7 @@ from noyra.core import (
 )
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
+from noyra.core.runtime import SubjectKernel
 from noyra.core.runtime_export import RuntimeLogExporter
 from noyra.core.storage import (
     StorageUsage,
@@ -35,6 +36,7 @@ from noyra.core.storage import (
     storage_usage_sample_state_hash,
 )
 from noyra.service import NoyraService
+from noyra.service_configuration import ServiceSettings
 
 
 class StorageLifecycleTestCase(unittest.TestCase):
@@ -297,14 +299,19 @@ class StorageLifecycleTestCase(unittest.TestCase):
 
     def test_transient_block_state_reports_the_scheduler_recheck_interval(self: Self) -> None:
         service = object.__new__(NoyraService)
-        service.settings = SimpleNamespace(active_interval_seconds=300)
+        service.settings = ServiceSettings(
+            data_dir=Path("unused"),
+            subject_id="Noyra-storage-recheck-test",
+            genesis_hash="a" * 64,
+            active_interval_seconds=300,
+        )
 
         paused = service._transient_block_state("at_rest_boundary_unavailable")
         assert paused["reason_code"] == "at_rest_boundary_unavailable"
         assert paused["next_recheck_interval_seconds"] == 60
         assert paused["observed_at"]
 
-        service.settings.active_interval_seconds = 30
+        service.settings = service.settings.model_copy(update={"active_interval_seconds": 30})
         assert (
             service._transient_block_state("storage_pressure")["next_recheck_interval_seconds"]
             == 30
@@ -346,7 +353,7 @@ class StorageLifecycleTestCase(unittest.TestCase):
 
         service = object.__new__(NoyraService)
         service.http = SimpleNamespace(retention=Retention())
-        service.kernel = SimpleNamespace(subject_id="Noyra-retention-retry")
+        service.kernel = Mock(spec=SubjectKernel, subject_id="Noyra-retention-retry")
         service._last_retention_run_at = None
         service._retention_retry_after = None
         service._retention_failure_count = 0
