@@ -642,8 +642,17 @@ async function loadOverview() {
   const failures=results.flatMap((row,index)=>row.status==="rejected" ? [{label:sources[index],error:row.reason}] : []);
   const state=results[0].status==="fulfilled" ? results[0].value : null;
   const diagnostics=results[1].status==="fulfilled" ? results[1].value : null;
+  const runtimeReadError = results[1].status === "rejected" ? results[1].reason : null;
+  const encryptedStorageBlocked = isEncryptedStorageBlocked(runtimeReadError);
   if(state){$("#subject-name").textContent=state.display_name || state.subject_id || "Noyra";$("#subject-meta").textContent=lifecycleLabels[state.lifecycle?.state] || "生命周期未知";$("#health-mark").textContent=state.online ? "●":"○";}
-  if(diagnostics?.format==="noyra-runtime-observation/v1"){
+  if (encryptedStorageBlocked) {
+    const detail = "加密存储保护已阻止读取运行数据。请检查数据卷与访问权限，当前重检间隔暂不可读取。";
+    $("#overview-observation").innerHTML = `<strong>加密存储未就绪</strong><p>${esc(detail)}</p>`;
+    $("#overview-metrics").replaceChildren();
+    $("#cognition-state").textContent = "认知状态暂不可读取";
+    $("#cognition-summary").replaceChildren();
+    $("#storage-summary").replaceChildren();
+  } else if(diagnostics?.format==="noyra-runtime-observation/v1"){
     renderRuntimeObservation(diagnostics,state);
   }else if(diagnostics){
     const cognition=diagnostics.cognition || {};const pools=cognition.model_pools || {};
@@ -722,7 +731,8 @@ function runtimeExplanation(observation) {
     budget_wait:["主体正在等待预算唤醒","预算耗尽后的计划休息仍在进行；不会因 HTTP 在线就提前发送模型请求。","logs"],
     waking:["主体正在执行唤醒阶段","等待唤醒状态完成后再评估自主循环。","logs"],
     storage_pressure:["存储压力阻止新增认知","维护已按存储安全边界暂停新认知；核对可用空间和存储配额。","runtime"],
-    evidence_capacity:["必要证据容量已达上限","为保留账本和幂等证据，新增认知已停止；完成备份后扩容或调整上限，不要删除历史。","runtime"],
+    at_rest_boundary_unavailable:["加密数据卷暂未就绪","自主认知受阻。请检查数据卷与访问权限。","runtime"],
+    evidence_capacity:["必要证据容量已达上限","需要人工处理。先完成备份，再扩容或调整上限。系统保留必要账本和幂等历史，不会自动清理这些记录。","runtime"],
     safety_quarantine:["完整性安全隔离生效","自主运行已被隔离；先核对完整性结果，不要尝试自动恢复或清除证据。","runtime"],
     manual_pause:["主体处于人工暂停状态","暂停不会因服务重启或健康检查而自动解除。","runtime"],
     migration_fenced:["运行时处于迁移隔离","迁移隔离生效期间自主工作不会继续；按迁移流程完成切换或回滚。","migration"],
@@ -743,7 +753,11 @@ function runtimeExplanation(observation) {
   if (observation?.autonomy) {
     const explanation=autonomyReasons[observation.autonomy.reason_code] || autonomyReasons.unknown;
     const wake=observation.autonomy.next_action_at ? ` 计划下次动作：${formatTimestamp(observation.autonomy.next_action_at)}。` : "";
-    return [explanation[0], explanation[1] + wake, explanation[2]];
+    const interval = observation.autonomy.next_recheck_interval_seconds;
+    const transientBlock = ["storage_pressure", "at_rest_boundary_unavailable"].includes(observation.autonomy.reason_code);
+    const recheck = transientBlock && Number.isFinite(interval) && interval >= 1
+      ? ` 自动重检间隔约 ${Math.ceil(interval)} 秒。实际时间取决于运行循环。` : "";
+    return [explanation[0], explanation[1] + wake + recheck, explanation[2]];
   }
   const reasons={
     recent_success:["近期循环成功","这证明最近一次循环完成，不保证外部模型、付款或每条消息已经处理。","logs"],
@@ -762,7 +776,9 @@ function runtimeExplanation(observation) {
 function renderRuntimeObservation(observation,state) {
   const resources=observation.resources || {}, sample=observation.model_sample;
   const explanation=runtimeExplanation(observation);
-  $("#overview-observation").innerHTML=`<strong>${esc(explanation[0])}</strong><p>${esc(explanation[1])}</p><p class="muted">下次重试：${esc(observation.loop?.next_retry_at ? formatTimestamp(observation.loop.next_retry_at) : "未安排或无记录")} · 观测于 ${esc(formatTimestamp(observation.observed_at))}</p><button type="button" data-setup-go="${esc(explanation[2])}">查看判断依据</button>`;
+  const retryAt = observation.loop?.next_retry_at;
+  const cooldown = retryAt ? `循环退避重试：${esc(formatTimestamp(retryAt))} · ` : "";
+  $("#overview-observation").innerHTML=`<strong>${esc(explanation[0])}</strong><p>${esc(explanation[1])}</p><p class="muted">${cooldown}观测于 ${esc(formatTimestamp(observation.observed_at))}</p><button type="button" data-setup-go="${esc(explanation[2])}">查看判断依据</button>`;
   const autonomyLabels={running:"近期完成",planned_sleep:"计划休息",waiting:"计划等待",waking:"正在唤醒",blocked:"运行受阻",paused:"人工暂停",stopped:"已停止",disabled:"未启用",unconfirmed:"等待确认",stalled:"无近期进展",starting:"启动中",stopping:"正在关闭",unknown:"未知"};
   const autonomy=observation.autonomy;
   $("#overview-metrics").innerHTML=[["当前阶段",lifecycleLabels[observation.lifecycle || state?.lifecycle?.state] || "未读取"],["自主运行",autonomyLabels[autonomy?.status] || "未读取"],["最近循环成功",formatTimestamp(observation.loop?.last_successful_tick_at)],["连续循环失败",observation.loop?.consecutive_failures ?? "未读取"],["模型样本中的未知调用",sample?.unknown_calls ?? "未读取"]].map(([label,value])=>`<div class="metric"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`).join("");
@@ -820,14 +836,26 @@ function handleOverviewNavigation(event) {
   showSection(button.dataset.setupGo);
 }
 
+function isEncryptedStorageBlocked(error) {
+  return error?.status === 503 && error.code === "at_rest_boundary_unavailable";
+}
+
 function renderOverviewAttention(data, failures=[]) {
-  const rows=failures.map(row=>({priority:"risk",title:`${row.label}读取失败`,detail:errorText(row.error),section:"overview"}));
+  const rows = failures.filter(({error}) => !isEncryptedStorageBlocked(error))
+    .map(({label,error}) => ({priority:"risk",title:`${label}读取失败`,detail:errorText(error),section:"overview"}));
+  if (failures.some(({error}) => isEncryptedStorageBlocked(error))) {
+    rows.push({priority:"blocker",title:"加密存储未就绪",detail:"检查数据卷与访问权限",section:"runtime"});
+  }
   if(data){
     const health=data.operator_health || {};const cognition=data.cognition || {};
     const add=(priority,title,detail,section)=>rows.push({priority,title,detail,section});
     const autonomy=data.autonomy;
     const autonomyBlockers=new Set(autonomy?.blockers || []);
-    if(autonomyBlockers.has("storage_pressure"))add("blocker","存储压力阻止自主认知","核对磁盘可用空间与存储配额","runtime");
+    if (autonomyBlockers.has("storage_pressure")) {
+      const detail = autonomy.reason_code === "storage_pressure"
+        ? runtimeExplanation(data)[1] : "核对磁盘可用空间与存储配额";
+      add("blocker", "存储压力阻止自主认知", detail, "runtime");
+    }
     if(autonomyBlockers.has("evidence_capacity"))add("blocker","必要证据容量已达上限","完成备份后扩容或调整上限；不要删除必要历史","retention");
     else if(autonomy?.evidence_capacity?.blocks_embedding===true)add("risk","向量证据容量已达上限","新向量请求暂停，记忆检索使用本地兜底；此项不阻断自主认知循环。","runtime");
     const capacity=autonomy?.evidence_capacity;
@@ -846,7 +874,13 @@ function renderOverviewAttention(data, failures=[]) {
     if(autonomy?.reason_code==="manual_pause")add("reminder","主体处于人工暂停状态","只在确认暂停原因和授权后恢复","runtime");
     if(data.integrity?.pause_pending || (data.integrity?.p0 || 0)>0)add("blocker","完整性保护要求处理","查看检查结果后再恢复相关工作","runtime");
     else if(data.integrity && data.integrity.status!=="ok")add("risk","完整性检查未通过或未完成",`P0 ${data.integrity.p0 ?? "未知"} · P1 ${data.integrity.p1 ?? "未知"}`,"runtime");
-    if(health.at_rest && health.at_rest.ready===false)add(health.at_rest.enforced===false ? "risk":"blocker","加密存储未就绪","检查数据卷与访问权限","runtime");
+    if (autonomyBlockers.has("at_rest_boundary_unavailable")) {
+      const detail = autonomy.reason_code === "at_rest_boundary_unavailable"
+        ? runtimeExplanation(data)[1] : "检查数据卷与访问权限";
+      add("blocker", "加密数据卷暂未就绪", detail, "runtime");
+    } else if (health.at_rest?.ready === false) {
+      add(health.at_rest.enforced === false ? "risk" : "blocker", "加密存储未就绪", "检查数据卷与访问权限", "runtime");
+    }
     if(cognition.enabled===false)add("blocker","认知尚未启用","核对认知资源与服务配置","models");
     else if(cognition.enabled!==true)add("risk","认知状态未提供","读取配置后核对运行状态","models");
     else for(const pool of ["economy","deep"]){const info=cognition.model_pools?.[pool];if(info?.available_key_count===0)add("risk",`${modelPoolLabels[pool]}暂无可选密钥`,"配置存在不代表供应商请求已成功","models");}

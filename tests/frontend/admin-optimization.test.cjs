@@ -755,6 +755,61 @@ test("autonomy progress explanation keeps planned sleep distinct from blockers",
   }
 });
 
+test("transient storage blockers explain their automatic recheck without implying capacity auto-clears", () => {
+  const { sandbox } = observationContext();
+  const pressure = sandbox.runtimeExplanation({
+    database_observation:"ok",
+    autonomy:{reason_code:"storage_pressure",next_recheck_interval_seconds:60},
+    loop:{reason_code:"recent_success"},
+  });
+  assert.ok(pressure.join(" ").includes("自动重检间隔约 60 秒"));
+
+  const encrypted = sandbox.runtimeExplanation({
+    database_observation:"ok",
+    autonomy:{reason_code:"at_rest_boundary_unavailable",next_recheck_interval_seconds:30},
+    loop:{reason_code:"recent_success"},
+  });
+  assert.ok(encrypted.join(" ").includes("加密数据卷暂未就绪"));
+  assert.ok(encrypted.join(" ").includes("自动重检间隔约 30 秒"));
+
+  const capacity = sandbox.runtimeExplanation({
+    database_observation:"ok",
+    autonomy:{reason_code:"evidence_capacity",next_recheck_interval_seconds:60},
+    loop:{reason_code:"recent_success"},
+  });
+  assert.ok(capacity.join(" ").includes("需要人工处理"));
+  assert.ok(capacity.join(" ").includes("不会自动清理"));
+  assert.ok(!capacity.join(" ").includes("自动重检间隔"));
+});
+
+test("encrypted-storage denial replaces stale observations and the next healthy read clears it", async () => {
+  let degraded = true;
+  const { sandbox, nodes } = observationContext({request: async (path) => {
+    if (degraded) {
+      throw Object.assign(new Error("at_rest_boundary_unavailable"), {
+        status: 503, code: "at_rest_boundary_unavailable",
+      });
+    }
+    if (path === "/api/admin/runtime-summary") return {
+      format: "noyra-runtime-observation/v1", database_observation: "ok",
+      cognition: {enabled:true}, autonomy: {status:"running",reason_code:"running",blockers:[]},
+      attention: {},
+    };
+    throw Object.assign(new Error("Other reads unavailable"), {status:503});
+  }});
+  sandbox.$("#overview-observation").innerHTML = "Healthy fixture";
+  await sandbox.loadOverview();
+  const message = nodes.get("#overview-observation").innerHTML;
+  assert.match(message, /加密存储未就绪/);
+  assert.match(message, /重检间隔暂不可读取/);
+  assert.doesNotMatch(message, /Healthy fixture|自动重检间隔约/);
+  assert.equal(nodes.get("#overview-attention").innerHTML.match(/data-priority="blocker"/g)?.length, 1);
+  degraded = false;
+  await sandbox.loadOverview();
+  assert.match(nodes.get("#overview-observation").innerHTML, /自主循环近期有完成记录/);
+  assert.doesNotMatch(nodes.get("#overview-attention").innerHTML, /加密存储|重检间隔/);
+});
+
 test("planned sleep stays informational while concrete autonomy blockers alert", () => {
   const { sandbox, nodes } = observationContext();
   sandbox.renderOverviewAttention({

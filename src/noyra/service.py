@@ -32,7 +32,12 @@ from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 
 from pydantic import SecretStr
 
-from noyra.autonomy import AutonomyLoop, LoopConfig, TickResult
+from noyra.autonomy import (
+    TRANSIENT_BLOCK_RECHECK_SECONDS,
+    AutonomyLoop,
+    LoopConfig,
+    TickResult,
+)
 from noyra.capability import CapabilityStore
 from noyra.cognition import (
     CognitionCycle,
@@ -67,7 +72,7 @@ from noyra.core.private_sources import WITHDRAWN_PARTICIPANT_INVITATION
 from noyra.core.provider_health import ProviderHealthStore
 from noyra.core.redaction import redact_secrets
 from noyra.core.release_assurance import upgrade_channel, wallet_automation_opted_in
-from noyra.core.retention import RetentionManager, RetentionSettings
+from noyra.core.retention import RetentionManager, RetentionSettings, retention_retry_delay_seconds
 from noyra.core.runtime import SubjectKernel
 from noyra.core.runtime_export import RuntimeLogExporter
 from noyra.core.runtime_observation import RuntimeObserver
@@ -2027,6 +2032,7 @@ class NoyraService:
             ),
             active_hook=self._active_tick,
             reflection_hook=self._sleep_reflection,
+            boundary_hook=self._check_autonomy_boundary,
             pre_tick_hook=self._integrity_pre_tick,
             next_wakeup_hook=self.integrity.seconds_until_due,
         )
@@ -2038,6 +2044,8 @@ class NoyraService:
         self._boot_recovery_pending = False
         self._boot_recovery_restart_required = False
         self._last_retention_run_at: datetime | None = None
+        self._retention_retry_after: datetime | None = None
+        self._retention_failure_count = 0
         self._construction_complete = True
 
     def _http_quarantine_active(self) -> bool:
@@ -2795,6 +2803,26 @@ class NoyraService:
                         break
                 self._thread_workers.discard(worker)
 
+    async def _check_autonomy_boundary(self) -> TickResult | None:
+        if not self.at_rest.required:
+            return None
+        try:
+            await self._tracked_to_thread(self.at_rest.require_ready)
+        except (AtRestError, OSError):
+            reason = "at_rest_boundary_unavailable"
+            state = self._transient_block_state(reason)
+            self.http.autonomy_block_state = state
+            # Reading even the lifecycle would cross the unverified boundary.
+            return TickResult("unknown", reason, None, state["next_recheck_interval_seconds"])
+        previous_block = self.http.autonomy_block_state
+        if (
+            previous_block is not None
+            and previous_block.get("reason_code") == "at_rest_boundary_unavailable"
+        ):
+            self.http.autonomy_block_state = None
+            self.http.runtime_observer.invalidate()
+        return None
+
     async def _active_tick(self) -> str | None:
         if self._integrity_stop.is_set():
             return "shutdown_pending"
@@ -2824,6 +2852,13 @@ class NoyraService:
             else:
                 await self._tracked_to_thread(self._run_retention_if_due)
             return "storage_pressure" if not storage.cognition_allowed else None
+        # Integrity work may have awaited a filesystem scan. Revalidate before
+        # dispatching migration or active maintenance and provider work.
+        blocked = await self._check_autonomy_boundary()
+        if blocked is not None:
+            return blocked.action
+        if self._integrity_stop.is_set():
+            return "shutdown_pending"
         migration_runtime = getattr(self.http, "migration_runtime", None)
         if migration_runtime is not None:
             try:
@@ -2837,12 +2872,6 @@ class NoyraService:
         except OperationInvalidated:
             return "shutdown_pending"
         try:
-            at_rest = getattr(self, "at_rest", None)
-            if at_rest is not None and at_rest.required:
-                try:
-                    at_rest.require_ready()
-                except AtRestError:
-                    return "at_rest_boundary_unavailable"
             with bind_lease(lease):
                 storage = await self._tracked_to_thread(
                     self.storage_lifecycle.maintain,
@@ -2881,8 +2910,7 @@ class NoyraService:
             lease.assert_current()
             if not storage.cognition_allowed:
                 self.http.autonomy_block_state = {
-                    "reason_code": "storage_pressure",
-                    "observed_at": utc_now(),
+                    **self._transient_block_state("storage_pressure"),
                     "free_bytes": storage.usage.free_bytes,
                     "over_quota": list(storage.over_quota),
                 }
@@ -2894,6 +2922,7 @@ class NoyraService:
             lease.assert_current()
             evidence_exhausted = evidence_status["blocked"]
             cognition_capacity_blocked = evidence_status["blocks_cognition"]
+            previous_block = self.http.autonomy_block_state
             if cognition_capacity_blocked:
                 self.http.autonomy_block_state = {
                     "reason_code": "evidence_capacity",
@@ -2901,6 +2930,12 @@ class NoyraService:
                 }
             else:
                 self.http.autonomy_block_state = None
+            if (
+                previous_block is not None
+                and previous_block.get("reason_code") == "storage_pressure"
+            ):
+                # Refresh the free-space sample along with the live recovery signal.
+                self.http.runtime_observer.invalidate()
             try:
                 with bind_lease(lease):
                     await self._tracked_to_thread(
@@ -2962,6 +2997,16 @@ class NoyraService:
         finally:
             self.kernel.admission.finish(lease)
 
+    def _transient_block_state(self, reason_code: str) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        return {
+            "reason_code": reason_code,
+            "observed_at": now.isoformat(timespec="milliseconds"),
+            "next_recheck_interval_seconds": min(
+                self.settings.active_interval_seconds, TRANSIENT_BLOCK_RECHECK_SECONDS
+            ),
+        }
+
     def _run_retention_if_due(self, *, allow_compaction: bool = True) -> None:
         """Prune derived aggregates at a low frequency without blocking cognition."""
         http = getattr(self, "http", None)
@@ -2972,20 +3017,59 @@ class NoyraService:
         interval = timedelta(
             seconds=manager.effective_settings(self.kernel.subject_id).interval_seconds
         )
-        if self._last_retention_run_at is not None and now - self._last_retention_run_at < interval:
+        retry_after = getattr(self, "_retention_retry_after", None)
+        if retry_after is not None:
+            if now < retry_after:
+                return
+        elif (
+            self._last_retention_run_at is not None and now - self._last_retention_run_at < interval
+        ):
             return
-        self._last_retention_run_at = now
         try:
             result = manager.run_batch(
                 self.kernel.subject_id, now=now, allow_compaction=allow_compaction
             )
-            LOGGER.info(
-                "retention batch completed: deleted=%s sqlite_space=%s",
-                result.get("deleted_by_table", {}),
-                result.get("sqlite_space", {}),
-            )
         except Exception as error:
-            LOGGER.warning("retention batch deferred: %s", type(error).__name__)
+            failures = min(getattr(self, "_retention_failure_count", 0) + 1, 5)
+            delay = retention_retry_delay_seconds(failures)
+            self._retention_failure_count = failures
+            self._retention_retry_after = now + timedelta(seconds=delay)
+            LOGGER.warning(
+                "retention batch deferred: %s; retry scheduled in %s seconds",
+                type(error).__name__,
+                delay,
+            )
+            return
+
+        failed_reason = result.get("failed_reason")
+        if failed_reason:
+            failures = max(1, int(result.get("failure_count") or 0))
+            self._retention_failure_count = failures
+            retry_value = result.get("retry_at")
+            try:
+                retry_after = datetime.fromisoformat(str(retry_value))
+                if retry_after.tzinfo is None:
+                    retry_after = retry_after.replace(tzinfo=UTC)
+                self._retention_retry_after = retry_after.astimezone(UTC)
+            except (TypeError, ValueError):
+                delay = retention_retry_delay_seconds(failures)
+                self._retention_retry_after = now + timedelta(seconds=delay)
+            LOGGER.warning(
+                "retention batch partially deferred: stage=%s error=%s retry_at=%s",
+                result.get("failure_stage") or "unknown",
+                str(failed_reason)[:128],
+                self._retention_retry_after.isoformat(timespec="seconds"),
+            )
+            return
+
+        self._last_retention_run_at = now
+        self._retention_failure_count = 0
+        self._retention_retry_after = None
+        LOGGER.info(
+            "retention batch completed: deleted=%s sqlite_space=%s",
+            result.get("deleted_by_table", {}),
+            result.get("sqlite_space", {}),
+        )
 
     def _advance_autonomous_reward_workflows(self, subject_id: str, *, limit: int = 4) -> int:
         """Create and, when explicitly enabled, publish bounded help bounties.

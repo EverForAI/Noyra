@@ -256,6 +256,15 @@ After each reboot, unlock the container over an SSH session before using the ser
 sudo /usr/local/sbin/noyra-storage-unlock
 ```
 
+When the configured LUKS image is locked, systemd's read-only `storage-check`
+preflight prevents Noyra and data-mutating recovery/maintenance units from touching
+the empty mount-point directory. The target-activation recovery prerequisite is
+checked before Noyra starts; after a successful unlock, the helper mounts the
+verified mapper and explicitly starts Noyra. There is no plaintext-directory
+fallback or unattended retry while the passphrase remains unavailable. The
+recovery runner also checks storage before creating its control lock or state
+folders, so a boot-time recovery job cannot write below an unmounted mount point.
+
 For maintenance, stop the service and lock the container with:
 
 ```bash

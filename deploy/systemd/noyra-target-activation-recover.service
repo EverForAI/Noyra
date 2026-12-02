@@ -4,6 +4,7 @@ Before=noyra.service
 RequiresMountsFor=/var/lib/noyra
 
 [Service]
+ExecCondition=/opt/noyra/current/.venv/bin/python -m noyra storage-check --data-dir /var/lib/noyra
 Type=oneshot
 User=root
 Group=root

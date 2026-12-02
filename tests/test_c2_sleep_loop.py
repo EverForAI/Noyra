@@ -3,12 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta, tzinfo
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import SecretStr
 
-from noyra.autonomy import AutonomyLoop, LoopConfig
+from noyra.autonomy import AutonomyLoop, LoopConfig, TickResult
 from noyra.cognition import CognitionSettings, SleepReflectionCognition
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.admission import OperationInvalidated
@@ -37,6 +37,69 @@ from noyra.model.types import CompletionRequest
 from noyra.sleep import SleepIntegrity, SleepReflectionPlan, SleepRunRecord
 from test_c2_sleep_recovery import at_phase
 from test_c2_sleep_recovery import kernel as kernel
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("block_reason", "expected_interval"),
+    [
+        ("storage_pressure", 60.0),
+        ("at_rest_boundary_unavailable", 60.0),
+        ("evidence_capacity_reached", 3_600.0),
+    ],
+)
+async def test_transient_storage_block_rechecks_earlier_than_healthy_cadence(
+    kernel: SubjectKernel, block_reason: str, expected_interval: float
+) -> None:
+    loop = AutonomyLoop(
+        kernel,
+        config=LoopConfig(active_interval_seconds=3_600),
+        active_hook=AsyncMock(return_value=block_reason),
+    )
+
+    blocked = await loop.tick()
+    assert blocked.action == block_reason
+    assert blocked.next_interval_seconds == expected_interval
+
+    if block_reason == "at_rest_boundary_unavailable":
+        assert loop.health()["last_successful_tick_at"] is None
+    if block_reason == "storage_pressure":
+        # Once the maintenance preflight succeeds, the original configured
+        # interval resumes instead of retaining a stale pressure retry cadence.
+        loop.active_hook = AsyncMock(return_value=None)
+        recovered = await loop.tick()
+        assert recovered.action == "heartbeat"
+        assert recovered.next_interval_seconds == 3_600
+
+
+@pytest.mark.asyncio
+async def test_transient_storage_block_never_slows_a_faster_configured_cadence(
+    kernel: SubjectKernel,
+) -> None:
+    loop = AutonomyLoop(
+        kernel,
+        config=LoopConfig(active_interval_seconds=30),
+        active_hook=AsyncMock(return_value="storage_pressure"),
+    )
+    assert (await loop.tick()).next_interval_seconds == 30
+
+
+@pytest.mark.asyncio
+async def test_boundary_retry_ignores_a_due_integrity_wakeup(kernel: SubjectKernel) -> None:
+    stop_event = asyncio.Event()
+
+    async def deny_boundary() -> TickResult:
+        stop_event.set()
+        return TickResult("unknown", "at_rest_boundary_unavailable", None, 60)
+
+    pre_tick = AsyncMock()
+    next_wakeup = Mock(return_value=0.0)
+    loop = AutonomyLoop(
+        kernel, boundary_hook=deny_boundary, pre_tick_hook=pre_tick, next_wakeup_hook=next_wakeup
+    )
+    await loop.run_forever(stop_event)
+    pre_tick.assert_not_awaited()
+    next_wakeup.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -9,7 +10,8 @@ import tarfile
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Self
+from typing import Any, Self
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -17,6 +19,8 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from backup_rotation_helpers import rotate_new_request
+from noyra.cognition import CognitionCycle, CognitionSettings
+from noyra.core import EventStore
 from noyra.core.at_rest import (
     VOLUME_ATTESTATION_FORMAT,
     AtRestConfig,
@@ -46,6 +50,14 @@ from noyra.core.errors import RuntimeOwnershipError
 from noyra.core.identity import IdentityStore
 from noyra.core.locking import ProcessLock
 from noyra.core.types import content_hash
+from noyra.model import (
+    BudgetLimits,
+    FakeProvider,
+    ModelGateway,
+    ModelLedger,
+    ModelUsage,
+    ProviderResponse,
+)
 from noyra.service import NoyraService, ServiceSettings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -584,6 +596,17 @@ def test_bitlocker_probe_requires_full_encryption_and_protection(
     assert status.backend == "bitlocker"
 
 
+def test_bitlocker_probe_timeout_reports_unverified_volume(tmp_path: Path) -> None:
+    def runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(args, 15)
+
+    result = VolumeEncryptionProbe(platform_name="nt", runner=runner).probe(
+        tmp_path, backend="auto", attestation_path=None
+    )
+    assert result.encrypted is False
+    assert result.detail == "probe unavailable: TimeoutExpired"
+
+
 def test_luks_probe_follows_device_mapper_ancestors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -954,6 +977,167 @@ def test_service_api_fails_closed_when_required_boundary_degrades(tmp_path: Path
     finally:
         service.http.close()
         service.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_expired_attestation_blocks_the_tick_and_http_then_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_root = (tmp_path / "data").resolve()
+    attestation = tmp_path / "volume-attestation.json"
+
+    def attest(*, valid: bool) -> None:
+        expiry = datetime.now(UTC) + timedelta(hours=1 if valid else -1)
+        attestation.write_text(
+            json.dumps(
+                {
+                    "format": VOLUME_ATTESTATION_FORMAT,
+                    "data_root": str(data_root),
+                    "encrypted": True,
+                    "provider": "host-luks",
+                    "volume_id": "isolated-test-volume",
+                    "expires_at": expiry.isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # Emulate a trusted host writer without requiring an encrypted mount or root.
+    monkeypatch.setattr("noyra.core.at_rest._attestation_permission_error", lambda *args: None)
+    attest(valid=True)
+    token = "fixture-only-at-rest-recovery-operator"
+    service = NoyraService(
+        ServiceSettings(
+            data_dir=data_root,
+            backup_root=tmp_path / "backups",
+            subject_id="Noyra-attestation-recovery",
+            genesis_hash=content_hash("attestation-recovery"),
+            port=0,
+            operator_token=SecretStr(token),
+            active_interval_seconds=300,
+            integrity_mode="off",
+            at_rest_mode="required",
+            volume_encryption_backend="attestation",
+            volume_attestation_path=attestation,
+            backup_keyring_path=_keyring(tmp_path),
+        )
+    )
+    try:
+        service.boot()
+        kernel = service.kernel
+        event = EventStore(kernel.database).append(
+            kernel.subject_id, "experience", "self", {"question": "Review the evidence"}
+        )
+        provider = FakeProvider(
+            [
+                ProviderResponse(
+                    json.dumps(
+                        {
+                            "disposition": "reflect",
+                            "summary": "Review a recent observation.",
+                            "insight": "I can reconsider evidence when conditions change.",
+                            "next_question": None,
+                            "source_event_ids": [event.event_id],
+                            "source_memory_ids": [],
+                            "source_belief_ids": [],
+                            "source_goal_ids": [],
+                            "source_relationship_ids": [],
+                            "goal_candidate": None,
+                        }
+                    ),
+                    ModelUsage(100, 80),
+                )
+            ]
+        )
+        service.cognition = CognitionCycle(
+            kernel,
+            ModelGateway(
+                provider,
+                ModelLedger(kernel.database),
+                model="fixture-model",
+                limits=BudgetLimits(20, 500_000, 100_000, 5_000_000),
+            ),
+            CognitionSettings(
+                enabled=True, autonomous_expression_enabled=False, web_read_public_by_default=False
+            ),
+        )
+        service.http.start()
+        base = f"http://127.0.0.1:{service.http.address[1]}/api/v1"
+
+        def request(path: str, *, data: bytes | None = None) -> tuple[int, dict[str, Any]]:
+            req = Request(
+                f"{base}{path}",
+                data=data,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+            try:
+                response = urlopen(req, timeout=10)
+            except HTTPError as denied:
+                with denied:
+                    return denied.code, json.load(denied)
+            with response:
+                return response.status, json.load(response)
+
+        expected_denial = (503, {"error": "at_rest_boundary_unavailable"})
+
+        async def after_permission_refresh(
+            path: str, *, data: bytes | None = None
+        ) -> tuple[int, dict[str, Any]]:
+            # HTTP checks use the background permission proof, which may have
+            # expired while the healthy tick was running (especially on Windows).
+            deadline = asyncio.get_running_loop().time() + 20
+            while True:
+                result = await asyncio.to_thread(request, path, data=data)
+                if result != expected_denial or asyncio.get_running_loop().time() >= deadline:
+                    return result
+                await asyncio.sleep(0.25)
+
+        attest(valid=False)
+        pause_body = b'{"reason":"Isolated recovery verification"}'
+        assert (
+            await asyncio.to_thread(request, "/admin/lifecycle/pause", data=pause_body)
+            == expected_denial
+        )
+        assert kernel.lifecycle.current().state == "active"
+        with patch.object(
+            service.http.runtime_observer,
+            "snapshot",
+            side_effect=AssertionError("observed protected state while boundary unverified"),
+        ):
+            assert await asyncio.to_thread(request, "/admin/runtime-summary") == expected_denial
+        with patch.object(
+            kernel.database, "connection", side_effect=AssertionError("opened protected database")
+        ):
+            blocked = await service.loop.tick()
+        assert blocked.action == "at_rest_boundary_unavailable"
+        assert blocked.next_interval_seconds == 60
+        assert not provider.requests
+        assert service.http.autonomy_block_state is not None
+        assert service.http.autonomy_block_state["next_recheck_interval_seconds"] == 60
+
+        attest(valid=True)
+        recovered = await service.loop.tick()
+        assert (recovered.lifecycle, recovered.action, recovered.next_interval_seconds) == (
+            "active",
+            "intrinsic_thought_reflect",
+            300,
+        )
+        assert len(provider.requests) == 1
+        assert service.cognition.intrinsic_thought.verify_integrity()["thought_episodes"] == 1
+        assert service.http.autonomy_block_state is None
+        status, summary = await after_permission_refresh("/admin/runtime-summary")
+        assert status == 200, summary
+        assert "at_rest_boundary_unavailable" not in summary["autonomy"]["blockers"]
+        assert summary["autonomy"]["next_recheck_interval_seconds"] is None
+        status, result = await after_permission_refresh("/admin/lifecycle/pause", data=pause_body)
+        assert status == 200, result
+        assert kernel.lifecycle.current().state == "paused"
+    finally:
+        try:
+            if service.cognition is not None:
+                await service.cognition.aclose()
+        finally:
+            service.close()
 
 
 def test_backup_copy_does_not_leave_destination_on_failure(tmp_path: Path) -> None:

@@ -233,7 +233,7 @@ def test_public_health_does_not_leak_cached_admin_diagnostics(
         monkeypatch.setattr(
             service.http,
             "at_rest",
-            SimpleNamespace(health=lambda: private, request_health=lambda: private),
+            SimpleNamespace(required=False, health=lambda: private, request_health=lambda: private),
         )
         for path in ("/health/ready", "/health"):
             request = Request(

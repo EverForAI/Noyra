@@ -276,6 +276,26 @@ COMPACTION_REGISTRY: tuple[dict[str, str], ...] = (
         "reason": "preserve ledger rows and hashes; compact cold JSON only",
     },
 )
+RETENTION_RETRY_BASE_SECONDS = 60
+RETENTION_RETRY_MAX_SECONDS = 900
+
+
+def retention_retry_delay_seconds(failure_count: int) -> int:
+    """Return bounded exponential retry delay for a failed retention batch."""
+    if type(failure_count) is not int or failure_count < 1:
+        raise ValueError("retention failure count must be a positive integer")
+    delay = RETENTION_RETRY_BASE_SECONDS
+    for _ in range(failure_count - 1):
+        if delay >= RETENTION_RETRY_MAX_SECONDS:
+            break
+        delay = min(RETENTION_RETRY_MAX_SECONDS, delay * 2)
+    return delay
+
+
+def _retention_retry_at(moment: datetime, failure_count: int) -> str:
+    return (moment + timedelta(seconds=retention_retry_delay_seconds(failure_count))).isoformat()
+
+
 RETENTION_REGISTRY_VERSION = content_hash(
     [
         {
@@ -852,6 +872,8 @@ class RetentionManager:
         deleted: dict[str, int] = {spec.table: 0 for spec in _DELETE_SPECS}
         protected = 0
         failed_reason: str | None = None
+        failure_count = 0
+        retry_at: str | None = None
         cutoffs = {spec.table: self._cutoff_for(spec, moment) for spec in _DELETE_SPECS}
         cursor: dict[str, dict[str, Any]] = {
             spec.table: {
@@ -965,15 +987,13 @@ class RetentionManager:
                 retry_at = None
                 failure_count = 0
                 if failed_reason:
-                    retry_at = (
-                        moment + timedelta(seconds=self.settings.interval_seconds)
-                    ).isoformat()
                     previous_failure = connection.execute(
                         "SELECT failure_count FROM retention_runs WHERE subject_id=? "
                         "ORDER BY started_at DESC,rowid DESC LIMIT 1",
                         (subject_id,),
                     ).fetchone()
                     failure_count = int(previous_failure[0] or 0) + 1 if previous_failure else 1
+                    retry_at = _retention_retry_at(moment, failure_count)
                     payload = {
                         "run_id": run_id,
                         "subject_id": subject_id,
@@ -1010,7 +1030,6 @@ class RetentionManager:
             deleted = {spec.table: 0 for spec in _DELETE_SPECS}
             pruned_run_history = 0
             cursor = committed_cursor
-            retry_at = (moment + timedelta(seconds=self.settings.interval_seconds)).isoformat()
             try:
                 with self.database.transaction() as connection:
                     previous = connection.execute(
@@ -1019,6 +1038,7 @@ class RetentionManager:
                         (subject_id,),
                     ).fetchone()
                     failure_count = int(previous["failure_count"] or 0) + 1 if previous else 1
+                    retry_at = _retention_retry_at(moment, failure_count)
                     payload = {
                         "run_id": run_id,
                         "subject_id": subject_id,
@@ -1064,6 +1084,8 @@ class RetentionManager:
             "pruned_run_history": pruned_run_history,
             "failed_reason": failed_reason,
             "failure_stage": failure_stage,
+            "failure_count": failure_count,
+            "retry_at": retry_at,
             "compaction_skipped": compaction_skipped,
             "next_cursor": cursor,
             "compacted_by_table": compacted,
