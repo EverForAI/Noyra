@@ -191,6 +191,21 @@ def _readiness_token() -> str:
         return ""
 
 
+def _native_storage_mount_missing(data_root: Path) -> bool:
+    """Defer filesystem recovery until the configured data mount is the expected one."""
+    from noyra.core.storage_mode import StorageMode, StorageUnavailableError, detect_storage_layout
+
+    try:
+        layout = detect_storage_layout(data_root)
+    except StorageUnavailableError as error:
+        raise TargetActivationError("activation_storage_unavailable") from error
+    if layout.mode is not StorageMode.UNAVAILABLE:
+        return False
+    if layout.reason_code in {"storage_mount_missing", "storage_mount_identity_mismatch"}:
+        return True
+    raise TargetActivationError("activation_storage_unavailable")
+
+
 class TargetRuntimeActivator:
     """Switch the fixed local Noyra database under a root-owned systemd boundary."""
 
@@ -220,6 +235,8 @@ class TargetRuntimeActivator:
             self.dropin_dir = self.config_root.parent / "systemd" / "noyra.service.d"
 
     def activate(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        if _native_storage_mount_missing(self.data_root):
+            raise TargetActivationError("activation_storage_unavailable")
         lock = self._control_lock()
         try:
             return self._activate(request)
@@ -374,6 +391,8 @@ class TargetRuntimeActivator:
             raise TargetActivationError("target_activation_failed") from error
 
     def deactivate(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        if _native_storage_mount_missing(self.data_root):
+            raise TargetActivationError("activation_storage_unavailable")
         lock = self._control_lock()
         try:
             return self._deactivate(request)
@@ -381,6 +400,8 @@ class TargetRuntimeActivator:
             lock.release()
 
     def _deactivate(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        if _native_storage_mount_missing(self.data_root):
+            raise TargetActivationError("activation_storage_unavailable")
         values = _validate_deactivation_request(request)
         self._ensure_dirs()
         task_id = values["task_id"]
@@ -474,6 +495,11 @@ class TargetRuntimeActivator:
             raise TargetActivationError("target_deactivation_failed") from error
 
     def recover_incomplete(self) -> int:
+        if _native_storage_mount_missing(self.data_root):
+            # The system-disk mountpoint exists while the encrypted image is
+            # locked. Do not create state/lock files beneath the mountpoint;
+            # normal startup remains blocked and recovery retries after unlock.
+            return 0
         try:
             lock = self._control_lock()
         except RuntimeOwnershipError:
@@ -1113,6 +1139,8 @@ def run_target_activation_requests(
     systemd: ActivationSystemd | None = None,
 ) -> int:
     """Process queued, signed target activation controls as root."""
+    if _native_storage_mount_missing(Path(data_root)):
+        return 0
     root_path = Path(root)
     requests = root_path / "requests"
     statuses = root_path / "status"

@@ -820,6 +820,43 @@ def test_cancellation_before_activation_persists_across_restart_and_rejects_late
     assert systemd.calls == []
 
 
+@pytest.mark.parametrize(
+    "reason_code", ["storage_mount_missing", "storage_mount_identity_mismatch"]
+)
+def test_target_activation_defers_without_touching_unmounted_data_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason_code: str
+) -> None:
+    from noyra.core.storage_mode import StorageMode
+
+    data_root = tmp_path / "var-lib-noyra"
+    data_root.mkdir()
+    config_root = tmp_path / "etc-noyra"
+    activator = TargetRuntimeActivator(
+        data_root, config_root, systemd=_Systemd(), state_root=data_root / "migration/state"
+    )
+    monkeypatch.setattr(
+        "noyra.core.storage_mode.detect_storage_layout",
+        lambda _data_root: SimpleNamespace(mode=StorageMode.UNAVAILABLE, reason_code=reason_code),
+    )
+
+    assert activator.recover_incomplete() == 0
+    assert (
+        run_target_activation_requests(
+            root=data_root / "migration/target-activation",
+            identity_file=config_root / "migration/identity.json",
+            data_root=data_root,
+            config_root=config_root,
+            systemd=_Systemd(),
+        )
+        == 0
+    )
+    with pytest.raises(TargetActivationError, match="activation_storage_unavailable"):
+        activator.activate({})
+    with pytest.raises(TargetActivationError, match="activation_storage_unavailable"):
+        activator.deactivate({})
+    assert list(data_root.iterdir()) == []
+
+
 def test_live_activation_lock_prevents_recovery_from_undoing_intentional_restart(
     tmp_path: Path,
 ) -> None:
@@ -1187,6 +1224,8 @@ def test_root_activation_runner_rejects_unsigned_request_and_persists_failure(
     identity_file.write_text(
         '{"target_id":"target-1","public_key":"' + base64.urlsafe_b64encode(public).decode() + '"}'
     )
+    data_root = tmp_path / "var-lib-noyra"
+    data_root.mkdir()
     task_id = "migrationtask_unsigned"
     _atomic_json(
         requests / f"{task_id}.activate.json",
@@ -1215,7 +1254,7 @@ def test_root_activation_runner_rejects_unsigned_request_and_persists_failure(
         run_target_activation_requests(
             root=root,
             identity_file=identity_file,
-            data_root=tmp_path / "var-lib-noyra",
+            data_root=data_root,
             config_root=tmp_path / "etc-noyra",
             systemd=_Systemd(),
         )
@@ -1249,6 +1288,19 @@ def test_activation_systemd_units_use_fixed_entrypoint_and_recovery_precedes_ser
     assert "noyra-target-activation-recover.service" in service
     assert "noyra-target-activation-runner.py" in recovery
     assert "--recover" in recovery
+    storage_preflight = (
+        "/opt/noyra/current/.venv/bin/python -m noyra storage-check --data-dir /var/lib/noyra"
+    )
+    for unit_name in (
+        "noyra.service",
+        "noyra-target-activation.service",
+        "noyra-target-activation-recover.service",
+        "noyra-migration-agent.service",
+        "noyra-migration-runner.service",
+        "noyra-soak.service",
+    ):
+        unit_text = (deploy / unit_name).read_text(encoding="utf-8")
+        assert f"ExecCondition={storage_preflight}" in unit_text
     assert "noyra-target-activation.path" in installer
     assert "enable --now noyra-target-activation.path" in installer
     assert 'noyra_control_layout_prepare_activation_state "$DATA_DIR"' in installer
