@@ -57,6 +57,27 @@ test("wallet amounts retain exact values across zero and maximum precision", () 
   assert.ok(!sandbox.walletAmount("1e18", "eth").includes("ETH"));
 });
 
+test("upgrade polling preserves the readiness outcome after refreshing version metadata", async () => {
+  const result = { task_id: "task-1", status: "completed", phase: "installed_not_verified" };
+  const { sandbox, nodes } = context({
+    AbortController, upgradeTaskId: result.task_id, upgradeStatusAvailable: false,
+    upgradePollController: null, upgradePollTimer: null,
+    upgradeCheckResult: { update_available: false }, request: async () => result,
+    loadUpgradeCheck: async () => { nodes.get("#upgrade-status-label").textContent = "已是最新版本"; },
+  });
+  vm.runInContext(functionsBetween("const upgradeActiveStatuses =", "async function loadUpgradeCheck("), sandbox);
+  await sandbox.pollUpgradeStatus();
+  assert.equal(nodes.get("#upgrade-status-label").textContent, "已安装，就绪未验证");
+  assert.match(nodes.get("#upgrade-status").textContent, /请核实服务状态/);
+
+  sandbox.renderUpgradeStatus({ ...result, phase: "readiness_verified" });
+  assert.equal(nodes.get("#upgrade-status-label").textContent, "升级完成");
+  assert.match(nodes.get("#upgrade-status").textContent, /安装与就绪检查已完成/);
+
+  sandbox.renderUpgradeStatus({ ...result, phase: "completed" });
+  assert.equal(nodes.get("#upgrade-status").textContent, "升级完成：安装已完成");
+});
+
 function modelContext(extra = {}) {
   const { sandbox, nodes } = context({ integerFormatter: { format: String }, ...extra });
   vm.runInContext(functionsBetween("const parameterHelp =", "function addParameterHelp("), sandbox);

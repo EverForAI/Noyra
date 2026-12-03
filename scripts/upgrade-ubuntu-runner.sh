@@ -202,7 +202,7 @@ finish_failed() {
   if [[ "$status_written" == true && -n "$task_id" && "$phase" != completed && "$phase" != failed ]]; then
     local failure_log='升级未完成；旧版本由安装器保护。'
     if [[ "$error_code" == upgrade_install_failed ]]; then
-      failure_log='升级安装失败；安装器已记录回滚原因并重新检查旧版本 schema contract 和 readiness。'
+      failure_log='升级安装未通过；请查看安装报告并核对当前版本、服务状态和备份。'
     fi
     write_status failed failed "$error_code" "$(utc_now)" "$failure_log" || true
   fi
@@ -501,28 +501,61 @@ release_id="github-${target_sha:0:7}-$(date -u +%Y%m%d%H%M%S)"
 }
 phase=installing
 write_status running "$phase" "" "" \
-  "已验证官方版本；升级通道：$channel。" '正在安装并执行健康检查。' || exit 1
+  "已验证官方版本；升级通道：$channel。" '正在安装目标版本。' || exit 1
 if ! bash "$SOURCE_DIR/scripts/install-ubuntu.sh" \
   --profile "$profile" --release-id "$release_id" >/dev/null 2>&1; then
   error_code=upgrade_install_failed
   exit 1
 fi
 
-if [[ "$TEST_MODE" == true ]]; then
-  installed_sha="$target_sha"
-else
-  current_release="$(readlink -f /opt/noyra/current 2>/dev/null || true)"
-  [[ "$current_release" == /opt/noyra/releases/* ]] || {
-    error_code=upgrade_install_failed
-    exit 1
-  }
-  installed_sha="$(cat "$current_release/.noyra-source-sha" 2>/dev/null || true)"
-fi
+current_release="$(readlink -f "$INSTALL_ROOT/current" 2>/dev/null || true)"
+[[ "$current_release" == "$INSTALL_ROOT/releases/$release_id" ]] || {
+  error_code=upgrade_install_failed
+  exit 1
+}
+installed_sha="$(cat "$current_release/.noyra-source-sha" 2>/dev/null || true)"
 [[ "$installed_sha" == "$target_sha" ]] || { error_code=upgrade_install_failed; exit 1; }
-target_sha="$installed_sha"
+
+# The installer emits this marker only after readiness passes for this release.
+# A stopped service or an unavailable marker leaves readiness unverified.
+completion_phase=installed_not_verified
+completion_log='新版本已安装；就绪检查尚未验证。请核实服务状态。'
+if "$PYTHON_BIN" -I - "$current_release/.noyra-verified-install.json" <<'PY'
+import json
+import os
+import stat
+import sys
+
+try:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(sys.argv[1], flags), 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022
+            or info.st_nlink != 1
+        ):
+            raise ValueError
+        raw = stream.read(4097)
+        if len(raw) > 4096:
+            raise ValueError
+    marker = json.loads(raw)
+    if (
+        not isinstance(marker, dict)
+        or marker.get('format') != 'noyra-verified-install/v1'
+        or marker.get('readiness') != 'passed'
+    ):
+        raise ValueError
+except (OSError, ValueError, RecursionError):
+    raise SystemExit(1) from None
+PY
+then
+  completion_phase=readiness_verified
+  completion_log='升级完成；新版本已通过安装器就绪检查。'
+fi
+write_status completed "$completion_phase" "" "$(utc_now)" "$completion_log" || exit 1
 phase=completed
-write_status completed completed "" "$(utc_now)" \
-  '升级完成；新版本已通过安装器健康检查。' || exit 1
 rm -f -- "$processing_file"
 trap - EXIT
 exit 0

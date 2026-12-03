@@ -28,10 +28,15 @@ set -euo pipefail
 [[ "$1" == --profile && "$2" == base ]]
 [[ "$3" == --release-id && "$4" =~ ^github-[0-9a-f]{7}-[0-9]{14}$ ]]
 printf '%s\n' "$4" >> "$NOYRA_UPGRADE_TEST_ROOT/installer.called"
+mkdir -p "$NOYRA_UPGRADE_TEST_ROOT/opt/noyra/releases"
 if [[ "${NOYRA_UPGRADE_TEST_INSTALL_DELAY:-0}" == 1 ]]; then sleep 2; fi
-mkdir -p "$NOYRA_UPGRADE_TEST_ROOT/opt/noyra/releases/$4"
-printf '%s\n' "$NOYRA_UPGRADE_TEST_TARGET_SHA" > \
-  "$NOYRA_UPGRADE_TEST_ROOT/opt/noyra/releases/$4/.noyra-source-sha"
+release="$NOYRA_UPGRADE_TEST_ROOT/opt/noyra/releases/$4"
+mkdir "$release"
+printf '%s\n' "$NOYRA_UPGRADE_TEST_TARGET_SHA" > "$release/.noyra-source-sha"
+if [[ "${NOYRA_UPGRADE_TEST_READY:-0}" == 1 ]]; then
+  printf '%s\n' '{"format":"noyra-verified-install/v1","readiness":"passed"}' > \
+    "$release/.noyra-verified-install.json"
+fi
 ln -sfn "releases/$4" "$NOYRA_UPGRADE_TEST_ROOT/opt/noyra/current"
 INSTALLER
 chmod 0755 "$work/scripts/install-ubuntu.sh"
@@ -65,6 +70,7 @@ write_request() {
 
 write_request "$target_sha" 'task-valid-0001'
 export NOYRA_UPGRADE_TEST_INSTALL_DELAY=1
+export NOYRA_UPGRADE_TEST_READY=1
 exec 8>"$handoff_lock"
 flock -x 8
 bash "$runner" &
@@ -91,6 +97,7 @@ status="$(cat "$test_root/state/status.json")"
 wait "$runner_pid"
 status="$(cat "$test_root/state/status.json")"
 [[ "$status" == *'"status":"completed"'* ]] || fail 'runner did not complete status'
+[[ "$status" == *'"phase":"readiness_verified"'* ]] || fail 'runner did not report verified readiness'
 [[ ! -e "$request_dir/pending.json" ]] || fail 'runner did not consume the request'
 [[ -f "$test_root/installer.called" ]] || fail 'runner did not invoke the fixed installer'
 [[ "$(wc -l < "$test_root/installer.called")" -eq 1 ]] || fail 'runner started more than one installer'
@@ -98,6 +105,19 @@ status="$(cat "$test_root/state/status.json")"
   fail 'root-owned source metadata is not readable by the application account'
 [[ "$(stat -c '%a' "$source/.git/config")" == 644 ]] || \
   fail 'root-owned source metadata files are not readable by the application account'
+
+# The second install is intentionally left stopped. The marker on the earlier
+# release, even for the same commit, cannot verify the newly selected release.
+# Release names have one-second timestamp precision; ensure the isolated fixture
+# allocates a distinct directory for the second invocation.
+sleep 1
+write_request "$target_sha" 'task-stopped-0002'
+NOYRA_UPGRADE_TEST_INSTALL_DELAY=0 NOYRA_UPGRADE_TEST_READY=0 bash "$runner"
+status="$(cat "$test_root/state/status.json")"
+[[ "$status" == *'"status":"completed"'* ]] || fail 'runner did not complete the stopped install'
+[[ "$status" == *'"phase":"installed_not_verified"'* ]] || \
+  fail 'runner reported readiness without evidence for the selected release'
+[[ "$status" == *'"error_code":null'* ]] || fail 'stopped install was reported as an error'
 
 # SHA validation happens before Git or the installer; metacharacters remain data.
 rm -f "$test_root/installer.called"

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import ssl
 import threading
 import time
 from collections.abc import Iterator
@@ -55,15 +56,19 @@ def test_actual_httpcore_header_drip_releases_worker(monkeypatch: pytest.MonkeyP
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
+    listener.settimeout(1)
     stopped = threading.Event()
     finished = threading.Event()
+    header_started = threading.Event()
 
     def serve() -> None:
         try:
             with listener.accept()[0] as peer:
                 peer.settimeout(2)
                 peer.recv(8192)
-                for byte in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 100:
+                peer.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+                header_started.set()
+                for byte in b"a" * 100:
                     if stopped.wait(0.02):
                         break
                     peer.sendall(bytes([byte]))
@@ -72,16 +77,18 @@ def test_actual_httpcore_header_drip_releases_worker(monkeypatch: pytest.MonkeyP
         finally:
             finished.set()
 
-    worker = threading.Thread(target=serve, daemon=True)
-    worker.start()
-    # Loopback fixture only: use the actual httpcore header parser and socket
-    # reads, replacing public DNS and the local TLS handshake.
+    # Exercise the real loopback socket and header parser. TLS is already
+    # bypassed here, so platform CA loading need not consume the drip deadline.
+    ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    monkeypatch.setattr("httpx._config.create_ssl_context", lambda **kwargs: ssl_context)
     monkeypatch.setattr(bounded_http, "public_addresses", lambda *a, **k: ["127.0.0.1"])
     monkeypatch.setattr(bounded_http._PinnedDNSSyncStream, "start_tls", lambda self, *a, **k: self)
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
     try:
         with pytest.raises(TimeoutError):
             release_http.read_release_metadata(
-                f"https://example.test:{listener.getsockname()[1]}/", maximum=100, timeout=0.15
+                f"https://example.test:{listener.getsockname()[1]}/", maximum=100, timeout=0.5
             )
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
@@ -94,6 +101,7 @@ def test_actual_httpcore_header_drip_releases_worker(monkeypatch: pytest.MonkeyP
         listener.close()
         worker.join(2)
     assert finished.is_set()
+    assert header_started.is_set()
 
 
 def test_stable_sequence_shares_one_budget(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -133,8 +141,10 @@ def test_late_connection_cannot_send_headers_after_metadata_timeout(
 
     install_transport(monkeypatch, Transport())
     try:
+        # Give the worker time to enter the controlled transport on a busy host.
+        # The transport remains blocked until the caller returns the timeout.
         with pytest.raises(TimeoutError):
-            release_http.read_release_metadata("https://example.com", maximum=100, timeout=0.1)
+            release_http.read_release_metadata("https://example.com", maximum=100, timeout=1)
         assert entered.is_set()
     finally:
         release.set()
