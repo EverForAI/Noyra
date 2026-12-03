@@ -727,6 +727,10 @@ running fetched installation code. It preserves the installed `base` or `cloud` 
 It delegates backups, atomic release
 switching, readiness checks, and code rollback to the existing installer. If the checked commit
 changes before the runner fetches it, the request is rejected and the page asks you to check again.
+If the service was stopped, the installer preserves that state. The upgrade task can finish with
+`phase: installed_not_verified`. The management page displays this whenever it lacks readiness
+confirmation for the installed release, including when the installer cannot persist its readiness marker.
+`phase: readiness_verified` confirms that the installer recorded a successful readiness check.
 
 Stable is the default. Provision the release reviewer's **public** Ed25519 key
 (base64 raw 32 bytes, independently obtained) as root-owned mode 0644 at

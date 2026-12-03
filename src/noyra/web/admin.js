@@ -378,13 +378,23 @@ function renderUpgradeCheck(result) {
   if (!busy) $("#upgrade-status-label").textContent = result.update_available ? "发现新版本" : "已是最新版本";
   $("#start-upgrade").disabled = !result.update_available || busy || !upgradeStatusAvailable;
 }
+function upgradeStatusLabel(result) {
+  if (result.status === "completed" && result.phase === "installed_not_verified") {
+    return "已安装，就绪未验证";
+  }
+  return upgradeStatusLabels[result.status] || "状态未知";
+}
 function renderUpgradeStatus(result) {
   upgradeStatusAvailable = true;
-  const label = upgradeStatusLabels[result.status] || "状态未知";
+  const label = upgradeStatusLabel(result);
   $("#upgrade-status-label").textContent = result.status === "idle" && upgradeCheckResult
     ? (upgradeCheckResult.update_available ? "发现新版本" : "已是最新版本")
     : label;
-  const phaseLabels = { queued: "等待后台任务启动", fetching: "核对官方版本", installing: "安装与健康检查", completed: "安装与健康检查已完成", failed: "安装器停止了升级", interrupted: "系统重启或进程中断" };
+  const phaseLabels = {
+    queued: "等待后台任务启动", fetching: "核对官方版本", installing: "安装阶段",
+    completed: "安装已完成", readiness_verified: "安装与就绪检查已完成",
+    installed_not_verified: "请核实服务状态", failed: "安装器停止了升级", interrupted: "系统重启或进程中断",
+  };
   const phase = phaseLabels[result.phase] || phaseLabels[result.status] || label;
   let message = result.status === "idle" && upgradeCheckResult
     ? (upgradeCheckResult.update_available ? "目前没有升级任务；检查到新版本后，可以核对信息并手动确认升级。" : "目前没有升级任务，当前已经是最新版本。")
@@ -429,7 +439,7 @@ async function pollUpgradeStatus() {
       if (result.status === "completed") {
         await loadUpgradeCheck(true);
         if (!current()) return;
-        $("#upgrade-status-label").textContent = "升级完成";
+        $("#upgrade-status-label").textContent = upgradeStatusLabel(result);
       }
     }
   } catch (error) {

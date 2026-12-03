@@ -96,6 +96,7 @@ jobs:
           sudo bash tests/shell/test-single-disk-storage-contract.sh
           sudo bash tests/shell/test-control-layout-rollback.sh
           sudo bash tests/shell/test-upgrade-components-rollback.sh
+          bash tests/shell/test-upgrade-runner.sh
           sudo bash tests/shell/test-migration-components-rollback.sh
           sudo "$(command -v python)" -m pytest \
             tests/test_installer_operability.py \
