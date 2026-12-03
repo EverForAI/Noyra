@@ -22,7 +22,7 @@ from noyra.core import (
     StorageLifecycleManager,
     StorageQuota,
 )
-from noyra.core.archive import S3ArchiveProvider
+from noyra.core.archive import ArchiveStagingLedger, S3ArchiveProvider
 
 
 class FakeS3:
@@ -65,10 +65,12 @@ class MemoryArchiveProvider:
 class S3ArchiveProviderTestCase(unittest.TestCase):
     def test_archive_facades_preserve_class_identity(self: Self) -> None:
         from noyra.core.archive_replica_resolver import ArchiveReplicaResolver as ExtractedResolver
+        from noyra.core.archive_staging import ArchiveStagingLedger as ExtractedStagingLedger
         from noyra.core.archive_transfer_queue import ArchiveTransferQueue as ExtractedQueue
 
         self.assertIs(ArchiveTransferQueue, ExtractedQueue)
         self.assertIs(ArchiveReplicaResolver, ExtractedResolver)
+        self.assertIs(ArchiveStagingLedger, ExtractedStagingLedger)
 
     def test_put_get_exists_and_prefix_boundary(self: Self) -> None:
         provider = S3ArchiveProvider(FakeS3(), bucket="noyra", prefix="subject-a")
