@@ -574,6 +574,7 @@ src/noyra/core/__init__.py
 src/noyra/core/actions.py
 src/noyra/core/admission.py
 src/noyra/core/archive.py
+src/noyra/core/archive_replica_resolver.py
 src/noyra/core/archive_storage.py
 src/noyra/core/archive_transfer_queue.py
 src/noyra/core/at_rest.py
