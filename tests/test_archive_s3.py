@@ -24,8 +24,10 @@ from noyra.core import (
 )
 from noyra.core.archive import (
     ArchiveProvider,
+    ArchiveReplicaLedger,
     ArchiveStagingLedger,
     S3ArchiveProvider,
+    archive_object_kind,
     archive_provider_id,
     get_archive_payload,
 )
@@ -82,6 +84,12 @@ class S3ArchiveProviderTestCase(unittest.TestCase):
         from noyra.core.archive_provider import (
             get_archive_payload as extracted_get_payload,
         )
+        from noyra.core.archive_replica_ledger import (
+            ArchiveReplicaLedger as ExtractedReplicaLedger,
+        )
+        from noyra.core.archive_replica_ledger import (
+            archive_object_kind as extracted_object_kind,
+        )
         from noyra.core.archive_replica_resolver import ArchiveReplicaResolver as ExtractedResolver
         from noyra.core.archive_staging import ArchiveStagingLedger as ExtractedStagingLedger
         from noyra.core.archive_transfer_queue import ArchiveTransferQueue as ExtractedQueue
@@ -89,6 +97,8 @@ class S3ArchiveProviderTestCase(unittest.TestCase):
         self.assertIs(ArchiveTransferQueue, ExtractedQueue)
         self.assertIs(ArchiveReplicaResolver, ExtractedResolver)
         self.assertIs(ArchiveStagingLedger, ExtractedStagingLedger)
+        self.assertIs(ArchiveReplicaLedger, ExtractedReplicaLedger)
+        self.assertIs(archive_object_kind, extracted_object_kind)
         self.assertIs(ArchiveProvider, ExtractedProvider)
         self.assertIs(S3ArchiveProvider, ExtractedS3Provider)
         self.assertIs(archive_provider_id, extracted_provider_id)
