@@ -72,6 +72,9 @@ class MemoryArchiveProvider:
 
 class S3ArchiveProviderTestCase(unittest.TestCase):
     def test_archive_facades_preserve_class_identity(self: Self) -> None:
+        from noyra.core.archive_coordinator import (
+            CloudArchiveCoordinator as ExtractedCoordinator,
+        )
         from noyra.core.archive_provider import (
             ArchiveProvider as ExtractedProvider,
         )
@@ -95,6 +98,7 @@ class S3ArchiveProviderTestCase(unittest.TestCase):
         from noyra.core.archive_transfer_queue import ArchiveTransferQueue as ExtractedQueue
 
         self.assertIs(ArchiveTransferQueue, ExtractedQueue)
+        self.assertIs(CloudArchiveCoordinator, ExtractedCoordinator)
         self.assertIs(ArchiveReplicaResolver, ExtractedResolver)
         self.assertIs(ArchiveStagingLedger, ExtractedStagingLedger)
         self.assertIs(ArchiveReplicaLedger, ExtractedReplicaLedger)
