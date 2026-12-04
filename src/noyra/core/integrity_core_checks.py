@@ -18,11 +18,13 @@ from .errors import IntegrityError
 from .event_archive import EventArchiveVerificationLimits
 from .events import EventStore
 from .integrity import (
+    _durable_int,
+    _required_row,
+)
+from .integrity_contracts import (
     IntegrityCheckOutcome,
     IntegrityContext,
-    _durable_int,
     _IntegrityBudgetExceeded,
-    _required_row,
 )
 from .resilience import LongRunResilience
 from .snapshots import SnapshotStore

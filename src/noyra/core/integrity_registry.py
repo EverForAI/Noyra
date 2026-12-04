@@ -17,6 +17,13 @@ from .errors import (
     PayloadLimitError,
 )
 from .integrity import (
+    _bounded_details,
+    _durable_int,
+    _mapping_detail,
+    _report_status,
+    _sqlite_length_limit,
+)
+from .integrity_contracts import (
     INTEGRITY_PROCESS_POLL_SECONDS,
     INTEGRITY_REGISTRY_VERSION,
     INTEGRITY_REPORT_FORMAT_VERSION,
@@ -32,16 +39,11 @@ from .integrity import (
     IntegrityReport,
     IntegritySeverity,
     IntegrityStatus,
-    _bounded_details,
     _BudgetedConnection,
-    _durable_int,
     _IntegrityBudget,
     _IntegrityBudgetExceeded,
     _is_sqlite_corruption,
-    _mapping_detail,
-    _report_status,
     _SnapshotDatabase,
-    _sqlite_length_limit,
 )
 from .payload_codec import payload_read_budget
 from .storage import StorageLayout

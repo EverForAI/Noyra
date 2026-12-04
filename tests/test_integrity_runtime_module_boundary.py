@@ -87,3 +87,38 @@ def test_shared_bounded_reader_is_resolved_from_the_integrity_facade() -> None:
 
     assert callable(integrity_model_checks._read_bounded_file)
     assert callable(integrity._read_bounded_file)
+
+
+def test_integrity_contract_types_remain_available_and_serializable() -> None:
+    from noyra.core import integrity, integrity_contracts
+    from noyra.core.integrity import (
+        IntegrityAuditLimits as facade_limits,
+    )
+    from noyra.core.integrity import (
+        IntegrityCheckOutcome as facade_outcome,
+    )
+    from noyra.core.integrity import (
+        IntegrityContext as facade_context,
+    )
+    from noyra.core.integrity_contracts import (
+        IntegrityAuditLimits as contracts_limits,
+    )
+    from noyra.core.integrity_contracts import (
+        IntegrityCheckOutcome as contracts_outcome,
+    )
+    from noyra.core.integrity_contracts import (
+        IntegrityContext as contracts_context,
+    )
+
+    assert facade_limits is contracts_limits
+    assert facade_outcome is contracts_outcome
+    assert facade_context is contracts_context
+    assert pickle.loads(pickle.dumps(facade_outcome)) is facade_outcome
+    instance_pickle = pickle.dumps(facade_outcome(), protocol=0)
+    legacy_pickle = instance_pickle.replace(
+        b"noyra.core.integrity_contracts", b"noyra.core.integrity"
+    )
+    assert pickle.loads(legacy_pickle) == facade_outcome()
+    assert pickle.loads(pickle.dumps(facade_outcome())) == facade_outcome()
+    assert integrity._IntegrityBudgetExceeded is integrity_contracts._IntegrityBudgetExceeded
+    assert "IntegrityContext" in dir(integrity)

@@ -13,12 +13,22 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from . import integrity as _integrity
 from .database import Database
 from .events import EventStore
-from .integrity import (
-    _INTEGRITY_META_CHECK_IDS,
-    _INTEGRITY_POLICY_MODES,
-    _INTEGRITY_PROFILES,
-    _INTEGRITY_SEVERITIES,
-    _INTEGRITY_STATUSES,
+from .integrity_contracts import (
+    _INTEGRITY_META_CHECK_IDS as _INTEGRITY_META_CHECK_IDS,
+)
+from .integrity_contracts import (
+    _INTEGRITY_POLICY_MODES as _INTEGRITY_POLICY_MODES,
+)
+from .integrity_contracts import (
+    _INTEGRITY_PROFILES as _INTEGRITY_PROFILES,
+)
+from .integrity_contracts import (
+    _INTEGRITY_SEVERITIES as _INTEGRITY_SEVERITIES,
+)
+from .integrity_contracts import (
+    _INTEGRITY_STATUSES as _INTEGRITY_STATUSES,
+)
+from .integrity_contracts import (
     INTEGRITY_REPORT_FORMAT_VERSION,
     INTEGRITY_REPORT_RETENTION,
     INTEGRITY_SHARD_RETRY_LIMIT,
@@ -28,12 +38,12 @@ from .integrity import (
     IntegrityFinding,
     IntegrityPolicyMode,
     IntegrityProfile,
-    IntegrityRegistry,
     IntegrityReport,
     IntegritySeverity,
     IntegrityStatus,
 )
 from .integrity_evidence import EvidenceRead
+from .integrity_registry import IntegrityRegistry
 from .storage import StorageLayout
 from .types import content_hash
 
