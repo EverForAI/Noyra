@@ -612,6 +612,7 @@ src/noyra/core/integrity_archive.py
 src/noyra/core/integrity_evidence.py
 src/noyra/core/integrity_knowledge.py
 src/noyra/core/integrity_provenance.py
+src/noyra/core/integrity_registry.py
 src/noyra/core/integrity_runtime.py
 src/noyra/core/integrity_secrets.py
 src/noyra/core/integrity_watchdog.py

@@ -50,3 +50,14 @@ def test_secret_and_transport_checkers_remain_available_from_the_integrity_facad
     assert integrity._check_secret_file_intents is integrity_secrets._check_secret_file_intents
     assert integrity._check_transport is integrity_secrets._check_transport
     assert callable(integrity._read_bounded_file)
+
+
+def test_integrity_registry_import_paths_preserve_class_identity() -> None:
+    from noyra.core import IntegrityRegistry as package_registry
+    from noyra.core import integrity
+    from noyra.core.integrity import IntegrityRegistry as facade_registry
+    from noyra.core.integrity_registry import IntegrityRegistry as registry_module_class
+
+    assert package_registry is facade_registry is registry_module_class
+    assert facade_registry.__module__ == "noyra.core.integrity_registry"
+    assert "IntegrityRegistry" in dir(integrity)
