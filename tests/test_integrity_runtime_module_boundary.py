@@ -42,3 +42,11 @@ def test_common_knowledge_checker_remains_available_from_the_integrity_facade() 
     from noyra.core import integrity, integrity_knowledge
 
     assert integrity._check_common_knowledge is integrity_knowledge._check_common_knowledge
+
+
+def test_secret_and_transport_checkers_remain_available_from_the_integrity_facade() -> None:
+    from noyra.core import integrity, integrity_secrets
+
+    assert integrity._check_secret_file_intents is integrity_secrets._check_secret_file_intents
+    assert integrity._check_transport is integrity_secrets._check_transport
+    assert callable(integrity._read_bounded_file)
