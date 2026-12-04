@@ -23,3 +23,16 @@ def test_provenance_helpers_remain_available_from_the_integrity_facade() -> None
         integrity_provenance._verify_management_audit_provenance
     )
     assert integrity._WALLET_AUDIT_REFERENCES is integrity_provenance._WALLET_AUDIT_REFERENCES
+
+
+def test_archive_checkers_remain_available_from_the_integrity_facade() -> None:
+    from noyra.core import integrity, integrity_archive
+
+    assert integrity._verify_archive_keyring_revisions is (
+        integrity_archive._verify_archive_keyring_revisions
+    )
+    assert integrity._verify_archive_staging_manifests is (
+        integrity_archive._verify_archive_staging_manifests
+    )
+    assert integrity._archive_budget_checkpoint is integrity_archive._archive_budget_checkpoint
+    assert integrity._ARCHIVE_STAGING_KINDS is integrity_archive._ARCHIVE_STAGING_KINDS
