@@ -835,7 +835,9 @@ src/noyra/model/openai_compatible.py
 src/noyra/model/provider.py
 src/noyra/model/reasoning.py
 src/noyra/model/request_identity.py
+src/noyra/model/resource_store.py
 src/noyra/model/resources.py
+src/noyra/model/routed_gateway.py
 src/noyra/model/types.py
 src/noyra/model/wire.py
 src/noyra/monitoring.py

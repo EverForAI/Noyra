@@ -4212,7 +4212,7 @@ def _check_model_ledger(context: IntegrityContext) -> Mapping[str, Any]:
 
 
 def _check_model_resources(context: IntegrityContext) -> object:
-    from noyra.model.resources import CognitiveResourceStore
+    from noyra.model.resource_store import CognitiveResourceStore
 
     store = object.__new__(CognitiveResourceStore)
     store.database = context.database

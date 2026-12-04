@@ -151,7 +151,7 @@ def test_previously_accepted_literal_can_still_be_read_disabled_and_revoked(tmp_
     # Reproduce the old admission policy through the real configure path:
     # normal pydantic type, store writes, hashes, policies and revisions.
     legacy = proposal("https://models.example/v1").model_copy(update={"base_url": url})
-    with patch("noyra.model.resources._normalize_public_model_url", return_value=url):
+    with patch("noyra.model.resource_store._normalize_public_model_url", return_value=url):
         group = store.configure(subject, legacy, actor="operator")
     with database.connection() as connection:
         before = [

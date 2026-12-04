@@ -73,6 +73,11 @@ def resources_for(
     return store, group
 
 
+def _advance_resource_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    for module in ("noyra.model.resource_store", "noyra.model.routed_gateway"):
+        monkeypatch.setattr(f"{module}.utc_now", lambda: "2099-01-01T00:00:00+00:00")
+
+
 async def complete(gateway: RoutedModelGateway, subject: str, purpose: str, key: str) -> Any:
     return await gateway.complete_structured(
         subject,
@@ -113,7 +118,7 @@ async def test_business_round_unknown_cannot_be_bypassed_by_old_counter_keys(
         await complete(gateway, "audit-subject", purpose, "pre-upgrade:counter:1")
     first_identity = business_request_key(database, "audit-subject", purpose)
     assert first_identity == "pre-upgrade:counter:1"
-    monkeypatch.setattr("noyra.model.resources.utc_now", lambda: "2099-01-01T00:00:00+00:00")
+    _advance_resource_clock(monkeypatch)
     reopened = RoutedModelGateway(
         Database(database.path), "audit-subject", store, provider_factory=lambda _: provider
     )
@@ -163,7 +168,7 @@ async def test_real_reflection_finishes_sleep_without_resending_unknown_call(
     assert len(attempts) == 1 and attempts[0].status == "unknown"
     request_key = business_request_key(kernel.database, kernel.subject_id, unknown_call.purpose)
 
-    monkeypatch.setattr("noyra.model.resources.utc_now", lambda: "2099-01-01T00:00:00+00:00")
+    _advance_resource_clock(monkeypatch)
     loop = AutonomyLoop(kernel, reflection_hook=cognition.propose)
     for action in ("reflection_committed", "deep_sleep_entered", "wake_started", "wake_completed"):
         assert (await loop.tick()).action == action
@@ -226,7 +231,7 @@ async def test_known_failure_advances_identity_but_other_rounds_do_not(
         await complete(gateway, "audit-subject", purpose, first)
     second = business_request_key(database, "audit-subject", purpose)
     assert first != second
-    monkeypatch.setattr("noyra.model.resources.utc_now", lambda: "2099-01-01T00:00:00+00:00")
+    _advance_resource_clock(monkeypatch)
     assert (await complete(gateway, "audit-subject", purpose, second)).output.ok
     assert len(provider.requests) == 2
     assert (
@@ -1081,7 +1086,7 @@ async def test_settled_business_history_does_not_trip_the_unresolved_route_bound
                 tuple(row[column] for column in columns),
             )
     next_key = business_request_key(database, subject, purpose)
-    monkeypatch.setattr("noyra.model.resources.utc_now", lambda: "2099-01-01T00:00:00+00:00")
+    _advance_resource_clock(monkeypatch)
     with pytest.raises(ProviderCallError):
         await complete(gateway, subject, purpose, next_key)
     assert len(gateway.ledger.unknown_calls(subject)) == 1
@@ -1158,7 +1163,7 @@ async def test_business_generation_cannot_reuse_consumed_unknown_retry_authoriza
     with pytest.raises(ProviderCallError):
         await complete(gateway, subject, purpose, business_request_key(database, subject, purpose))
     assert gateway.ledger.get_call(call.call_id).status == "failed"
-    monkeypatch.setattr("noyra.model.resources.utc_now", lambda: "2099-01-01T00:00:00+00:00")
+    _advance_resource_clock(monkeypatch)
     with pytest.raises(ProviderCallError, match="quarantined"):
         await complete(gateway, subject, purpose, business_request_key(database, subject, purpose))
     assert len(provider.requests) == 2

@@ -213,7 +213,7 @@ class ModelLedger:
             if expected_resource_revision is not None and not group_exists:
                 raise ModelAuthorizationError("model resource is unavailable")
             if group_exists:
-                from .resources import CognitiveResourceStore, RoutedModelGateway
+                from .resource_store import CognitiveResourceStore, resource_group_limits
 
                 group_row = CognitiveResourceStore._get_group_row(
                     connection, group_id, subject_id=call["subject_id"]
@@ -239,7 +239,7 @@ class ModelLedger:
                     and group.limit_revision != expected_resource_revision
                 ):
                     raise ModelAuthorizationError("model resource changed before authorization")
-                limits = RoutedModelGateway._limits_for_group(group)
+                limits = resource_group_limits(group)
                 if pool_limits is not None and refresh_pool_limits:
                     groups = [
                         CognitiveResourceStore._from_group_row(connection, row)
@@ -386,7 +386,7 @@ class ModelLedger:
         ).fetchone()
         if key is None or key["status"] == "revoked" or key["key_fingerprint"] != fingerprint:
             raise ModelAuthorizationError("model credential authorization changed")
-        from .resources import CognitiveResourceStore
+        from .resource_store import CognitiveResourceStore
 
         CognitiveResourceStore._from_key_row(key)
 
@@ -464,7 +464,7 @@ class ModelLedger:
             raise ModelAuthorizationError("private source has been withdrawn")
         self._check_key(connection, call, key_id, fingerprint)
         if revision is not None:
-            from .resources import CognitiveResourceStore
+            from .resource_store import CognitiveResourceStore
 
             group = connection.execute(
                 "SELECT * FROM cognitive_resource_groups WHERE group_id=? AND subject_id=?",

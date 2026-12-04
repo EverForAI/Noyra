@@ -50,8 +50,9 @@ class _Clock(datetime):
 def clock(monkeypatch: pytest.MonkeyPatch) -> type[_Clock]:
     _Clock.value = datetime(2026, 10, 1, tzinfo=UTC)
     monkeypatch.setattr("noyra.model.capabilities.datetime", _Clock)
-    monkeypatch.setattr("noyra.model.resources.datetime", _Clock)
-    monkeypatch.setattr("noyra.model.resources.utc_now", lambda: _Clock.value.isoformat())
+    for module in ("noyra.model.resource_store", "noyra.model.routed_gateway"):
+        monkeypatch.setattr(f"{module}.datetime", _Clock)
+        monkeypatch.setattr(f"{module}.utc_now", lambda: _Clock.value.isoformat())
     monkeypatch.setattr("noyra.core.provider_health.datetime", _Clock)
     return _Clock
 
