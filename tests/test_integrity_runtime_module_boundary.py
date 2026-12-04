@@ -13,3 +13,13 @@ def test_integrity_runtime_controller_import_paths_preserve_class_identity() -> 
     assert facade_controller.__module__ == "noyra.core.integrity_runtime"
     assert "IntegrityRuntimeController" in dir(integrity)
     assert pickle.loads(pickle.dumps(facade_controller)) is facade_controller
+
+
+def test_provenance_helpers_remain_available_from_the_integrity_facade() -> None:
+    from noyra.core import integrity, integrity_provenance
+
+    assert integrity._provenance_text is integrity_provenance._provenance_text
+    assert integrity._verify_management_audit_provenance is (
+        integrity_provenance._verify_management_audit_provenance
+    )
+    assert integrity._WALLET_AUDIT_REFERENCES is integrity_provenance._WALLET_AUDIT_REFERENCES
