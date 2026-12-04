@@ -114,18 +114,44 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
         assert failure_message in failed_log.read_text(encoding="utf-8")
 
 
-def test_ci_job_keeps_matrix_and_runs_all_checks() -> None:
+def test_ci_job_keeps_matrix_and_runs_fast_quality_checks_before_full_suite() -> None:
     workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "os: [ubuntu-24.04, windows-2022]" in workflow
-    assert 'python-version: ["3.11", "3.12"]' in workflow
-    assert workflow.index(
-        "tests/test_public_archive.py::test_public_schema_has_fixed_reviewed_fingerprints"
-    ) < workflow.index("python scripts/run-ci-tests.py --workers 2")
+    preflight = workflow.split("  fast-quality:", 1)[1].split("\n  test:", 1)[0]
+    test_job = workflow.split("  test:", 1)[1].split("\n  docker:", 1)[0]
+    assert "runs-on: ubuntu-24.04" in preflight
+    assert "    needs:" not in preflight  # The preflight and full matrix start independently.
+    assert 'python-version: "3.12"' in preflight
     for command in (
-        "audit-m41.py --scope targeted --profile smoke",
         "ruff check .",
         "ruff format --check .",
         "mypy src tests",
-        "pip_audit",
+        "pip_audit -r requirements.lock --no-deps --disable-pip",
+        "pip_audit -r requirements.lock -r requirements-cloud.lock --no-deps --disable-pip",
+        "pip_audit -r requirements-dev.lock --no-deps --disable-pip",
     ):
-        assert command in workflow
+        assert command in preflight
+    assert "os: [ubuntu-24.04, windows-2022]" in test_job
+    assert 'python-version: ["3.11", "3.12"]' in test_job
+    fingerprint = test_job.index(
+        "tests/test_public_archive.py::test_public_schema_has_fixed_reviewed_fingerprints"
+    )
+    smoke_audit = test_job.index("audit-m41.py --scope targeted --profile smoke")
+    full_suite = test_job.index("python scripts/run-ci-tests.py --workers 2")
+    assert fingerprint < smoke_audit < full_suite
+    assert "Verify Ubuntu installer backup boundary" in test_job
+    # Preserve the original per-environment checks and SBOMs; the parallel
+    # preflight adds early feedback but does not replace any matrix validation.
+    for command in (
+        "ruff check .",
+        "ruff format --check .",
+        "mypy src tests",
+        "pip_audit -r requirements.lock --no-deps --disable-pip",
+        "pip_audit -r requirements.lock -r requirements-cloud.lock --no-deps --disable-pip",
+        "pip_audit -r requirements-dev.lock --no-deps --disable-pip",
+    ):
+        assert command in test_job
+    audit_steps = [line.strip() for line in test_job.splitlines() if "python -m pip_audit" in line]
+    assert len(audit_steps) == 4
+    assert sum("-f cyclonedx-json" in step for step in audit_steps) == 1
+    assert "name: sbom-${{ matrix.os }}-${{ matrix.python-version }}" in test_job
+    assert "fail-fast: false" in test_job

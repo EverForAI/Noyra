@@ -220,6 +220,7 @@ docs/deployment/local-wallet.md
 docs/deployment/migration.md
 docs/deployment/remote-validation.md
 docs/deployment/research-preview.md
+docs/deployment/runtime-data-compatibility.md
 docs/deployment/runtime-observation.md
 docs/deployment/setup-modes.md
 docs/deployment/signer-credentials.md

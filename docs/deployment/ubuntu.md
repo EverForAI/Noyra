@@ -711,6 +711,9 @@ For releases containing schema117, also follow the
 [workflow publication upgrade notes](workflow-publication-upgrade.md) for matched
 backup material, unfinished requests and database rollback boundaries.
 
+For the reviewed runtime/schema and recovery-format boundaries, also consult the
+[runtime, database, and recovery compatibility table](runtime-data-compatibility.md).
+
 After a native Ubuntu installation that includes the upgrade runner, open the HTTPS management page
 and use **总览 → Noyra 版本与升级**. Select **检查最新版本** to read the official GitHub stable release
 commit, then review its short SHA, commit time, and title before selecting **升级到最新版** and
@@ -909,6 +912,7 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   their UTC offset; do not assume a local-midnight reset when reconciling provider invoices.
 - Telegram, Feishu, QQ and WeChat are configured as operator-owned HTTPS adapters; email uses an
   SMTP endpoint. A message is only an intent until its delivery record reaches `delivered`.
+  For QQ AppSecret custody and rotation, follow the [inbound authentication guidance](../development/inbound-authentication-retries.md#qq-appsecret-custody-and-rotation).
 - Long-term memory recall is local and consumes no model token. Recall access history and
   consolidation decisions are included in the developer export. Consolidation archives weak
   inactive memories instead of deleting them; tune its interval, age thresholds and minimum active
