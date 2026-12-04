@@ -70,3 +70,20 @@ def test_core_database_checkers_remain_available_from_the_integrity_facade() -> 
     assert integrity._check_event_payloads is integrity_core_checks._check_event_payloads
     assert integrity._check_storage_boundary is integrity_core_checks._check_storage_boundary
     assert integrity.os is integrity_core_checks.os
+
+
+def test_model_checkers_remain_available_from_the_integrity_facade() -> None:
+    from noyra.core import integrity, integrity_model_checks
+
+    assert integrity._check_model_ledger is integrity_model_checks._check_model_ledger
+    assert integrity._check_model_resources is integrity_model_checks._check_model_resources
+    assert integrity._check_embedding_resources is (
+        integrity_model_checks._check_embedding_resources
+    )
+
+
+def test_shared_bounded_reader_is_resolved_from_the_integrity_facade() -> None:
+    from noyra.core import integrity, integrity_model_checks
+
+    assert callable(integrity_model_checks._read_bounded_file)
+    assert callable(integrity._read_bounded_file)
