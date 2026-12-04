@@ -36,3 +36,9 @@ def test_archive_checkers_remain_available_from_the_integrity_facade() -> None:
     )
     assert integrity._archive_budget_checkpoint is integrity_archive._archive_budget_checkpoint
     assert integrity._ARCHIVE_STAGING_KINDS is integrity_archive._ARCHIVE_STAGING_KINDS
+
+
+def test_common_knowledge_checker_remains_available_from_the_integrity_facade() -> None:
+    from noyra.core import integrity, integrity_knowledge
+
+    assert integrity._check_common_knowledge is integrity_knowledge._check_common_knowledge
