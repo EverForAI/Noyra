@@ -61,3 +61,12 @@ def test_integrity_registry_import_paths_preserve_class_identity() -> None:
     assert package_registry is facade_registry is registry_module_class
     assert facade_registry.__module__ == "noyra.core.integrity_registry"
     assert "IntegrityRegistry" in dir(integrity)
+
+
+def test_core_database_checkers_remain_available_from_the_integrity_facade() -> None:
+    from noyra.core import integrity, integrity_core_checks
+
+    assert integrity._check_schema_contract is integrity_core_checks._check_schema_contract
+    assert integrity._check_event_payloads is integrity_core_checks._check_event_payloads
+    assert integrity._check_storage_boundary is integrity_core_checks._check_storage_boundary
+    assert integrity.os is integrity_core_checks.os
