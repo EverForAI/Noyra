@@ -274,7 +274,12 @@ def _verify_operation_management_audit(
         if actor != "web-anonymous" or payload["path"] != "/admin/session":
             raise IntegrityError(f"{label} login evidence is invalid")
         return
-    if actor not in {"web-admin", "web-operator", "web-break_glass"}:
+    standard_management_actors = {"web-admin", "web-operator", "web-break_glass"}
+    upgrade_approver_action = actor == "web-upgrade-approver" and action in {
+        "admin_upgrade_rejected",
+        "admin_upgrade_started",
+    }
+    if actor not in standard_management_actors and not upgrade_approver_action:
         raise IntegrityError(f"{label} management actor is invalid")
     if action == "retention_batch_run":
         from .retention import RETENTION_REGISTRY

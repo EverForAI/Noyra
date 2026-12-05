@@ -975,7 +975,8 @@ paths:
     post:
       tags: [configuration]
       operationId: startAdminUpgrade
-      security: [{ operatorBearer: [] }]
+      description: In separate upgrade-start mode, this operation requires the upgrade approver bearer. The operator role still serves version and status reads.
+      security: [{ operatorBearer: [] }, { upgradeApproverBearer: [] }]
       requestBody:
         required: true
         content:
@@ -994,6 +995,7 @@ paths:
           content: { application/json: { schema: { type: object, additionalProperties: true } } }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -2583,12 +2585,14 @@ paths:
     post:
       tags: [configuration]
       operationId: grantCapability
-      security: [{ operatorBearer: [] }]
+      description: In separate grant mode, all capability types require the capability approver bearer. The server records the authenticated role as issuer.
+      security: [{ operatorBearer: [] }, { capabilityApproverBearer: [] }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '201': { $ref: '#/components/responses/JsonObject' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
   /api/v1/config/capabilities/{grantId}/revoke:
     post:
@@ -3299,6 +3303,14 @@ components:
       type: http
       scheme: bearer
       description: NOYRA_EXPORT_TOKEN or break-glass/admin bearer; also grants management reads. Browser sessions and operator/read bearers cannot export; export policy gates still apply.
+    capabilityApproverBearer:
+      type: http
+      scheme: bearer
+      description: Dedicated bearer for issuing capability grants in separate grant mode.
+    upgradeApproverBearer:
+      type: http
+      scheme: bearer
+      description: Dedicated bearer for queuing upgrades in separate upgrade-start mode.
   parameters:
     PublicArchiveLimit:
       name: limit

@@ -35,6 +35,10 @@ class ServiceSettings(BaseModel):
     operator_token_file: Path | None = None
     export_token: SecretStr | None = None
     break_glass_token: SecretStr | None = None
+    capability_grants_require_separate_token: bool = False
+    capability_approver_token: SecretStr | None = None
+    upgrade_start_require_separate_token: bool = False
+    upgrade_approver_token: SecretStr | None = None
     allow_insecure_non_loopback: bool = False
     max_http_threads: int = Field(default=32, ge=4, le=512)
     request_rate_limit_per_minute: int = Field(default=120, ge=10, le=100_000)
@@ -217,6 +221,8 @@ class ServiceSettings(BaseModel):
         "operator_token",
         "export_token",
         "break_glass_token",
+        "capability_approver_token",
+        "upgrade_approver_token",
     )
     @classmethod
     def validate_admin_token(cls, value: SecretStr | None) -> SecretStr | None:
@@ -304,6 +310,16 @@ class ServiceSettings(BaseModel):
             and self.volume_attestation_path is None
         ):
             raise ValueError("attested at-rest mode needs NOYRA_VOLUME_ATTESTATION_PATH")
+        if self.capability_grants_require_separate_token != (
+            self.capability_approver_token is not None
+        ):
+            raise ValueError(
+                "separate capability grant mode and its token must be configured together"
+            )
+        if self.upgrade_start_require_separate_token != (self.upgrade_approver_token is not None):
+            raise ValueError(
+                "separate upgrade start mode and its token must be configured together"
+            )
         tokens = {
             name: secret.get_secret_value().strip()
             for name, secret in (
@@ -312,6 +328,8 @@ class ServiceSettings(BaseModel):
                 ("operator_token", self.operator_token),
                 ("export_token", self.export_token),
                 ("break_glass_token", self.break_glass_token),
+                ("capability_approver_token", self.capability_approver_token),
+                ("upgrade_approver_token", self.upgrade_approver_token),
             )
             if secret is not None
         }
@@ -395,6 +413,20 @@ class ServiceSettings(BaseModel):
                 label="operator token",
                 allow_inline=profile != "production",
             )
+            capability_approver_token = read_env_secret(
+                value_var="NOYRA_CAPABILITY_APPROVER_TOKEN",
+                file_var="NOYRA_CAPABILITY_APPROVER_TOKEN_FILE",
+                credential_var="NOYRA_CAPABILITY_APPROVER_TOKEN_CREDENTIAL",
+                label="capability approver token",
+                allow_inline=profile != "production",
+            )
+            upgrade_approver_token = read_env_secret(
+                value_var="NOYRA_UPGRADE_APPROVER_TOKEN",
+                file_var="NOYRA_UPGRADE_APPROVER_TOKEN_FILE",
+                credential_var="NOYRA_UPGRADE_APPROVER_TOKEN_CREDENTIAL",
+                label="upgrade approver token",
+                allow_inline=profile != "production",
+            )
         except CredentialError as error:
             raise ValueError(str(error)) from error
         try:
@@ -430,6 +462,18 @@ class ServiceSettings(BaseModel):
             operator_token_file=operator_token_file,
             export_token=SecretStr(export_token) if export_token else None,
             break_glass_token=SecretStr(break_glass_token) if break_glass_token else None,
+            capability_grants_require_separate_token=cls._environment_flag(
+                "NOYRA_CAPABILITY_GRANTS_REQUIRE_SEPARATE_TOKEN", "false"
+            ),
+            capability_approver_token=(
+                SecretStr(capability_approver_token) if capability_approver_token else None
+            ),
+            upgrade_start_require_separate_token=cls._environment_flag(
+                "NOYRA_UPGRADE_START_REQUIRE_SEPARATE_TOKEN", "false"
+            ),
+            upgrade_approver_token=(
+                SecretStr(upgrade_approver_token) if upgrade_approver_token else None
+            ),
             allow_insecure_non_loopback=cls._environment_flag(
                 "NOYRA_ALLOW_INSECURE_NON_LOOPBACK", "false"
             ),

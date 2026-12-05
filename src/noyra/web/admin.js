@@ -140,6 +140,8 @@ const migrationRiskErrors = {
   migration_local_wallet_confirmation_required: "开启本地钱包迁移前必须再次确认风险",
 };
 const upgradeErrorLabels = {
+  upgrade_approver_required: "此实例要求使用升级专用凭据，请通过 API 提交升级请求",
+  capability_approver_required: "此实例要求使用能力授予专用凭据，请通过 API 提交授予请求",
   model_cost_only_pricing_unknown: "调用已阻止：仅启用成本上限但价格未知，请填写单价或同时启用次数/Token上限",
   upgrade_no_stable_release: "尚无可用的正式 Release；当前仍使用正式发布通道",
   upgrade_remote_rate_limited: "GitHub 请求额度已用尽，请稍后重试",

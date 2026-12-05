@@ -51,6 +51,24 @@ break-glass 只接受直接 Bearer 使用，不能交换成浏览器会话；拒
 专门的 break-glass 审计报告；业务操作按各自实现留痕。持有该 token 不等于
 已完成[安全模型](../security-model.md#5-隐私)要求的故障访问记录和事后复核。
 
+## 能力授予与升级启动分权
+
+现有部署默认使用通用运营授权。可独立启用以下两个专用角色，每个角色的开关和凭据需一起配置。
+
+| 开关 | 专用凭据来源 | 对应操作 |
+| --- | --- | --- |
+| `NOYRA_CAPABILITY_GRANTS_REQUIRE_SEPARATE_TOKEN=true` | `NOYRA_CAPABILITY_APPROVER_TOKEN_FILE` 或 `NOYRA_CAPABILITY_APPROVER_TOKEN_CREDENTIAL` | `POST /api/v1/config/capabilities`，涵盖全部能力类型 |
+| `NOYRA_UPGRADE_START_REQUIRE_SEPARATE_TOKEN=true` | `NOYRA_UPGRADE_APPROVER_TOKEN_FILE` 或 `NOYRA_UPGRADE_APPROVER_TOKEN_CREDENTIAL` | `POST /api/v1/admin/upgrade` |
+
+启用后，运营者、兼容 admin、break-glass 和浏览器会话提交对应操作均会收到 403。
+专用凭据通过受信客户端直接调用各自的 API，并使用与其他角色互异的令牌。生产实例
+从受保护文件或 systemd 凭据加载令牌。两个角色各自记录为 `web-capability-approver`
+和 `web-upgrade-approver`。能力记录的 `issuer` 由服务端按认证角色写入，请求输入仍接受
+原有 `issuer` 字段。该归因记录角色，单人部署可继续使用原授权路径。
+
+运营者仍可查看能力清单和升级版本、状态。运营和 break-glass 的撤销入口继续可用，
+撤销请求需填写理由。专用凭据的权限仅包含表中的单项操作。旧 `/api/` 别名应用同一规则。
+
 ## 验证范围
 
 `tests/test_management_role_boundaries.py` 通过真实本机 HTTP 验证两个 API

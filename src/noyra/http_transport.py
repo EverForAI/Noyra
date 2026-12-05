@@ -652,6 +652,8 @@ def handler_type(
                     owner.settings.admin_token,
                 ),
                 "break_glass": (owner.settings.break_glass_token,),
+                "capability-approver": (owner.settings.capability_approver_token,),
+                "upgrade-approver": (owner.settings.upgrade_approver_token,),
             }
             if required_role not in allowed:
                 return False

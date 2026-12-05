@@ -3,18 +3,29 @@ from __future__ import annotations
 import hashlib
 import json
 import zipfile
+from collections.abc import Iterator
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
+from pydantic import SecretStr, ValidationError
 
-from noyra.core import EventStore
-from noyra.service import NoyraHTTPServer
+from noyra.capability import CapabilityIntegrity
+from noyra.core import EventStore, SubjectKernel
+from noyra.core.types import content_hash
+from noyra.core.upgrade import UpgradeError
+from noyra.service import NoyraHTTPServer, ServiceSettings
 from test_authentication_input_contract import TOKENS, call
 from test_authentication_input_contract import server as server
+
+CAPABILITY_APPROVER_TOKEN = "synthetic-capability-approver-" + "c" * 40
+UPGRADE_APPROVER_TOKEN = "synthetic-upgrade-approver-" + "u" * 40
+CAPABILITY_APPROVER_BEARER = {"Authorization": f"Bearer {CAPABILITY_APPROVER_TOKEN}"}
+UPGRADE_APPROVER_BEARER = {"Authorization": f"Bearer {UPGRADE_APPROVER_TOKEN}"}
 
 
 def authorization(role: str) -> dict[str, str]:
@@ -252,3 +263,326 @@ def test_real_private_runtime_artifact_requires_export_capability_for_download(
         exported = b"\n".join(archive.read(name) for name in archive.namelist())
     assert private.encode() in exported
     assert all(token.encode() not in exported for token in TOKENS.values())
+
+
+@pytest.fixture
+def separate_approval_server(tmp_path: Path) -> Iterator[NoyraHTTPServer]:
+    settings = ServiceSettings(
+        data_dir=tmp_path,
+        subject_id="capability-role-contract",
+        genesis_hash=content_hash("capability-role-contract"),
+        port=0,
+        admin_token=SecretStr(TOKENS["admin"]),
+        operator_token=SecretStr(TOKENS["operator"]),
+        read_token=SecretStr(TOKENS["read"]),
+        export_token=SecretStr(TOKENS["export"]),
+        break_glass_token=SecretStr(TOKENS["break_glass"]),
+        capability_grants_require_separate_token=True,
+        capability_approver_token=SecretStr(CAPABILITY_APPROVER_TOKEN),
+        upgrade_start_require_separate_token=True,
+        upgrade_approver_token=SecretStr(UPGRADE_APPROVER_TOKEN),
+    )
+    kernel = SubjectKernel(tmp_path / "noyra.sqlite3", settings.subject_id, settings.genesis_hash)
+    kernel.boot()
+    kernel.orient()
+    kernel.activate()
+    http = NoyraHTTPServer(kernel, settings)
+    http.start()
+    try:
+        yield http
+    finally:
+        http.close()
+        kernel.close()
+
+
+def test_upgrade_start_separation_preserves_reads_and_audits_the_authorized_role(
+    separate_approval_server: NoyraHTTPServer,
+) -> None:
+    server = separate_approval_server
+    manager = server.upgrade_manager
+    started = {
+        "task_id": "a" * 32,
+        "status": "queued",
+        "phase": "queued",
+        "target_sha": "a" * 40,
+    }
+    payload = {
+        "reason": "reviewed maintenance release",
+        "idempotency_key": "upgrade-role-test-0001",
+        "target_sha": "a" * 40,
+    }
+    start_paths = ("/api/admin/upgrade", "/api/v1/admin/upgrade")
+    with (
+        patch.object(manager, "check_version", return_value={"latest": {"sha": "a" * 40}}),
+        patch.object(manager, "status", return_value={"status": "idle"}),
+        patch.object(manager, "start", return_value=started) as start,
+    ):
+        for read_path in ("/api/v1/admin/upgrade/check", "/api/admin/upgrade/status"):
+            read_status, read_body, _ = call(server, read_path, headers=authorization("operator"))
+            assert read_status == 200, (read_path, read_body)
+            assert (
+                call(
+                    server,
+                    read_path,
+                    headers=UPGRADE_APPROVER_BEARER,
+                )[0]
+                == 401
+            )
+        assert (
+            call(
+                server,
+                "/api/v1/admin/usage",
+                headers=UPGRADE_APPROVER_BEARER,
+            )[0]
+            == 401
+        )
+        for path in start_paths:
+            for role in ("operator", "admin", "break_glass"):
+                status, body, _ = call(server, path, payload=payload, headers=authorization(role))
+                assert (status, body) == (403, {"error": "upgrade_approver_required"})
+            assert call(server, path, payload=payload)[0] == 401
+            for role in ("read", "export", "unknown"):
+                status, body, _ = call(server, path, payload=payload, headers=authorization(role))
+                assert (status, body) == (401, {"error": "unauthorized"})
+        status, login, cookie = call(
+            server, "/admin/session", payload={"token": TOKENS["operator"]}
+        )
+        assert status == 200
+        session_headers = {
+            "Cookie": cookie.split(";", 1)[0],
+            "X-CSRF-Token": login["csrf_token"],
+        }
+        assert call(server, start_paths[0], payload=payload, headers=session_headers)[0] == 403
+        assert call(server, "/admin/session", payload={"token": UPGRADE_APPROVER_TOKEN})[0] == 401
+        assert (
+            call(server, start_paths[0], payload=payload, headers=CAPABILITY_APPROVER_BEARER)[0]
+            == 401
+        )
+        start.assert_not_called()
+        for path in start_paths:
+            status, body, _ = call(
+                server,
+                path,
+                payload=payload,
+                headers=UPGRADE_APPROVER_BEARER,
+            )
+            assert status == 202 and body == started
+        assert start.call_count == 2
+        assert start.call_args_list[0].kwargs == {
+            "target_sha": "a" * 40,
+            "reason": "reviewed maintenance release",
+            "idempotency_key": "upgrade-role-test-0001",
+        }
+    with patch.object(manager, "start", side_effect=UpgradeError("upgrade_in_progress")):
+        status, body, _ = call(
+            server, start_paths[1], payload=payload, headers=UPGRADE_APPROVER_BEARER
+        )
+        assert status == 409 and body["error"] == "upgrade_in_progress"
+    with server.kernel.database.read_transaction() as connection:
+        events = [
+            (row["action"], row["actor"])
+            for row in connection.execute(
+                "SELECT action, actor FROM audit_records WHERE subject_id=? "
+                "AND action IN ('admin_upgrade_started', 'admin_upgrade_rejected') ORDER BY rowid",
+                (server.kernel.subject_id,),
+            )
+        ]
+    assert events == [
+        ("admin_upgrade_started", "web-upgrade-approver"),
+        ("admin_upgrade_started", "web-upgrade-approver"),
+        ("admin_upgrade_rejected", "web-upgrade-approver"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("capability_type", "scope", "side_effect"),
+    [
+        ("web_read", {"public_https": True}, False),
+        ("filesystem_read", {"root": "@ROOT@"}, False),
+        ("filesystem_write", {"root": "@ROOT@"}, True),
+        ("publish", {"exact": ["instance:capability-role-contract"]}, True),
+        ("message", {"exact": ["human:recipient@example.test"]}, True),
+        ("wallet", {"exact": ["network:test-chain"]}, True),
+    ],
+)
+def test_every_capability_grant_requires_the_dedicated_role_and_keeps_revoke_available(
+    separate_approval_server: NoyraHTTPServer,
+    tmp_path: Path,
+    capability_type: str,
+    scope: dict[str, Any],
+    side_effect: bool,
+) -> None:
+    server = separate_approval_server
+    for key, value in tuple(scope.items()):
+        if value == "@ROOT@":
+            scope[key] = str(tmp_path)
+    payload = {
+        "capability_type": capability_type,
+        "scope": scope,
+        "issuer": "forged-human-admin",
+        "rate_limit_per_hour": 5,
+        "side_effect": side_effect,
+    }
+    paths = ["/api/config/capabilities", "/api/v1/config/capabilities"]
+    for path in paths:
+        for role in ("operator", "admin", "break_glass"):
+            status, body, _ = call(server, path, payload=payload, headers=authorization(role))
+            assert (status, body) == (403, {"error": "capability_approver_required"})
+        assert call(server, path, payload=payload)[0] == 401
+        for role in ("read", "export", "unknown"):
+            status, body, _ = call(server, path, payload=payload, headers=authorization(role))
+            assert (status, body) == (401, {"error": "unauthorized"})
+    status, login, cookie = call(server, "/admin/session", payload={"token": TOKENS["operator"]})
+    assert status == 200
+    session_headers = {
+        "Cookie": cookie.split(";", 1)[0],
+        "X-CSRF-Token": login["csrf_token"],
+    }
+    assert call(server, paths[0], payload=payload, headers=session_headers)[0] == 403
+    assert call(server, "/admin/session", payload={"token": CAPABILITY_APPROVER_TOKEN})[:2] == (
+        401,
+        {"error": "unauthorized"},
+    )
+    for path in paths:
+        status, body, _ = call(server, path, headers=CAPABILITY_APPROVER_BEARER)
+        assert status == 401 and body == {"error": "unauthorized"}
+    assert (
+        call(
+            server,
+            "/api/v1/config/capabilities/unknown-grant/revoke",
+            payload={"reason": "not an operator"},
+            headers=CAPABILITY_APPROVER_BEARER,
+        )[0]
+        == 401
+    )
+    assert call(server, paths[0], payload=payload, headers=UPGRADE_APPROVER_BEARER)[0] == 401
+    assert server.capabilities.list(server.kernel.subject_id) == []
+
+    grants: list[dict[str, Any]] = []
+    for path in paths:
+        status, grant, _ = call(server, path, payload=payload, headers=CAPABILITY_APPROVER_BEARER)
+        assert status == 201
+        assert grant["capability_type"] == capability_type
+        assert grant["issuer"] == "web-capability-approver"
+        grants.append(grant)
+
+    revoke_paths = [
+        "/api/config/capabilities/",
+        "/api/v1/config/capabilities/",
+    ]
+    for grant, path, role in zip(grants, revoke_paths, ("operator", "break_glass"), strict=True):
+        status, revoked, _ = call(
+            server,
+            path + grant["grant_id"] + "/revoke",
+            payload={"reason": "emergency capability revoke"},
+            headers=authorization(role),
+        )
+        assert status == 200 and revoked["status"] == "revoked"
+    records = server.capabilities.list(server.kernel.subject_id)
+    assert [record.status for record in records] == ["revoked", "revoked"]
+    assert (
+        CapabilityIntegrity(server.kernel.database).verify(server.kernel.subject_id)[
+            "capability_grants"
+        ]
+        == 2
+    )
+
+
+def test_default_capability_grant_mode_preserves_operator_access_and_uses_authenticated_issuer(
+    server: NoyraHTTPServer,
+) -> None:
+    assert not server.settings.capability_grants_require_separate_token
+    payload = {
+        "capability_type": "web_read",
+        "scope": {"hosts": ["example.test"]},
+        "issuer": "forged-admin-label",
+        "rate_limit_per_hour": 5,
+        "side_effect": False,
+    }
+    status, grant, _ = call(
+        server,
+        "/api/v1/config/capabilities",
+        payload=payload,
+        headers=authorization("operator"),
+    )
+    assert status == 201 and grant["issuer"] == "web-operator"
+    assert call(server, "/api/config/capabilities", headers=authorization("operator"))[0] == 200
+
+
+@pytest.mark.parametrize(
+    ("enabled", "token", "message"),
+    [
+        (True, None, "configured together"),
+        (False, "dedicated-test-token-" + "t" * 40, "configured together"),
+        (True, TOKENS["operator"], "must be distinct"),
+        (True, "short", "at least 32"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("flag", "secret"),
+    [
+        ("capability_grants_require_separate_token", "capability_approver_token"),
+        ("upgrade_start_require_separate_token", "upgrade_approver_token"),
+    ],
+)
+def test_separate_approval_requires_valid_configuration(
+    tmp_path: Path, flag: str, secret: str, enabled: bool, token: str | None, message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        ServiceSettings.model_validate(
+            {
+                "data_dir": tmp_path,
+                "subject_id": "approval-role-config",
+                "genesis_hash": content_hash("approval-role-config"),
+                "operator_token": TOKENS["operator"],
+                flag: enabled,
+                secret: token,
+            }
+        )
+
+
+def test_dedicated_roles_cannot_reuse_the_same_token(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="must be distinct"):
+        ServiceSettings(
+            data_dir=tmp_path,
+            subject_id="approval-role-config",
+            genesis_hash=content_hash("approval-role-config"),
+            capability_grants_require_separate_token=True,
+            capability_approver_token=SecretStr(CAPABILITY_APPROVER_TOKEN),
+            upgrade_start_require_separate_token=True,
+            upgrade_approver_token=SecretStr(CAPABILITY_APPROVER_TOKEN),
+        )
+
+
+def test_approval_roles_load_protected_files_and_systemd_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_credentials import _private_file
+
+    capability_path = _private_file(tmp_path / "capability-approver", CAPABILITY_APPROVER_TOKEN)
+    _private_file(tmp_path / "upgrade-approver", UPGRADE_APPROVER_TOKEN)
+    for variable in (
+        "NOYRA_ADMIN_TOKEN",
+        "NOYRA_READ_TOKEN",
+        "NOYRA_OPERATOR_TOKEN_FILE",
+        "NOYRA_OPERATOR_TOKEN_CREDENTIAL",
+        "NOYRA_EXPORT_TOKEN",
+        "NOYRA_BREAK_GLASS_TOKEN",
+        "NOYRA_CAPABILITY_APPROVER_TOKEN",
+        "NOYRA_CAPABILITY_APPROVER_TOKEN_CREDENTIAL",
+        "NOYRA_UPGRADE_APPROVER_TOKEN",
+        "NOYRA_UPGRADE_APPROVER_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("NOYRA_PROFILE", "development")
+    monkeypatch.setenv("NOYRA_OPERATOR_TOKEN", TOKENS["operator"])
+    monkeypatch.setenv("NOYRA_CAPABILITY_GRANTS_REQUIRE_SEPARATE_TOKEN", "true")
+    monkeypatch.setenv("NOYRA_CAPABILITY_APPROVER_TOKEN_FILE", str(capability_path))
+    monkeypatch.setenv("NOYRA_UPGRADE_START_REQUIRE_SEPARATE_TOKEN", "true")
+    monkeypatch.setenv("NOYRA_UPGRADE_APPROVER_TOKEN_CREDENTIAL", "upgrade-approver")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    settings = ServiceSettings.from_env()
+    assert settings.capability_grants_require_separate_token
+    assert settings.capability_approver_token == SecretStr(CAPABILITY_APPROVER_TOKEN)
+    assert settings.upgrade_start_require_separate_token
+    assert settings.upgrade_approver_token == SecretStr(UPGRADE_APPROVER_TOKEN)

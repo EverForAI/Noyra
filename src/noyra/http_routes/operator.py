@@ -380,10 +380,34 @@ def reconcile_model_call(self: RequestHandler, owner: NoyraHTTPServer) -> None:
     self._json(HTTPStatus.OK, record)
 
 
-def grant_capability(self: RequestHandler, owner: NoyraHTTPServer) -> None:
+def _restricted_operator_actor(
+    self: RequestHandler,
+    *,
+    separate: bool,
+    role: str,
+    required_error: str,
+) -> str | None:
+    if separate and self._authorized(role):
+        return f"web-{role}"
     if not self._authorized():
         self._discard_small_request_body()
         self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        return None
+    if separate:
+        self._discard_small_request_body()
+        self._json(HTTPStatus.FORBIDDEN, {"error": required_error})
+        return None
+    return self._actor()
+
+
+def grant_capability(self: RequestHandler, owner: NoyraHTTPServer) -> None:
+    actor = _restricted_operator_actor(
+        self,
+        separate=owner.settings.capability_grants_require_separate_token,
+        role="capability-approver",
+        required_error="capability_approver_required",
+    )
+    if actor is None:
         return
     if self.headers.get_content_type() != "application/json":
         self._discard_small_request_body()
@@ -395,8 +419,8 @@ def grant_capability(self: RequestHandler, owner: NoyraHTTPServer) -> None:
     try:
         record = owner.capabilities.grant(
             owner.kernel.subject_id,
-            CapabilityGrant.model_validate(payload),
-            actor=self._actor(),
+            CapabilityGrant.model_validate(payload).model_copy(update={"issuer": actor}),
+            actor=actor,
         )
     except (ValueError, TypeError, PermissionError):
         self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_capability"})
@@ -441,9 +465,13 @@ def revoke_capability(self: RequestHandler, owner: NoyraHTTPServer) -> None:
 
 
 def start_upgrade(self: RequestHandler, owner: NoyraHTTPServer) -> None:
-    if not self._authorized():
-        self._discard_small_request_body()
-        self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+    actor = _restricted_operator_actor(
+        self,
+        separate=owner.settings.upgrade_start_require_separate_token,
+        role="upgrade-approver",
+        required_error="upgrade_approver_required",
+    )
+    if actor is None:
         return
     if self.headers.get_content_type() != "application/json":
         self._discard_small_request_body()
@@ -484,7 +512,7 @@ def start_upgrade(self: RequestHandler, owner: NoyraHTTPServer) -> None:
         }.get(error.code, HTTPStatus.SERVICE_UNAVAILABLE)
         owner.audit_admin_event(
             "admin_upgrade_rejected",
-            self._actor(),
+            actor,
             {"error_code": error.code},
         )
         self._json(
@@ -497,7 +525,7 @@ def start_upgrade(self: RequestHandler, owner: NoyraHTTPServer) -> None:
         return
     owner.audit_admin_event(
         "admin_upgrade_started",
-        self._actor(),
+        actor,
         {
             "task_id": started["task_id"],
             "target_short_sha": str(started["target_sha"])[:12],

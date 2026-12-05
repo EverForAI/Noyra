@@ -192,6 +192,11 @@ def test_legacy_privacy_recovery_audit_remains_valid(kernel: SubjectKernel) -> N
             {"task_id": "../target", "target_short_sha": "b" * 12, "reason": "audit"},
             "web-operator",
         ),
+        (
+            "retention_batch_run",
+            {"reason": "audit", "deleted_by_table": {"goals": 1}, "protected_rows": 0},
+            "web-upgrade-approver",
+        ),
         ("admin_upgrade_rejected", {"error_code": "arbitrary_secret"}, "web-operator"),
         ("private_erasure_requested", {"job_id": "missing"}, "operator"),
         ("unknown_management_event", {}, "web-operator"),
@@ -220,6 +225,43 @@ def test_new_audit_contracts_reject_invalid_evidence(
         check_ids=("core.actions",),
     )
     assert report.status == "corrupt"
+
+
+def test_separate_upgrade_approver_audit_is_valid_integrity_evidence(
+    kernel: SubjectKernel,
+) -> None:
+    from noyra.core.types import utc_now
+
+    with kernel.database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO audit_records VALUES(?,?,?,?,?,?)",
+            (
+                new_id("audit"),
+                kernel.subject_id,
+                "admin_upgrade_started",
+                "web-upgrade-approver",
+                canonical_json(
+                    {
+                        "task_id": "a" * 32,
+                        "target_short_sha": "b" * 12,
+                        "reason": "dedicated upgrade approval",
+                    }
+                ),
+                utc_now(),
+            ),
+        )
+        connection.execute(
+            "INSERT INTO audit_records VALUES(?,?,?,?,?,?)",
+            (
+                new_id("audit"),
+                kernel.subject_id,
+                "admin_upgrade_rejected",
+                "web-upgrade-approver",
+                canonical_json({"error_code": "upgrade_unavailable"}),
+                utc_now(),
+            ),
+        )
+    assert_clean_and_active(kernel)
 
 
 def test_all_literal_service_audit_writers_have_registered_contracts() -> None:
