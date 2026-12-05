@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,7 +13,27 @@ from typing import Any, cast
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from noyra.core import integrity as checks
+from noyra.core import integrity_provenance
 from noyra.core.errors import IntegrityError
+
+_DIAGNOSTIC_MODULES = frozenset(
+    {
+        "noyra.core.actions",
+        "noyra.core.integrity",
+        "noyra.core.integrity_domain_checks",
+        "noyra.core.integrity_provenance",
+        "noyra.core.integrity_reads",
+    }
+)
+_DIAGNOSTIC_ACTIONS = frozenset(
+    {
+        *integrity_provenance._CORE_AUDIT_ACTIONS,
+        *integrity_provenance._ADMIN_AUDIT_ACTIONS,
+        *integrity_provenance._OPERATOR_AUDIT_ACTIONS,
+        *integrity_provenance._WALLET_AUDIT_REFERENCES,
+        "wallet_payment_policy_updated",
+    }
+)
 
 
 def diagnose(database_path: Path) -> tuple[dict[str, Any], int]:
@@ -44,15 +63,14 @@ def diagnose(database_path: Path) -> tuple[dict[str, Any], int]:
         trace = error.__traceback__
         while trace is not None:
             frame = trace.tb_frame
-            name = Path(frame.f_code.co_filename).name
-            if name in {"integrity.py", "actions.py"}:
+            if frame.f_globals.get("__name__") in _DIAGNOSTIC_MODULES:
                 site: dict[str, Any] = {
-                    "file": name,
+                    "file": Path(frame.f_code.co_filename).name,
                     "line": trace.tb_lineno,
                     "function": frame.f_code.co_name,
                 }
                 action = frame.f_locals.get("action")
-                if isinstance(action, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", action):
+                if isinstance(action, str) and action in _DIAGNOSTIC_ACTIONS:
                     site["audit_action"] = action
                 sites.append(site)
             trace = trace.tb_next
