@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from noyra.core.admission import accounting_scope
@@ -159,24 +160,30 @@ class ModelLedger:
         budget_day = budget_day or utc_now()[:10]
         with self.database.transaction() as connection:
             call = self._get_call_row(connection, call_id)
+            if call["status"] == "executing" and continuation:
+                previous = self._latest_attempt(connection, call_id)
+                if previous is None or previous["status"] in {"authorized", "executing"}:
+                    raise ModelCallStateError("cannot continue a model call with an active attempt")
+                if self._latest_retry_decision(connection, call["subject_id"], call_id) is not None:
+                    raise ModelCallStateError("an operator retry cannot authorize continuation")
+                if previous["status"] == "unknown":
+                    raise ModelCallStateError(
+                        "an unknown model attempt cannot continue automatically"
+                    )
+            elif call["status"] == "prepared":
+                if continuation:
+                    raise ModelCallStateError("a prepared model call requires a new invocation")
+                self._prepared_retry_authorized(connection, call)
+            else:
+                raise ModelCallStateError(
+                    f"cannot authorize attempt for call in state {call['status']}"
+                )
             high_day = connection.execute(
                 "SELECT MAX(budget_day) FROM model_attempts WHERE subject_id=?",
                 (call["subject_id"],),
             ).fetchone()[0]
             if high_day is not None and budget_day < str(high_day):
                 raise BudgetExhaustedError("model_budget_clock_wait")
-            if call["status"] == "executing" and continuation:
-                previous = connection.execute(
-                    "SELECT status FROM model_attempts WHERE call_id = ? "
-                    "ORDER BY attempt_number DESC LIMIT 1",
-                    (call_id,),
-                ).fetchone()
-                if previous is None or previous["status"] in {"authorized", "executing"}:
-                    raise ModelCallStateError("cannot continue a model call with an active attempt")
-            elif call["status"] != "prepared":
-                raise ModelCallStateError(
-                    f"cannot authorize attempt for call in state {call['status']}"
-                )
             self._check_request(
                 connection,
                 call_id,
@@ -735,6 +742,80 @@ class ModelLedger:
                 resource_group_id=resource_group_id,
             )
 
+    def prepared_unknown_retry_authorized(self, call_id: str) -> bool:
+        with self.database.read_transaction() as connection:
+            call = self._get_call_row(connection, call_id)
+            if call["status"] != "prepared":
+                return False
+            return self._prepared_retry_authorized(connection, call)
+
+    @staticmethod
+    def _latest_attempt(connection: Any, call_id: str) -> Any:
+        return connection.execute(
+            "SELECT attempt_number, status, completed_at FROM model_attempts WHERE call_id=? "
+            "ORDER BY attempt_number DESC LIMIT 1",
+            (call_id,),
+        ).fetchone()
+
+    @staticmethod
+    def _latest_retry_decision(connection: Any, subject_id: str, call_id: str) -> Any:
+        return connection.execute(
+            "SELECT action, actor, payload_json, occurred_at FROM audit_records "
+            "WHERE subject_id=? AND action IN ('model_unknown_retry_authorized', "
+            "'model_unknown_retry_cancelled','model_unknown_retry_closed') "
+            "AND json_valid(payload_json) AND json_extract(payload_json,'$.call_id')=? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (subject_id, call_id),
+        ).fetchone()
+
+    @classmethod
+    def _prepared_retry_authorized(cls, connection: Any, call: Any) -> bool:
+        """Validate a retry against the same snapshot as the attempt reservation."""
+        latest = cls._latest_attempt(connection, call["call_id"])
+        if latest is None:
+            return False
+        decision = cls._latest_retry_decision(connection, call["subject_id"], call["call_id"])
+        if (
+            decision is None
+            or decision["action"] != "model_unknown_retry_authorized"
+            or not isinstance(decision["actor"], str)
+            or not decision["actor"].strip()
+            or decision["actor"].strip().casefold() == "subject"
+            or not isinstance(decision["occurred_at"], str)
+            or latest["status"] not in {"succeeded", "failed", "unknown", "cancelled"}
+        ):
+            raise ModelCallStateError("prepared unknown retry has no valid operator grant")
+        try:
+            payload = strict_json_loads(decision["payload_json"])
+        except (TypeError, ValueError) as error:
+            raise ModelCallStateError("unknown retry grant is invalid") from error
+        if (
+            not isinstance(payload, dict)
+            or payload.get("call_id") != call["call_id"]
+            or not isinstance(payload.get("reason"), str)
+            or not payload["reason"].strip()
+        ):
+            raise ModelCallStateError("unknown retry grant is invalid")
+        if set(payload) == {"call_id", "reason"}:
+            # Legacy grants predate attempt binding. Require that the call is
+            # still prepared and its last attempt had settled by authorization.
+            try:
+                completed_at = datetime.fromisoformat(latest["completed_at"])
+                authorized_at = datetime.fromisoformat(decision["occurred_at"])
+            except (TypeError, ValueError) as error:
+                raise ModelCallStateError("legacy unknown retry timestamp is invalid") from error
+            if completed_at.tzinfo is None or authorized_at.tzinfo is None:
+                raise ModelCallStateError("legacy unknown retry timestamp is invalid")
+            if completed_at > authorized_at:
+                raise ModelCallStateError("legacy unknown retry grant is stale")
+        elif (
+            set(payload) != {"call_id", "reason", "retry_attempt_number"}
+            or type(payload["retry_attempt_number"]) is not int
+            or payload["retry_attempt_number"] != latest["attempt_number"] + 1
+        ):
+            raise ModelCallStateError("unknown retry grant does not authorize the next attempt")
+        return True
+
     def recover_interrupted(self, subject_id: str) -> list[CallRecord]:
         now = utc_now()
         with self.database.transaction() as connection:
@@ -764,6 +845,14 @@ class ModelLedger:
                         (row["call_id"],),
                     ).fetchone()[0]
                 )
+                if row["status"] == "prepared" and ambiguous_attempts:
+                    try:
+                        if self._prepared_retry_authorized(connection, row):
+                            continue
+                    except ModelCallStateError:
+                        # Invalid evidence quarantines this call without rolling
+                        # back recovery of unrelated in-flight requests.
+                        pass
                 status = "unknown" if ambiguous_attempts else "failed"
                 error_code = (
                     "interrupted_model_call"
@@ -910,6 +999,14 @@ class ModelLedger:
             row = self._get_call_row(connection, call_id)
             if row["status"] != "unknown":
                 raise ModelCallStateError("only unknown model calls can be retried")
+            previous = self._latest_attempt(connection, call_id)
+            if previous is None or previous["status"] not in {
+                "succeeded",
+                "failed",
+                "unknown",
+                "cancelled",
+            }:
+                raise ModelCallStateError("unknown model call has no settled attempt")
             connection.execute(
                 "UPDATE model_calls SET status = 'prepared', error_code = NULL, "
                 "completed_at = NULL WHERE call_id = ?",
@@ -922,7 +1019,13 @@ class ModelLedger:
                     new_id("audit"),
                     row["subject_id"],
                     actor,
-                    canonical_json({"call_id": call_id, "reason": reason}),
+                    canonical_json(
+                        {
+                            "call_id": call_id,
+                            "reason": reason,
+                            "retry_attempt_number": previous["attempt_number"] + 1,
+                        }
+                    ),
                     now,
                 ),
             )

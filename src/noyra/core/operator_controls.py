@@ -455,21 +455,14 @@ class OperatorControlService:
                         "duplicate_risk_accepted": retry_grant_closed,
                     }
                 raise OperatorControlConflict("model_call_already_terminal")
+            from noyra.model.errors import ModelCallStateError
             from noyra.model.ledger import ModelLedger
 
             ledger = ModelLedger(self.database)
             try:
                 if status == "prepared":
                     if outcome == "retry":
-                        with self.database.connection() as connection:
-                            authorized = connection.execute(
-                                "SELECT 1 FROM audit_records WHERE subject_id = ? "
-                                "AND action = 'model_unknown_retry_authorized' "
-                                "AND json_valid(payload_json) "
-                                "AND json_extract(payload_json, '$.call_id') = ? LIMIT 1",
-                                (self.subject_id, call_id),
-                            ).fetchone()
-                        if authorized is not None:
+                        if ledger.prepared_unknown_retry_authorized(call_id):
                             return {
                                 "call_id": call_id,
                                 "status": "prepared",
@@ -504,6 +497,7 @@ class OperatorControlService:
                 raise
             except (
                 InvalidTransitionError,
+                ModelCallStateError,
                 NotFoundError,
                 ValueError,
                 IntegrityError,

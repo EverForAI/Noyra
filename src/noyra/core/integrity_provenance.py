@@ -930,7 +930,11 @@ def _verify_core_provenance(
                 "resolution_evidence_hash",
                 "duplicate_risk_accepted",
             }
-            if action in {"model_unknown_retry_authorized", "model_unknown_retry_cancelled"}:
+            if action == "model_unknown_retry_authorized" and keys == basic_keys | {
+                "retry_attempt_number"
+            }:
+                _provenance_int(payload["retry_attempt_number"], context_label, minimum=2)
+            elif action in {"model_unknown_retry_authorized", "model_unknown_retry_cancelled"}:
                 _provenance_keys(payload, basic_keys, context_label)
             elif keys == resolution_keys:
                 _provenance_hash(

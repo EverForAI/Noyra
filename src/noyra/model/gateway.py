@@ -157,7 +157,11 @@ class ModelGateway:
         # Evidence of the last attempt settled by THIS invocation. A stale
         # worker cannot close another worker's active call at a retry boundary.
         settled_attempt_id: str | None = None
-        for attempt_index in range(1, self.retry_policy.max_attempts + 1):
+        one_shot_unknown_retry = not created and self.ledger.prepared_unknown_retry_authorized(
+            call.call_id
+        )
+        attempt_limit = 1 if one_shot_unknown_retry else self.retry_policy.max_attempts
+        for attempt_index in range(1, attempt_limit + 1):
             try:
                 assert_current_lease()
             except OperationInvalidated:
@@ -198,9 +202,9 @@ class ModelGateway:
                 ModelAuthorizationError,
                 ModelLifecycleBlockedError,
             ) as error:
-                self.ledger.finish_call(
+                self.ledger.fail_before_attempt(
                     call.call_id,
-                    "failed",
+                    settled_attempt_id=settled_attempt_id,
                     error_code=(
                         str(error)
                         if str(error) in {"cost_only_pricing_unknown", "model_budget_clock_wait"}
@@ -221,8 +225,10 @@ class ModelGateway:
                     )
                     raise
                 # No new attempt was admitted; preserve all earlier settled usage.
-                self.ledger.finish_call(
-                    call.call_id, "failed", error_code="evidence_capacity_reached"
+                self.ledger.fail_before_attempt(
+                    call.call_id,
+                    error_code="evidence_capacity_reached",
+                    settled_attempt_id=settled_attempt_id,
                 )
                 raise
             except (Exception, asyncio.CancelledError) as error:
@@ -330,7 +336,7 @@ class ModelGateway:
                         error_code=error.code,
                     )
                     settled_attempt_id = attempt.attempt_id
-                    if error.retryable and attempt_index < self.retry_policy.max_attempts:
+                    if error.retryable and attempt_index < attempt_limit:
                         try:
                             assert_current_lease()
                         except OperationInvalidated:
@@ -412,10 +418,7 @@ class ModelGateway:
             try:
                 output = output_type.model_validate_json(provider_response.content)
             except Exception as error:
-                if (
-                    self.retry_policy.retry_invalid_output
-                    and attempt_index < self.retry_policy.max_attempts
-                ):
+                if self.retry_policy.retry_invalid_output and attempt_index < attempt_limit:
                     try:
                         assert_current_lease()
                     except OperationInvalidated:
