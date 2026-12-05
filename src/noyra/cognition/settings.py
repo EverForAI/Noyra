@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from noyra.model.errors import ConfigurationError
 from noyra.world import canonical_public_url
 
+MAX_DISCOVERED_SOURCES_PER_RUN = 12
+
 
 class WorldSourceConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
@@ -66,7 +68,7 @@ class CognitionSettings(BaseModel):
     max_research_context_chars: int = Field(default=36_000, ge=8_000, le=150_000)
     max_search_rounds_per_run: int = Field(default=2, ge=1, le=4)
     max_search_results_per_round: int = Field(default=8, ge=1, le=20)
-    max_discovered_sources_per_run: int = Field(default=4, ge=1, le=12)
+    max_discovered_sources_per_run: int = Field(default=4, ge=1, le=MAX_DISCOVERED_SOURCES_PER_RUN)
     max_browser_searches_per_hour: int = Field(default=12, ge=1, le=100)
     max_research_reads_per_run: int = Field(default=4, ge=1, le=12)
     outcome_evaluation_interval_seconds: float = Field(default=60, ge=0, le=86_400)

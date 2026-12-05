@@ -328,11 +328,13 @@ class ObservationStore:
     @staticmethod
     def _fresh_baseline(connection: sqlite3.Connection, subject_id: str, source_id: str) -> None:
         payload = SourcePollStore._read(connection, subject_id, source_id)
-        assert payload is not None
+        if payload is None:
+            raise IntegrityError("world poll state is missing before updating its baseline")
         payload["baseline"] = "fresh"
         connection.execute(
-            "UPDATE world_poll_state SET baseline=?,state_hash=? WHERE source_id=?",
-            ("fresh", content_hash(payload), source_id),
+            "UPDATE world_poll_state SET baseline=?,state_hash=? "
+            "WHERE source_id=? AND subject_id=?",
+            ("fresh", content_hash(payload), source_id, subject_id),
         )
 
     @staticmethod

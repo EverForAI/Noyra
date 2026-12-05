@@ -10,6 +10,15 @@ from noyra.core.types import canonical_json, content_hash, new_id, utc_now
 from .errors import GenesisProtocolError
 from .types import GenesisCycleRecord, GenesisRunRecord
 
+_GENESIS_ID_SELECTORS = frozenset(
+    {
+        ("observations", "observation_id"),
+        ("appraisals", "appraisal_id"),
+        ("predictions", "prediction_id"),
+        ("goals", "goal_id"),
+    }
+)
+
 GENESIS_TRANSITIONS: dict[str, frozenset[str]] = {
     "created": frozenset({"observing", "failed"}),
     "observing": frozenset({"interpreting", "failed"}),
@@ -254,6 +263,12 @@ class GenesisProtocol:
         *,
         required: bool,
     ) -> tuple[str, ...]:
+        if (
+            not isinstance(table, str)
+            or not isinstance(key, str)
+            or (table, key) not in _GENESIS_ID_SELECTORS
+        ):
+            raise GenesisProtocolError("genesis source selector is invalid")
         ids = tuple(dict.fromkeys(values))
         if required and not ids:
             raise GenesisProtocolError(f"genesis cycle requires {table}")

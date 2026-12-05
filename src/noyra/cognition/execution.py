@@ -25,6 +25,7 @@ from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
 from noyra.core.identity import IdentityStore, validate_subject_id
+from noyra.core.scheduling_clock import aware_time
 from noyra.core.subject_storage import SubjectStorageDirectory
 from noyra.core.types import canonical_json, content_hash, new_id, strict_json_loads, utc_now
 from noyra.interaction import InteractionStore
@@ -37,6 +38,30 @@ from noyra.world.types import PredictionProposal
 from ._integrity import durable_boundary, durable_json
 from .projects import AutonomousProjectPhaseRecord, AutonomousProjectRecord
 from .research import AutonomousResearch, AutonomousResearchValidationError
+from .settings import MAX_DISCOVERED_SOURCES_PER_RUN
+
+_SQLITE_ID_QUERY_CHUNK_SIZE = 400
+
+
+def _prediction_calibration_rows(
+    connection: Any,
+    subject_id: str,
+    prediction_ids: list[str],
+) -> dict[str, Any]:
+    """Load exact calibration sources without exceeding SQLite's bind-variable limit."""
+    rows_by_id: dict[str, Any] = {}
+    for offset in range(0, len(prediction_ids), _SQLITE_ID_QUERY_CHUNK_SIZE):
+        batch = prediction_ids[offset : offset + _SQLITE_ID_QUERY_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in batch)
+        rows = connection.execute(
+            "SELECT prediction_id, outcome, resolved_at FROM predictions "
+            f"WHERE subject_id = ? AND prediction_id IN ({placeholders}) "
+            "AND status = 'resolved' AND outcome IS NOT NULL",
+            (subject_id, *batch),
+        )
+        for row in rows:
+            rows_by_id[str(row["prediction_id"])] = row
+    return rows_by_id
 
 
 class ProjectExecutionError(RuntimeError):
@@ -930,6 +955,7 @@ class ProjectExecutionLedger:
         if (
             not isinstance(accepted, list)
             or not accepted
+            or len(accepted) > MAX_DISCOVERED_SOURCES_PER_RUN
             or not all(isinstance(item, str) and item for item in accepted)
             or len(accepted) != len(set(accepted))
             or not isinstance(rounds, list)
@@ -1157,7 +1183,8 @@ class ProjectExecutionLedger:
         if not isinstance(prediction_id, str) or not prediction_id:
             raise ProjectExecutionValidationError("prediction evidence lacks an id")
         row = connection.execute(
-            "SELECT * FROM predictions WHERE prediction_id = ?", (prediction_id,)
+            "SELECT * FROM predictions WHERE prediction_id = ? AND subject_id = ?",
+            (prediction_id, execution.subject_id),
         ).fetchone()
         if row is None:
             raise ProjectExecutionValidationError("prediction output is missing")
@@ -1278,23 +1305,28 @@ class ProjectExecutionLedger:
             or len(calibration_ids) != len(set(calibration_ids))
         ):
             raise ProjectExecutionValidationError("prediction calibration history is insufficient")
-        placeholders = ",".join("?" for _ in calibration_ids)
-        calibration_rows = connection.execute(
-            f"SELECT prediction_id, outcome, resolved_at FROM predictions "
-            f"WHERE subject_id = ? AND prediction_id IN ({placeholders}) "
-            "AND status = 'resolved' AND outcome IS NOT NULL",
-            (execution.subject_id, *calibration_ids),
-        ).fetchall()
-        by_calibration_id = {str(item["prediction_id"]): item for item in calibration_rows}
-        if set(by_calibration_id) != set(calibration_ids) or any(
-            item["resolved_at"] is None or str(item["resolved_at"]) > prediction.created_at
-            for item in calibration_rows
-        ):
-            raise ProjectExecutionValidationError("prediction calibration sources are invalid")
-        calibration_successes = sum(
-            int(by_calibration_id[prediction_id]["outcome"]) for prediction_id in calibration_ids
+        by_calibration_id = _prediction_calibration_rows(
+            connection, execution.subject_id, calibration_ids
         )
-        calibrated_probability = round((calibration_successes + 1) / (len(calibration_rows) + 2), 6)
+        if set(by_calibration_id) != set(calibration_ids):
+            raise ProjectExecutionValidationError("prediction calibration sources are invalid")
+        try:
+            created_at = aware_time(prediction.created_at)
+            if any(
+                type(item["outcome"]) is not int
+                or item["outcome"] not in (0, 1)
+                or aware_time(item["resolved_at"]) > created_at
+                for item in by_calibration_id.values()
+            ):
+                raise ProjectExecutionValidationError("prediction calibration sources are invalid")
+        except (IntegrityError, OverflowError) as error:
+            raise ProjectExecutionValidationError(
+                "prediction calibration sources are invalid"
+            ) from error
+        calibration_successes = sum(item["outcome"] for item in by_calibration_id.values())
+        calibrated_probability = round(
+            (calibration_successes + 1) / (len(by_calibration_id) + 2), 6
+        )
         probability_value = evidence.get("probability")
         if not isinstance(probability_value, (int, float)) or isinstance(probability_value, bool):
             raise ProjectExecutionValidationError("prediction probability evidence is invalid")
@@ -1308,7 +1340,7 @@ class ProjectExecutionLedger:
             or prediction.probability != float(probability_value)
             or evidence.get("calibration_prediction_ids") != calibration_ids
             or evidence.get("calibration_successes") != calibration_successes
-            or evidence.get("calibration_count") != len(calibration_rows)
+            or evidence.get("calibration_count") != len(by_calibration_id)
             or evidence.get("probability") != calibrated_probability
             or not isinstance(resolution_evidence, list)
             or not resolution_evidence
@@ -1323,7 +1355,7 @@ class ProjectExecutionLedger:
             "evidence_observation_ids": review_evidence,
             "calibration_prediction_ids": calibration_ids,
             "calibration_successes": calibration_successes,
-            "calibration_count": len(calibration_rows),
+            "calibration_count": len(by_calibration_id),
             "outcome": bool(prediction.outcome),
             "brier_score": prediction.brier_score,
             "resolution_evidence_observation_ids": resolution_evidence,

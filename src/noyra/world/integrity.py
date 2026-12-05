@@ -13,9 +13,19 @@ from noyra.core.types import content_hash, strict_bool, strict_finite_float, str
 from .feed import FEED_FINGERPRINT_VERSION
 from .genesis import GenesisProtocol
 from .observation_archive import ObservationContentArchive
+from .poll import SourcePollStore
 from .prediction import PredictionStore
 from .source import SourceRegistry
 from .store import ObservationStore, WorldClaimStore
+
+_WORLD_ENTITY_SELECTORS = frozenset(
+    {
+        ("observations", "observation_id"),
+        ("appraisals", "appraisal_id"),
+        ("predictions", "prediction_id"),
+        ("goals", "goal_id"),
+    }
+)
 
 
 def _world_int(value: object, context: str) -> int:
@@ -405,59 +415,7 @@ class WorldIntegrity:
             (subject_id, subject_id),
         ).fetchall()
         for row in polls:
-            source_id = row["source_id"]
-            context = f"world poll state {source_id}"
-            if row["subject_id"] != subject_id or row["source_subject_id"] != subject_id:
-                raise IntegrityError(f"{context} crosses a subject boundary")
-            # Recompute exactly the writer's payload, without joined columns or
-            # numeric coercions that could hide a changed SQLite storage type.
-            payload = dict(row)
-            state_hash = payload.pop("state_hash")
-            payload.pop("source_subject_id")
-            _world_digest(state_hash, f"{context} hash")
-            try:
-                expected_hash = content_hash(payload)
-            except (TypeError, ValueError) as error:
-                raise IntegrityError(f"{context} payload is invalid") from error
-            if expected_hash != state_hash:
-                raise IntegrityError(f"{context} hash mismatch")
-            for name, minimum in (
-                ("fingerprint_version", 1),
-                ("checks", 1),
-                ("unchanged_checks", 0),
-                ("new_item_versions", 0),
-            ):
-                if type(row[name]) is not int or row[name] < minimum:
-                    raise IntegrityError(f"{context} {name} is invalid")
-            if row["fingerprint_version"] != FEED_FINGERPRINT_VERSION:
-                raise IntegrityError(f"{context} fingerprint version is unsupported")
-            if row["outcome"] not in ("changed", "unchanged", "failed"):
-                raise IntegrityError(f"{context} outcome is invalid")
-            if row["baseline"] not in ("fresh", "legacy_unavailable"):
-                raise IntegrityError(f"{context} baseline is invalid")
-            attempt = _world_timestamp(row["last_attempt_at"], f"{context} last_attempt_at")
-            success = (
-                None
-                if row["last_success_at"] is None
-                else _world_timestamp(row["last_success_at"], f"{context} last_success_at")
-            )
-            change = (
-                None
-                if row["last_change_at"] is None
-                else _world_timestamp(row["last_change_at"], f"{context} last_change_at")
-            )
-            if (
-                (success is not None and success > attempt)
-                or (change is not None and (success is None or change > success))
-                or (row["outcome"] != "failed" and success != attempt)
-                or (row["outcome"] == "changed" and change != attempt)
-                or row["unchanged_checks"] > row["checks"]
-                or (row["outcome"] != "unchanged" and row["unchanged_checks"] == row["checks"])
-                or (row["unchanged_checks"] and success is None)
-                or (change is not None and row["unchanged_checks"] == row["checks"])
-                or (row["new_item_versions"] and change is None)
-            ):
-                raise IntegrityError(f"{context} history is inconsistent")
+            SourcePollStore.verified_payload(row, subject_id)
 
         seen = connection.execute(
             "SELECT f.*,s.subject_id AS source_subject_id,p.subject_id AS poll_subject_id,"
@@ -520,6 +478,14 @@ class WorldIntegrity:
         subject_id: str,
         values: tuple[str, ...],
     ) -> None:
+        if (
+            not isinstance(table, str)
+            or not isinstance(key, str)
+            or (table, key) not in _WORLD_ENTITY_SELECTORS
+        ):
+            raise IntegrityError("world entity selector is invalid")
+        if len(values) > 64 or not all(isinstance(value, str) and value for value in values):
+            raise IntegrityError(f"{table} references are invalid")
         if not values:
             return
         placeholders = ",".join("?" for _ in values)
