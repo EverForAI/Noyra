@@ -281,7 +281,10 @@ class ConversationErasure:
         # Journal entries can outlive a conversation (for example after an
         # already completed restore). They must not consume the bounded
         # recovery budget or starve real pending jobs later in the journal.
-        for window, marker in pending.items():
+        # Filesystem journal enumeration is not an ordering contract. Replay
+        # simultaneous intents in a stable conversation identity order so shared
+        # downstream provenance sees deterministic prior receipts.
+        for window, marker in sorted(pending.items()):
             if len(results) >= limit:
                 break
             with self.database.connection() as connection:
@@ -732,6 +735,7 @@ class ConversationErasure:
         ):
             raise IntegrityError("private erasure memory block receipt scope mismatch")
         digest = content_hash(ERASED)
+        affected_block_ids = set(current_block_ids)
         for revision_id in sorted(revision_ids):
             receipt = revision_receipts[revision_id]
             row = connection.execute(
@@ -742,6 +746,7 @@ class ConversationErasure:
             ).fetchone()
             if row is None or row["content"] != ERASED:
                 raise IntegrityError("private erasure memory block revision residual")
+            affected_block_ids.add(str(row["block_id"]))
             if (
                 row["content_hash"] != digest
                 or row["reason"] != "privacy erasure"
@@ -766,6 +771,20 @@ class ConversationErasure:
                 and row["block_id"] not in current_block_ids
             ):
                 raise IntegrityError("private erasure current memory block receipt missing")
+        for block_id in sorted(affected_block_ids):
+            row = connection.execute(
+                "SELECT * FROM memory_blocks WHERE block_id=? AND subject_id=?",
+                (block_id, subject),
+            ).fetchone()
+            if row is None:
+                raise IntegrityError("private erasure memory block scope mismatch")
+            _block, revisions = MemoryBlockStore._verified_revisions(connection, row)
+            latest = revisions[-1]
+            if block_id in current_block_ids and latest["revision_id"] not in revision_ids:
+                raise IntegrityError(
+                    "private erasure current memory block revision receipt missing"
+                )
+
         for block_id in sorted(current_block_ids):
             receipt = block_receipts[block_id]
             row = connection.execute(
@@ -828,6 +847,31 @@ class ConversationErasure:
             or max(len(entity_ids), len(relation_ids), len(evidence_ids)) > MAX_ERASURE_ROWS
         ):
             raise IntegrityError("private erasure entity receipt scope mismatch")
+
+        erased_entity_ids = canonical_json(sorted(entity_ids))
+        discovered_links = {
+            row["link_id"]
+            for row in connection.execute(
+                "SELECT link_id FROM entity_evidence_links WHERE subject_id=? "
+                "AND entity_id IN (SELECT value FROM json_each(?)) "
+                "ORDER BY link_id LIMIT ?",
+                (subject, erased_entity_ids, MAX_ERASURE_ROWS + 1),
+            )
+        }
+        if len(discovered_links) > MAX_ERASURE_ROWS or discovered_links != evidence_ids:
+            raise IntegrityError("private erasure entity evidence link receipt scope mismatch")
+        discovered_relations = {
+            row["relation_id"]
+            for row in connection.execute(
+                "SELECT relation_id FROM entity_relations WHERE subject_id=? AND ("
+                "source_entity_id IN (SELECT value FROM json_each(?)) OR "
+                "target_entity_id IN (SELECT value FROM json_each(?))) "
+                "ORDER BY relation_id LIMIT ?",
+                (subject, erased_entity_ids, erased_entity_ids, MAX_ERASURE_ROWS + 1),
+            )
+        }
+        if len(discovered_relations) > MAX_ERASURE_ROWS or discovered_relations != relation_ids:
+            raise IntegrityError("private erasure entity relation receipt scope mismatch")
 
         for entity_id in sorted(entity_ids):
             receipt = receipt_sets["entities"][entity_id]
@@ -980,6 +1024,95 @@ class ConversationErasure:
             or max(len(integration_receipts), len(revision_receipts)) > MAX_ERASURE_ROWS
         ):
             raise IntegrityError("private erasure memory integration receipt counts do not match")
+
+        integration_rows: list[sqlite3.Row] = []
+        if memory_ids or integration_receipts or revision_receipts:
+            integration_rows = connection.execute(
+                "SELECT * FROM memory_integrations WHERE subject_id=? "
+                "ORDER BY integration_id LIMIT ?",
+                (subject, MAX_ERASURE_ROWS + 1),
+            ).fetchall()
+            revision_rows = connection.execute(
+                "SELECT r.revision_id,r.integration_id FROM memory_integration_revisions r "
+                "JOIN memory_integrations i ON i.integration_id=r.integration_id "
+                "WHERE i.subject_id=? ORDER BY r.integration_id,r.revision_id LIMIT ?",
+                (subject, MAX_ERASURE_ROWS + 1),
+            ).fetchall()
+            if len(integration_rows) > MAX_ERASURE_ROWS or len(revision_rows) > MAX_ERASURE_ROWS:
+                raise IntegrityError(
+                    "private erasure memory integration scope exceeds verification limit"
+                )
+
+        integration_rows_by_id = {row["integration_id"]: row for row in integration_rows}
+        expected_current_integrations: set[str] = set()
+        prior_integration_ids: set[str] = set()
+        for row in integration_rows:
+            sources = MemoryStore._persisted_json_strings(
+                row["source_memory_ids_json"], "memory integration source memory ids"
+            )
+            integration_id = MemoryStore._persisted_text(
+                row["integration_id"], "memory integration id"
+            )
+            output_memory_id = MemoryStore._persisted_text(
+                row["output_memory_id"], "memory integration output memory id"
+            )
+            if output_memory_id not in memory_ids and not set(sources) & memory_ids:
+                continue
+            if row["reason"] != ERASED or integration_id in integration_receipts:
+                expected_current_integrations.add(integration_id)
+            else:
+                prior_integration_ids.add(integration_id)
+
+        if expected_current_integrations != set(integration_receipts):
+            raise IntegrityError("private erasure memory integration receipt scope mismatch")
+
+        for integration_id in sorted(prior_integration_ids):
+            integration = integration_rows_by_id[integration_id]
+            prior = connection.execute(
+                "SELECT r.job_id FROM private_erasure_receipts r "
+                "JOIN private_erasure_jobs j ON j.job_id=r.job_id "
+                "WHERE r.record_table='memory_integrations' AND r.record_id=? "
+                "AND r.erased_hash=? AND j.subject_id=? AND j.status='completed' "
+                "AND j.stage='verified'",
+                (integration_id, integration["state_hash"], subject),
+            ).fetchone()
+            if prior is None:
+                raise IntegrityError("prior erased memory integration receipt is invalid")
+            prior_job_id = str(prior["job_id"])
+            prior_revisions = connection.execute(
+                "SELECT revision_id,state_hash,reason FROM memory_integration_revisions "
+                "WHERE integration_id=? ORDER BY revision_id",
+                (integration_id,),
+            ).fetchall()
+            for revision in prior_revisions:
+                receipt = connection.execute(
+                    "SELECT 1 FROM private_erasure_receipts WHERE job_id=? "
+                    "AND record_table='memory_integration_revisions' AND record_id=? "
+                    "AND erased_hash=?",
+                    (prior_job_id, revision["revision_id"], revision["state_hash"]),
+                ).fetchone()
+                if revision["reason"] != ERASED or receipt is None:
+                    raise IntegrityError(
+                        "prior erased memory integration revision receipt is invalid"
+                    )
+            ConversationErasure._verify_erased_memories(
+                connection, subject, prior_job_id, {integration["output_memory_id"]}
+            )
+
+        current_revision_ids = {
+            row["revision_id"]
+            for row in connection.execute(
+                "SELECT revision_id FROM memory_integration_revisions "
+                "WHERE integration_id IN (SELECT value FROM json_each(?)) "
+                "ORDER BY revision_id LIMIT ?",
+                (canonical_json(sorted(integration_receipts)), MAX_ERASURE_ROWS + 1),
+            )
+        }
+        if current_revision_ids != set(revision_receipts):
+            raise IntegrityError(
+                "private erasure memory integration revision receipt scope mismatch"
+            )
+
         for integration_id, receipt in integration_receipts.items():
             row = connection.execute(
                 "SELECT * FROM memory_integrations WHERE integration_id=? AND subject_id=?",
@@ -1039,7 +1172,78 @@ class ConversationErasure:
                 raise IntegrityError(
                     "private erasure memory integration revision evidence mismatch"
                 )
-        MemoryStore._verify_memory_integrations(connection, subject)
+        if integration_rows:
+            MemoryStore._verify_memory_integrations(connection, subject)
+
+    @staticmethod
+    def _verify_completed_content(
+        connection: sqlite3.Connection,
+        subject: str,
+        window: str,
+        job_id: str,
+        counts: dict[str, Any],
+    ) -> None:
+        state = _row(connection, subject, window)
+        if state["title"] != ERASED or state["status"] != "deleted" or state["pinned"]:
+            raise IntegrityError("private erasure window residual")
+
+        messages = connection.execute(
+            "SELECT i.*,r.erased_hash AS receipt_hash FROM private_conversation_messages m "
+            "LEFT JOIN interactions i ON i.interaction_id=m.interaction_id "
+            "LEFT JOIN private_erasure_receipts r ON r.job_id=? "
+            "AND r.record_table='interactions' AND r.record_id=m.interaction_id "
+            "WHERE m.conversation_id=? AND m.subject_id=? LIMIT ?",
+            (job_id, window, subject, MAX_ERASURE_ROWS + 1),
+        ).fetchall()
+        calls = connection.execute(
+            "SELECT DISTINCT s.call_id,c.subject_id,c.request_hash,c.request_json,c.response_json, "
+            "c.response_hash,r.original_hash,r.erased_hash "
+            "FROM private_model_sources s LEFT JOIN model_calls c ON c.call_id=s.call_id "
+            "LEFT JOIN private_erasure_receipts r ON r.job_id=? "
+            "AND r.record_table='model_calls' AND r.record_id=s.call_id "
+            "WHERE s.conversation_id=? AND s.subject_id=? LIMIT ?",
+            (job_id, window, subject, MAX_ERASURE_ROWS + 1),
+        ).fetchall()
+        for table, count_key, actual in (
+            ("interactions", "messages", len(messages)),
+            ("model_calls", "model_copies", len(calls)),
+        ):
+            expected = counts.get(count_key)
+            recorded = connection.execute(
+                "SELECT COUNT(*) FROM private_erasure_receipts WHERE job_id=? AND record_table=?",
+                (job_id, table),
+            ).fetchone()[0]
+            if type(expected) is not int or expected != actual or actual != recorded:
+                raise IntegrityError("private erasure conversation receipt counts do not match")
+        if max(len(messages), len(calls)) > MAX_ERASURE_ROWS:
+            raise ErasureReviewRequired("private_erasure_scope_exceeds_limit")
+        for message in messages:
+            if (
+                message["subject_id"] != subject
+                or message["content"] != ERASED
+                or message["rationale"] is not None
+                or message["state_hash"] != message["receipt_hash"]
+            ):
+                raise IntegrityError("private erasure message residual")
+            InteractionStore._from_row(message)
+        if connection.execute(
+            "SELECT 1 FROM private_conversation_messages m JOIN interaction_decisions d "
+            "ON d.interaction_id=m.interaction_id WHERE m.subject_id=? AND m.conversation_id=? "
+            "AND d.rationale IS NOT ? LIMIT 1",
+            (subject, window, ERASED),
+        ).fetchone():
+            raise IntegrityError("private erasure decision residual")
+        erased_response, erased_hash = canonical_json(ERASED_MODEL), content_hash(ERASED_MODEL)
+        for call in calls:
+            if (
+                call["subject_id"] != subject
+                or call["request_json"] is not None
+                or call["response_json"] != erased_response
+                or call["response_hash"] != erased_hash
+                or call["erased_hash"] != erased_hash
+                or call["original_hash"] != call["request_hash"]
+            ):
+                raise IntegrityError("private erasure model residual")
 
     def _verify_completed_receipts(
         self, subject: str, window: str, job: dict[str, Any]
@@ -1087,7 +1291,10 @@ class ConversationErasure:
         if type(sleep_memories) is not int or not 0 <= sleep_memories <= exclusive:
             raise IntegrityError("private erasure sleep memory counts are invalid")
         job_id = job["job_id"]
+        if job["status"] != "completed" or job["stage"] != "verified":
+            raise IntegrityError("private erasure job is not verified")
         with self.database.read_transaction() as connection:
+            self._verify_completed_content(connection, subject, window, job_id, counts)
             sleep_ids = self._verify_reflection_receipts(
                 connection, subject, window, job_id, reflections
             )
@@ -1175,7 +1382,9 @@ class ConversationErasure:
         return (
             bool(sleep_memories or memory_ids),
             bool(
-                reflections
+                counts["messages"]
+                or counts["model_copies"]
+                or reflections
                 or integration_records
                 or integration_revisions
                 or memory_ids
@@ -1357,40 +1566,114 @@ class ConversationErasure:
     ) -> tuple[dict[str, sqlite3.Row], dict[str, sqlite3.Row]]:
         from noyra.mind.blocks import MemoryBlockStore
 
-        revisions = connection.execute(
-            "SELECT r.*,b.subject_id,b.version AS block_version "
-            "FROM memory_block_revisions r JOIN memory_blocks b ON b.block_id=r.block_id "
+        revision_rows = connection.execute(
+            "SELECT r.revision_id FROM memory_block_revisions r "
+            "JOIN memory_blocks b ON b.block_id=r.block_id "
             "WHERE b.subject_id=? ORDER BY r.block_id,r.version LIMIT ?",
             (subject, MAX_ERASURE_ROWS + 1),
         ).fetchall()
-        if len(revisions) > MAX_ERASURE_ROWS:
+        if len(revision_rows) > MAX_ERASURE_ROWS:
             raise ErasureReviewRequired("private_erasure_scope_exceeds_limit")
+        blocks = connection.execute(
+            "SELECT * FROM memory_blocks WHERE subject_id=? ORDER BY block_id LIMIT ?",
+            (subject, MAX_ERASURE_ROWS + 1),
+        ).fetchall()
+        if len(blocks) > MAX_ERASURE_ROWS:
+            raise ErasureReviewRequired("private_erasure_scope_exceeds_limit")
+
+        prior_receipts = connection.execute(
+            "SELECT r.job_id,r.record_table,r.record_id,j.status,j.stage,j.counts_json "
+            "FROM private_erasure_jobs j JOIN private_erasure_receipts r ON r.job_id=j.job_id "
+            "WHERE j.subject_id=? AND r.record_table IN "
+            "('memory_block_revisions','memory_blocks') "
+            "ORDER BY r.job_id,r.record_table,r.record_id LIMIT ?",
+            (subject, 2 * MAX_ERASURE_ROWS + 1),
+        ).fetchall()
+        if len(prior_receipts) > 2 * MAX_ERASURE_ROWS:
+            raise ErasureReviewRequired("private_erasure_scope_exceeds_limit")
+        prior_by_job: dict[str, dict[str, Any]] = {}
+        for receipt in prior_receipts:
+            job_id = str(receipt["job_id"])
+            group = prior_by_job.setdefault(
+                job_id,
+                {
+                    "status": receipt["status"],
+                    "stage": receipt["stage"],
+                    "counts_json": receipt["counts_json"],
+                    "memory_block_revisions": set(),
+                    "memory_blocks": set(),
+                },
+            )
+            group[str(receipt["record_table"])].add(str(receipt["record_id"]))
+
+        prior_revision_ids: set[str] = set()
+        for job_id, group in prior_by_job.items():
+            if group["status"] != "completed" or group["stage"] != "verified":
+                raise ErasureReviewRequired("private_memory_derivative_review_required")
+            try:
+                old_counts = strict_json_loads(group["counts_json"])
+            except (TypeError, ValueError) as error:
+                raise IntegrityError("prior memory block erasure counts are invalid") from error
+            if not isinstance(old_counts, dict) or any(
+                type(old_counts.get(key, 0)) is not int or old_counts.get(key, 0) != len(group[key])
+                for key in ("memory_block_revisions", "memory_blocks")
+            ):
+                raise IntegrityError("prior memory block erasure receipt counts do not match")
+            ConversationErasure._verify_erased_memory_blocks(
+                connection,
+                subject,
+                job_id,
+                group["memory_block_revisions"],
+                group["memory_blocks"],
+            )
+            prior_revision_ids.update(group["memory_block_revisions"])
+
         candidates: dict[str, sqlite3.Row] = {}
         current_rows: dict[str, sqlite3.Row] = {}
-        for revision in revisions:
-            lineage_status, sources, event_sources, complete = (
-                MemoryBlockStore._verified_revision_lineage(connection, revision)
-            )
-            source_memory_ids = {source.memory_id for source in sources}
-            source_event_ids = {event.event_id for event in event_sources}
-            if lineage_status == "unknown" or not complete:
-                raise ErasureReviewRequired("private_memory_derivative_review_required")
-            if source_memory_ids & affected_memory_ids:
-                raise ErasureReviewRequired("private_memory_derivative_review_required")
-            if not source_event_ids & tainted_events:
-                continue
-            if (
-                lineage_status != "declared_no_memory_sources"
-                or sources
-                or not source_event_ids
-                or not source_event_ids <= tainted_events
-            ):
-                raise ErasureReviewRequired("private_memory_derivative_review_required")
-            candidates[str(revision["revision_id"])] = revision
-            if int(revision["version"]) == int(revision["block_version"]):
-                current_rows[str(revision["block_id"])] = revision
-        if len(candidates) > MAX_ERASURE_ROWS:
-            raise ErasureReviewRequired("private_erasure_scope_exceeds_limit")
+        verified_revision_count = 0
+        for block_row in blocks:
+            block, revisions = MemoryBlockStore._verified_revisions(connection, block_row)
+            verified_revision_count += len(revisions)
+            if verified_revision_count > MAX_ERASURE_ROWS:
+                raise ErasureReviewRequired("private_erasure_scope_exceeds_limit")
+            for revision in revisions:
+                revision_id = str(revision["revision_id"])
+                if revision["reason"] == "privacy erasure":
+                    if revision_id not in prior_revision_ids:
+                        raise IntegrityError(
+                            "redacted memory block revision has no verified receipt"
+                        )
+                    continue
+                if revision_id in prior_revision_ids:
+                    raise IntegrityError("memory block erasure receipt does not match its revision")
+                lineage_status, sources, event_sources, complete = (
+                    MemoryBlockStore._verified_revision_lineage(connection, revision)
+                )
+                source_memory_ids = {source.memory_id for source in sources}
+                source_event_ids = {event.event_id for event in event_sources}
+                if lineage_status == "unknown" or not complete:
+                    raise ErasureReviewRequired("private_memory_derivative_review_required")
+                if source_memory_ids & affected_memory_ids:
+                    raise ErasureReviewRequired("private_memory_derivative_review_required")
+                if not source_event_ids & tainted_events:
+                    continue
+                if (
+                    lineage_status != "declared_no_memory_sources"
+                    or sources
+                    or not source_event_ids
+                    or not source_event_ids <= tainted_events
+                ):
+                    raise ErasureReviewRequired("private_memory_derivative_review_required")
+                candidates[revision_id] = revision
+                if (
+                    MemoryBlockStore._persisted_version(
+                        revision["version"], "memory block revision version"
+                    )
+                    == block.version
+                ):
+                    current_rows[block.block_id] = revision
+        if verified_revision_count != len(revision_rows):
+            raise IntegrityError("private erasure memory block revision scope mismatch")
         return candidates, current_rows
 
     @staticmethod
@@ -1666,16 +1949,69 @@ class ConversationErasure:
         ConversationErasure._review_exports(connection, subject)
 
         revisions = connection.execute(
-            "SELECT r.memory_id,r.source_event_ids_json FROM memory_revisions r "
-            "JOIN memories m ON m.memory_id=r.memory_id WHERE m.subject_id=? LIMIT ?",
+            "SELECT r.memory_id,r.source_event_ids_json,m.content AS current_content,"
+            "m.status AS current_status,m.state_hash AS current_state_hash "
+            "FROM memory_revisions r JOIN memories m ON m.memory_id=r.memory_id "
+            "WHERE m.subject_id=? ORDER BY r.memory_id,r.revision_number LIMIT ?",
             (subject, MAX_ERASURE_ROWS + 1),
         ).fetchall()
         if len(revisions) > MAX_ERASURE_ROWS:
             raise ErasureReviewRequired("private_erasure_scope_exceeds_limit")
         sources_by_memory: dict[str, set[str]] = {}
+        current_memory_states: dict[str, tuple[str, str, str]] = {}
         for revision in revisions:
+            memory_id = str(revision["memory_id"])
             sources = _memory_sources(revision["source_event_ids_json"])
-            sources_by_memory.setdefault(revision["memory_id"], set()).update(sources)
+            sources_by_memory.setdefault(memory_id, set()).update(sources)
+            current_state = (
+                revision["current_content"],
+                revision["current_status"],
+                revision["current_state_hash"],
+            )
+            prior_state = current_memory_states.setdefault(memory_id, current_state)
+            if prior_state != current_state:
+                raise IntegrityError("memory current state changed during provenance review")
+
+        # A prior, fully verified erasure tombstone has no remaining content to
+        # erase. Verify its receipt and complete revision history before excluding
+        # it from a later window's taint traversal; never infer tombstone status
+        # from the sentinel text alone.
+        tombstone_candidates = sorted(
+            memory_id
+            for memory_id, (content, _status, _state_hash) in current_memory_states.items()
+            if content == ERASED
+        )
+        prior_erased_memories: set[str] = set()
+        prior_memories_by_job: dict[str, set[str]] = {}
+        if tombstone_candidates:
+            for index, _memory_id in enumerate(tombstone_candidates):
+                if index % 128 == 0 and time.monotonic() > deadline:
+                    raise ErasureReviewRequired("private_erasure_review_deadline")
+            receipts = connection.execute(
+                "SELECT r.record_id,r.job_id,r.erased_hash,j.subject_id,j.status,j.stage "
+                "FROM json_each(?) ids JOIN private_erasure_receipts r "
+                "ON r.record_table='memories' AND r.record_id=ids.value "
+                "JOIN private_erasure_jobs j ON j.job_id=r.job_id",
+                (canonical_json(tombstone_candidates),),
+            ).fetchall()
+            for receipt in receipts:
+                memory_id = str(receipt["record_id"])
+                _content, status, state_hash = current_memory_states[memory_id]
+                if (
+                    receipt["subject_id"] != subject
+                    or receipt["erased_hash"] != state_hash
+                    or status != "archived"
+                ):
+                    raise IntegrityError("prior erased memory receipt does not match its tombstone")
+                if receipt["status"] != "completed" or receipt["stage"] != "verified":
+                    raise ErasureReviewRequired("private_memory_derivative_review_required")
+                prior_memories_by_job.setdefault(str(receipt["job_id"]), set()).add(memory_id)
+            for prior_job_id, memory_ids in prior_memories_by_job.items():
+                ConversationErasure._verify_erased_memories(
+                    connection, subject, prior_job_id, memory_ids
+                )
+                prior_erased_memories.update(memory_ids)
+
         # The bound reflection event is the durable source marker for its
         # selected model response. Taint downstream memory history by that
         # marker; the independent-revision gate may retain only pre-input state.
@@ -1683,7 +2019,7 @@ class ConversationErasure:
         affected = {
             memory_id
             for memory_id, sources in sources_by_memory.items()
-            if sources & tainted_events
+            if sources & tainted_events and memory_id not in prior_erased_memories
         }
         memory_taint_events = {memory_id: set(tainted_events) for memory_id in affected}
         integration_rows: dict[str, sqlite3.Row] = {}
@@ -3024,14 +3360,21 @@ def replay_privacy_deletions(current_root: Path, restored_root: Path) -> None:
 
     markers: dict[tuple[str, str], dict[str, str]] = {}
     for root in (restored_root / "privacy-deletions", current_root / "privacy-deletions"):
-        markers.update(_journal_markers(root))
+        for key, marker in _journal_markers(root).items():
+            previous = markers.get(key)
+            if previous is not None and previous["job_id"] != marker["job_id"]:
+                raise IntegrityError("privacy deletion journals disagree on job identity")
+            markers[key] = marker
     if not markers:
         return
     database = Database(restored_root / "noyra.sqlite3")
     erasure = ConversationErasure(database)
     rebuild_fts = False
     compact_database = False
-    for (subject, window), marker in markers.items():
+    # Journal directory enumeration order can vary between filesystems and
+    # backup sources. Apply every independently reviewed marker in one stable
+    # identity order so shared downstream lineage is replayed deterministically.
+    for (subject, window), marker in sorted(markers.items()):
         erasure._write_marker(subject, window, marker["job_id"])
         with database.connection() as connection:
             row = connection.execute(
