@@ -17,15 +17,12 @@ from .database import (
 from .errors import IntegrityError
 from .event_archive import EventArchiveVerificationLimits
 from .events import EventStore
-from .integrity import (
-    _durable_int,
-    _required_row,
-)
 from .integrity_contracts import (
     IntegrityCheckOutcome,
     IntegrityContext,
     _IntegrityBudgetExceeded,
 )
+from .integrity_reads import _durable_int, _required_row
 from .resilience import LongRunResilience
 from .snapshots import SnapshotStore
 from .types import content_hash, strict_json_loads

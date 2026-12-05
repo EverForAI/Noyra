@@ -2,43 +2,15 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Mapping
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .errors import IntegrityError
+from .integrity_contracts import IntegrityContext
+from .integrity_reads import _durable_int, _read_bounded_file
 from .types import canonical_json, content_hash, strict_json_loads
-
-if TYPE_CHECKING:
-    from .integrity import IntegrityContext
-
-
-def _durable_int(value: object, message: str) -> int:
-    # Resolve through the stable integrity facade at call time; this avoids a
-    # startup cycle while retaining the shared integer-validation contract.
-    from .integrity import _durable_int as durable_int
-
-    return durable_int(value, message)
-
-
-def _read_bounded_file(
-    path: Path,
-    context: IntegrityContext,
-    *,
-    maximum: int,
-    oversize_is_corruption: bool = False,
-) -> bytes:
-    # Keep bounded secret-file reads and instrumentation centralized.
-    from .integrity import _read_bounded_file as read_bounded_file
-
-    return read_bounded_file(
-        path,
-        context,
-        maximum=maximum,
-        oversize_is_corruption=oversize_is_corruption,
-    )
 
 
 def _check_common_knowledge(context: IntegrityContext) -> Mapping[str, Any]:

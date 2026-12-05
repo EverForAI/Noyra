@@ -1,21 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from .errors import IntegrityError, PayloadLimitError
+from .integrity_contracts import IntegrityContext
+from .integrity_reads import _read_bounded_file
 from .types import content_hash, strict_json_loads
-
-if TYPE_CHECKING:
-    from .integrity import IntegrityContext
-
-
-def _read_bounded_file(path: Path, context: IntegrityContext) -> bytes:
-    # Share the single budgeted secret-file reader used by all integrity domains.
-    from .integrity import _read_bounded_file as read_bounded_file
-
-    return read_bounded_file(path, context)
 
 
 def _check_model_ledger(context: IntegrityContext) -> Mapping[str, Any]:

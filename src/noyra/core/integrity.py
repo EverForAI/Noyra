@@ -1,20 +1,20 @@
 from __future__ import annotations
 
-import importlib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import integrity_archive as _integrity_archive
+from . import integrity_core_checks as _integrity_core_checks
 from . import integrity_domain_checks as _integrity_domain_checks
 from . import integrity_execution as _integrity_execution
 from . import integrity_inventory as _integrity_inventory
 from . import integrity_knowledge as _integrity_knowledge
+from . import integrity_model_checks as _integrity_model_checks
 from . import integrity_provenance as _integrity_provenance
+from . import integrity_reads as _integrity_reads
 from . import integrity_secrets as _integrity_secrets
-from .errors import (
-    IntegrityError,
-)
+from .errors import IntegrityError as IntegrityError
 from .integrity_contracts import (
     INTEGRITY_PROCESS_POLL_SECONDS as INTEGRITY_PROCESS_POLL_SECONDS,
 )
@@ -95,7 +95,7 @@ from .integrity_contracts import (
 )
 from .integrity_evidence import atomic_json
 from .integrity_evidence import read_evidence as read_evidence
-from .types import strict_int
+from .types import strict_int as strict_int
 
 _ADMIN_AUDIT_ACTIONS = _integrity_provenance._ADMIN_AUDIT_ACTIONS
 _CORE_AUDIT_ACTIONS = _integrity_provenance._CORE_AUDIT_ACTIONS
@@ -134,7 +134,6 @@ _verify_archive_staging_manifests = _integrity_archive._verify_archive_staging_m
 _check_archive_dead_letter = _integrity_archive._check_archive_dead_letter
 _check_common_knowledge = _integrity_knowledge._check_common_knowledge
 _check_secret_file_intents = _integrity_secrets._check_secret_file_intents
-_integrity_model_checks = importlib.import_module(".integrity_model_checks", __package__)
 _check_model_ledger = _integrity_model_checks._check_model_ledger
 _check_model_resources = _integrity_model_checks._check_model_resources
 _check_embedding_resources = _integrity_model_checks._check_embedding_resources
@@ -171,24 +170,13 @@ _sqlite_length_limit = _integrity_execution._sqlite_length_limit
 _mapping_detail = _integrity_execution._mapping_detail
 _bounded_details = _integrity_execution._bounded_details
 _report_status = _integrity_execution._report_status
+_required_row = _integrity_reads._required_row
+_durable_int = _integrity_reads._durable_int
+_read_bounded_file = _integrity_reads._read_bounded_file
 
 if TYPE_CHECKING:
     from .integrity_registry import IntegrityRegistry as IntegrityRegistry
     from .integrity_runtime import IntegrityRuntimeController as IntegrityRuntimeController
-
-
-def _required_row(cursor: _BudgetedCursor) -> Any:
-    row = cursor.fetchone()
-    if row is None:
-        raise IntegrityError("integrity query returned no row")
-    return row
-
-
-def _durable_int(value: object, message: str) -> int:
-    try:
-        return strict_int(value)
-    except (TypeError, ValueError) as error:
-        raise IntegrityError(message) from error
 
 
 def _verify_core_provenance(context: IntegrityContext) -> Mapping[str, int]:
@@ -196,36 +184,6 @@ def _verify_core_provenance(context: IntegrityContext) -> Mapping[str, int]:
     # replace the action allowlist to prove unexpected records fail closed.
     return _verify_core_provenance_impl(context, core_audit_actions=_CORE_AUDIT_ACTIONS)
 
-
-def _read_bounded_file(
-    path: Path,
-    context: IntegrityContext,
-    *,
-    maximum: int | None = None,
-    oversize_is_corruption: bool = False,
-) -> bytes:
-    context.checkpoint()
-    value_limit = context.limits.max_value_bytes
-    if maximum is not None:
-        value_limit = min(value_limit, max(1, maximum))
-    remaining = context.limits.max_bytes_per_check - context.budget.external_bytes
-    if remaining <= 0:
-        raise _IntegrityBudgetExceeded("byte_limit")
-    read_limit = min(value_limit, remaining)
-    context.budget.consume_file_entry()
-    with path.open("rb") as stream:
-        raw = stream.read(read_limit + 1)
-    if len(raw) > read_limit:
-        if read_limit < value_limit:
-            raise _IntegrityBudgetExceeded("byte_limit")
-        if oversize_is_corruption:
-            raise IntegrityError("integrity secret file has an invalid size")
-        raise _IntegrityBudgetExceeded("value_byte_limit")
-    context.budget.consume_bytes(len(raw))
-    return raw
-
-
-_integrity_core_checks = importlib.import_module(".integrity_core_checks", __package__)
 
 _check_sqlite = _integrity_core_checks._check_sqlite
 _check_schema_contract = _integrity_core_checks._check_schema_contract

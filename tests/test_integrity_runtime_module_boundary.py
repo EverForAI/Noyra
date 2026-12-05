@@ -85,11 +85,27 @@ def test_model_checkers_remain_available_from_the_integrity_facade() -> None:
     )
 
 
-def test_shared_bounded_reader_is_resolved_from_the_integrity_facade() -> None:
-    from noyra.core import integrity, integrity_model_checks
+def test_checkers_and_facade_share_read_helpers() -> None:
+    from noyra.core import (
+        integrity,
+        integrity_archive,
+        integrity_core_checks,
+        integrity_knowledge,
+        integrity_model_checks,
+        integrity_reads,
+        integrity_secrets,
+    )
 
-    assert callable(integrity_model_checks._read_bounded_file)
-    assert callable(integrity._read_bounded_file)
+    assert integrity._read_bounded_file is integrity_reads._read_bounded_file
+    assert integrity._required_row is integrity_reads._required_row
+    assert integrity._durable_int is integrity_reads._durable_int
+
+    for checker in (integrity_knowledge, integrity_model_checks, integrity_secrets):
+        assert vars(checker)["_read_bounded_file"] is integrity_reads._read_bounded_file
+    for checker in (integrity_archive, integrity_core_checks):
+        assert vars(checker)["_required_row"] is integrity_reads._required_row
+    for checker in (integrity_archive, integrity_core_checks, integrity_knowledge):
+        assert vars(checker)["_durable_int"] is integrity_reads._durable_int
 
 
 def test_integrity_contract_types_remain_available_and_serializable() -> None:

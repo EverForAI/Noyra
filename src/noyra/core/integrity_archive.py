@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from .archive import (
     ARCHIVE_KEYRING_FORMAT,
@@ -12,38 +12,15 @@ from .archive import (
     ArchiveReplicaLedger,
 )
 from .errors import IntegrityError
+from .integrity_contracts import IntegrityCheckOutcome, IntegrityContext, _IntegrityBudgetExceeded
 from .integrity_provenance import (
     _provenance_hash,
     _provenance_text,
     _provenance_time,
 )
+from .integrity_reads import _durable_int, _required_row
 from .storage import storage_usage_sample_state_hash
 from .types import canonical_json, content_hash, strict_json_loads
-
-if TYPE_CHECKING:
-    from .integrity import IntegrityCheckOutcome, IntegrityContext
-
-
-def _durable_int(value: object, message: str) -> int:
-    # Resolve through the compatibility facade at call time to preserve its
-    # existing validation contract and any instrumentation installed there.
-    from .integrity import _durable_int as durable_int
-
-    return durable_int(value, message)
-
-
-def _budget_exceeded(reason_code: str) -> BaseException:
-    # The runner catches this exact sentinel type; resolve it lazily to avoid
-    # importing the composition module while it imports this checker module.
-    from .integrity import _IntegrityBudgetExceeded
-
-    return _IntegrityBudgetExceeded(reason_code)
-
-
-def _required_row(cursor: Any) -> Any:
-    from .integrity import _required_row as required_row
-
-    return required_row(cursor)
 
 
 def _archive_optional_time(value: object, context: str) -> str | None:
@@ -55,9 +32,9 @@ def _archive_optional_time(value: object, context: str) -> str | None:
 def _archive_budget_checkpoint(context: IntegrityContext) -> None:
     context.checkpoint()
     if context.budget.rows > context.limits.max_rows_per_check:
-        raise _budget_exceeded("row_limit")
+        raise _IntegrityBudgetExceeded("row_limit")
     if context.budget.bytes > context.limits.max_bytes_per_check:
-        raise _budget_exceeded("byte_limit")
+        raise _IntegrityBudgetExceeded("byte_limit")
 
 
 def _archive_key_metadata(value: object) -> list[dict[str, str]]:
@@ -456,7 +433,7 @@ def _archive_staging_source_state(
     if len(parsed) != item_count:
         raise IntegrityError(f"archive staging source count mismatch: {manifest_id}")
     if item_count > context.limits.max_rows_per_check:
-        raise _budget_exceeded("row_limit")
+        raise _IntegrityBudgetExceeded("row_limit")
     source_hash = _provenance_hash(
         row["source_state_hash"], f"archive staging source hash: {manifest_id}"
     )
@@ -799,8 +776,6 @@ def _verify_archive_staging_manifests(context: IntegrityContext) -> Mapping[str,
 
 
 def _check_archive_dead_letter(context: IntegrityContext) -> IntegrityCheckOutcome:
-    from .integrity import IntegrityCheckOutcome
-
     keyring_revisions, key_metadata_entries = _verify_archive_keyring_revisions(context)
     archive_replicas, replica_revisions = _verify_archive_replicas(context)
     usage_samples = _verify_storage_usage_samples(context)

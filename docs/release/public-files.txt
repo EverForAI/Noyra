@@ -618,6 +618,7 @@ src/noyra/core/integrity_inventory.py
 src/noyra/core/integrity_knowledge.py
 src/noyra/core/integrity_model_checks.py
 src/noyra/core/integrity_provenance.py
+src/noyra/core/integrity_reads.py
 src/noyra/core/integrity_registry.py
 src/noyra/core/integrity_runtime.py
 src/noyra/core/integrity_secrets.py
@@ -1123,6 +1124,7 @@ tests/test_independent_audit_profiles.py
 tests/test_installer_operability.py
 tests/test_installer_release_cleanup.py
 tests/test_integrity_hardening.py
+tests/test_integrity_reads.py
 tests/test_integrity_runtime_module_boundary.py
 tests/test_interaction.py
 tests/test_interaction_queue_eligibility.py

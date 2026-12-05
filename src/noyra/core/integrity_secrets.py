@@ -1,28 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from .errors import IntegrityError
 from .integrity_archive import _archive_budget_checkpoint
+from .integrity_contracts import IntegrityContext
 from .integrity_provenance import _provenance_hash, _provenance_text
+from .integrity_reads import _read_bounded_file
 from .secret_cleanup import SecretCleanupQueue
 from .types import strict_int, strict_json_loads
-
-if TYPE_CHECKING:
-    from .integrity import IntegrityContext
-
-
-def _read_bounded_file(
-    path: Path,
-    context: IntegrityContext,
-) -> bytes:
-    # The same bounded reader is shared with the model, embedding, and
-    # common-knowledge auditors; keep its budget/error semantics centralized.
-    from .integrity import _read_bounded_file as read_bounded_file
-
-    return read_bounded_file(path, context)
 
 
 def _check_secret_file_intents(context: IntegrityContext) -> Mapping[str, Any]:

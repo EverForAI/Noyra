@@ -11,7 +11,7 @@ from .types import canonical_json, content_hash, strict_bool, strict_json_loads
 from .wallet_schema import WalletLegacyApproval
 
 if TYPE_CHECKING:
-    from .integrity import IntegrityContext
+    from .integrity_contracts import IntegrityContext
 
 _CORE_AUDIT_ACTIONS = frozenset(
     {
