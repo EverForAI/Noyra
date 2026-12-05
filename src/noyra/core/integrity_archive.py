@@ -401,9 +401,15 @@ def _verify_storage_usage_samples(context: IntegrityContext) -> int:
     return count
 
 
-_ARCHIVE_STAGING_KINDS: Mapping[str, str] = {
-    "event_payload": "noyra-event-payload-segment-v1",
-    "observation_content": "noyra-observation-content-segment-v1",
+_ARCHIVE_STAGING_KINDS: Mapping[str, tuple[str, str]] = {
+    "event_payload": (
+        "noyra-event-payload-segment-v1",
+        "SELECT 1 FROM event_payload_segments WHERE segment_id = ? OR object_key = ? LIMIT 1",
+    ),
+    "observation_content": (
+        "noyra-observation-content-segment-v1",
+        "SELECT 1 FROM observation_content_segments WHERE segment_id = ? OR object_key = ? LIMIT 1",
+    ),
 }
 
 
@@ -646,7 +652,7 @@ def _verify_archive_staging_manifests(context: IntegrityContext) -> Mapping[str,
         archive_kind = row["archive_kind"]
         if archive_kind not in _ARCHIVE_STAGING_KINDS:
             raise IntegrityError(f"archive staging kind is invalid: {manifest_id}")
-        expected_format = _ARCHIVE_STAGING_KINDS[str(archive_kind)]
+        expected_format, pointer_query = _ARCHIVE_STAGING_KINDS[archive_kind]
         archive_format = _provenance_text(row["archive_format"], "archive staging format")
         if archive_format != expected_format:
             raise IntegrityError(f"archive staging format is invalid: {manifest_id}")
@@ -759,16 +765,8 @@ def _verify_archive_staging_manifests(context: IntegrityContext) -> Mapping[str,
             live += int(status in {"prepared", "stored"})
             # A segment/pointer published before the manifest CAS is a split
             # commit and must not be silently replayed.
-            table = (
-                "event_payload_segments"
-                if archive_kind == "event_payload"
-                else "observation_content_segments"
-            )
             if (
-                context.connection.execute(
-                    f"SELECT 1 FROM {table} WHERE segment_id = ? OR object_key = ? LIMIT 1",
-                    (segment_id, object_key),
-                ).fetchone()
+                context.connection.execute(pointer_query, (segment_id, object_key)).fetchone()
                 is not None
             ):
                 raise IntegrityError(f"archive staging unpublished segment pointer: {manifest_id}")

@@ -24,7 +24,7 @@ from noyra.core.archive import (
 from noyra.core.database import CURRENT_SCHEMA_VERSION
 from noyra.core.errors import ArchiveKeyUnavailableError, IntegrityError
 from noyra.core.event_archive import EventPayloadArchive
-from noyra.core.integrity import IntegrityAuditLimits, IntegrityRegistry
+from noyra.core.integrity import IntegrityAuditLimits, IntegrityRegistry, IntegrityReport
 from noyra.core.storage import StorageLayout, StorageUsage, StorageUsageScanner
 from noyra.core.types import canonical_json, content_hash
 from noyra.world import FetchedDocument, ObservationStore, SourceRegistry
@@ -1255,6 +1255,108 @@ def _stage_observation_for_replay_fairness(
     byte_size, stored_hash = archive.provider.stored_metadata(object_key)
     archive.staging.mark_stored(manifest_id, byte_size=byte_size, stored_hash=stored_hash)
     return manifest_id
+
+
+@pytest.mark.parametrize("archive_kind", ["event_payload", "observation_content"])
+@pytest.mark.parametrize("match_key", ["segment_id", "object_key"])
+def test_live_archive_staging_detects_premature_pointer_for_each_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_kind: str, match_key: str
+) -> None:
+    _configure_archive_key(monkeypatch)
+    database = Database(tmp_path / "archive-staging-pointer.sqlite3")
+    subject_id = "Noyra-staging-owner"
+    other_subject = "Noyra-pointer-owner"
+    for owner in (subject_id, other_subject):
+        IdentityStore(database).ensure(owner, content_hash({"subject": owner}))
+
+    segment_id = "staging-segment"
+    cold_root = tmp_path / "subject" / "cold"
+    if archive_kind == "event_payload":
+        event = EventStore(database).append(
+            subject_id,
+            "staging_test",
+            "test",
+            {"item": 1},
+            occurred_at="2020-01-01T00:00:00+00:00",
+        )
+        event_archive = EventPayloadArchive(database, cold_root, subject_id=subject_id)
+        manifest_id = _stage_event_for_replay_fairness(event_archive, subject_id, event, segment_id)
+        object_prefix = "events"
+        pointer_insert = (
+            "INSERT INTO event_payload_segments (segment_id, subject_id, object_key, "
+            "first_occurred_at, last_occurred_at, event_count, compressed_hash, created_at) "
+            "SELECT ?, ?, ?, first_item_at, last_item_at, item_count, plaintext_hash, created_at "
+            "FROM archive_staging_manifests WHERE manifest_id = ?"
+        )
+    else:
+        source = SourceRegistry(database).register(
+            subject_id,
+            "Staging source",
+            "https://example.com/staging-source",
+            "news",
+            status="active",
+            trust_score=0.8,
+            reason="staging pointer test",
+        )
+        content = "Staging observation"
+        observation, _ = ObservationStore(database).record(
+            subject_id,
+            source.source_id,
+            FetchedDocument(
+                url=source.url,
+                title=content,
+                content=content,
+                content_hash=content_hash(content),
+                media_type="text/plain",
+                injection_signals=(),
+                etag=None,
+                last_modified=None,
+                fetched_at="2020-01-01T00:00:00+00:00",
+            ),
+        )
+        observation_archive = ObservationContentArchive(database, cold_root, subject_id=subject_id)
+        manifest_id = _stage_observation_for_replay_fairness(
+            observation_archive, subject_id, observation, segment_id
+        )
+        object_prefix = "observations"
+        pointer_insert = (
+            "INSERT INTO observation_content_segments (segment_id, subject_id, object_key, "
+            "first_fetched_at, last_fetched_at, observation_count, compressed_hash, created_at) "
+            "SELECT ?, ?, ?, first_item_at, last_item_at, item_count, plaintext_hash, created_at "
+            "FROM archive_staging_manifests WHERE manifest_id = ?"
+        )
+
+    def run_check() -> IntegrityReport:
+        return IntegrityRegistry().run(
+            database,
+            subject_id,
+            tmp_path,
+            profile="manual",
+            policy_mode="alert",
+            deadline_seconds=10,
+            check_ids=("core.archive_dead_letter",),
+        )
+
+    clean = run_check()
+    assert clean.status == "ok", clean.to_dict()
+    assert clean.checks[0].details["staging_live"] == 1
+    # Publish a conflicting row under a different subject before the ledger commit.
+    pointer_segment = segment_id if match_key == "segment_id" else "other-segment"
+    object_segment = segment_id if match_key == "object_key" else "other-segment"
+    with database.transaction() as connection:
+        connection.execute(
+            pointer_insert,
+            (
+                pointer_segment,
+                other_subject,
+                f"{object_prefix}/{object_segment}.json.zlib.enc",
+                manifest_id,
+            ),
+        )
+
+    damaged = run_check()
+    assert damaged.status == "corrupt"
+    assert damaged.p0 == ("core.archive_dead_letter:integrity_error",)
 
 
 def test_event_replay_defers_nonterminal_failure_to_avoid_starvation(

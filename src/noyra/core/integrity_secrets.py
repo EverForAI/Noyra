@@ -11,15 +11,28 @@ from .integrity_reads import _read_bounded_file
 from .secret_cleanup import SecretCleanupQueue
 from .types import strict_int, strict_json_loads
 
+_SECRET_INTENT_RESOURCE_QUERIES: Mapping[str, str] = {
+    "transport": (
+        "SELECT subject_id, status, secret_reference AS ref_value "
+        "FROM interaction_transports WHERE transport_id = ?"
+    ),
+    "search": (
+        "SELECT subject_id, status, key_reference AS ref_value "
+        "FROM search_provider_configs WHERE config_id = ?"
+    ),
+    "cognitive": (
+        "SELECT subject_id, status, key_reference AS ref_value "
+        "FROM cognitive_resource_keys WHERE key_id = ?"
+    ),
+    "embedding": (
+        "SELECT subject_id, status, config_id || '.key' AS ref_value "
+        "FROM embedding_resources WHERE config_id = ?"
+    ),
+}
+
 
 def _check_secret_file_intents(context: IntegrityContext) -> Mapping[str, Any]:
     """Verify the durable secret journal's ownership and state contract."""
-    specs = {
-        "transport": ("interaction_transports", "transport_id", "secret_reference", "revoked"),
-        "search": ("search_provider_configs", "config_id", "key_reference", "revoked"),
-        "cognitive": ("cognitive_resource_keys", "key_id", "key_reference", "revoked"),
-        "embedding": ("embedding_resources", "config_id", "__derived__", "revoked"),
-    }
     rows = context.connection.execute(
         "SELECT * FROM secret_file_intents ORDER BY subject_id, intent_id"
     )
@@ -30,7 +43,8 @@ def _check_secret_file_intents(context: IntegrityContext) -> Mapping[str, Any]:
         intent_id = _provenance_text(row["intent_id"], "secret intent ID")
         subject_id = _provenance_text(row["subject_id"], "secret intent subject ID")
         resource_type = row["resource_type"]
-        if resource_type not in specs:
+        resource_query = _SECRET_INTENT_RESOURCE_QUERIES.get(resource_type)
+        if resource_query is None:
             raise IntegrityError(f"secret intent resource type is invalid: {intent_id}")
         resource_id = _provenance_text(row["resource_id"], "secret intent resource ID")
         reference = row["secret_reference"]
@@ -62,21 +76,10 @@ def _check_secret_file_intents(context: IntegrityContext) -> Mapping[str, Any]:
         fingerprint = row["fingerprint"]
         if fingerprint is not None:
             _provenance_hash(fingerprint, "secret intent fingerprint")
-        table, id_column, reference_column, revoked_status = specs[resource_type]
-        resource = context.connection.execute(
-            f"SELECT subject_id, status, "
-            f"{reference_column if reference_column != '__derived__' else id_column} AS ref_value "
-            f"FROM {table} WHERE {id_column} = ?",
-            (resource_id,),
-        ).fetchone()
+        resource = context.connection.execute(resource_query, (resource_id,)).fetchone()
         if resource is not None and resource["subject_id"] != subject_id:
             raise IntegrityError(f"secret intent crosses subject boundary: {intent_id}")
-        expected_reference = (
-            f"{resource_id}.key"
-            if reference_column == "__derived__"
-            else (None if resource is None else resource["ref_value"])
-        )
-        if resource is not None and expected_reference != reference:
+        if resource is not None and resource["ref_value"] != reference:
             raise IntegrityError(f"secret intent resource reference mismatch: {intent_id}")
         owner_queries = (
             (
@@ -111,7 +114,7 @@ def _check_secret_file_intents(context: IntegrityContext) -> Mapping[str, Any]:
                     raise IntegrityError(
                         f"secret intent reference aliases another resource: {intent_id}"
                     )
-        if operation == "delete" and resource is not None and resource["status"] != revoked_status:
+        if operation == "delete" and resource is not None and resource["status"] != "revoked":
             raise IntegrityError(f"delete intent targets active resource: {intent_id}")
         if operation == "create" and state == "committed" and resource is None:
             raise IntegrityError(f"committed create intent has no resource: {intent_id}")
@@ -125,7 +128,7 @@ def _check_secret_file_intents(context: IntegrityContext) -> Mapping[str, Any]:
                 "AND operation = 'delete' AND state = 'removed'",
                 (subject_id, resource_type, resource_id, reference),
             ).fetchone()
-            if resource["status"] != revoked_status or deleted is None:
+            if resource["status"] != "revoked" or deleted is None:
                 raise IntegrityError(f"removed create intent has a resource: {intent_id}")
         if subject_id == context.subject_id:
             subject_count += 1

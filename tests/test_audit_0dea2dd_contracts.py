@@ -3,19 +3,21 @@ from __future__ import annotations
 import ast
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from noyra.core import SubjectKernel
 from noyra.core import integrity as contract
 from noyra.core.errors import IntegrityError
-from noyra.core.integrity import IntegrityRegistry
+from noyra.core.integrity import IntegrityAuditLimits, IntegrityContext, IntegrityRegistry
+from noyra.core.integrity_archive import _verify_archive_staging_manifests
 from noyra.core.integrity_provenance import _audit_reference
+from noyra.core.integrity_secrets import _check_secret_file_intents
 from noyra.core.types import canonical_json, new_id
 from noyra.core.upgrade import UpgradeError
 from noyra.interaction import InteractionStore
@@ -35,6 +37,59 @@ def test_audit_reference_rejects_unregistered_sql_identifiers_before_querying() 
         _audit_reference(
             context, "model_calls'legacy", "call_id", "synthetic-call", "selector test"
         )
+
+
+@pytest.mark.parametrize(
+    ("check", "id_column", "selector_column", "error", "ledger"),
+    [
+        (
+            _verify_archive_staging_manifests,
+            "manifest_id",
+            "archive_kind",
+            "archive staging kind is invalid",
+            "archive_staging_manifests",
+        ),
+        (
+            _check_secret_file_intents,
+            "intent_id",
+            "resource_type",
+            "secret intent resource type is invalid",
+            "secret_file_intents",
+        ),
+    ],
+)
+def test_integrity_queries_reject_unknown_ledger_selector_before_lookup(
+    check: Callable[[IntegrityContext], Mapping[str, Any]],
+    id_column: str,
+    selector_column: str,
+    error: str,
+    ledger: str,
+) -> None:
+    subject_id = "Noyra-audit-selector"
+    connection = Mock()
+    connection.execute.return_value = [
+        {
+            id_column: "synthetic-record",
+            "subject_id": subject_id,
+            "owner_subject_id": subject_id,
+            selector_column: "unsupported_kind",
+        }
+    ]
+    context = cast(
+        IntegrityContext,
+        SimpleNamespace(
+            connection=connection,
+            subject_id=subject_id,
+            checkpoint=lambda: None,
+            budget=SimpleNamespace(rows=1, bytes=0),
+            limits=IntegrityAuditLimits(),
+        ),
+    )
+
+    with pytest.raises(IntegrityError, match=error):
+        check(context)
+    assert connection.execute.call_count == 1
+    assert f"FROM {ledger}" in connection.execute.call_args.args[0]
 
 
 @pytest.fixture
