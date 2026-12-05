@@ -829,9 +829,14 @@ async def test_legacy_policy_incompatible_endpoint_is_revoked_and_recoverable(
     migrated_dispatcher = DeliveryDispatcher(kernel.database, deferred, client=client)
     try:
         rejected = await migrated_dispatcher.deliver_pending(subject_id)
-        assert len(rejected) == 1
-        assert rejected[0].status == "failed"
-        assert rejected[0].last_error == "PermissionError"
+        assert rejected == []
+        with kernel.database.connection() as connection:
+            cancelled = connection.execute(
+                "SELECT status,last_error FROM interaction_deliveries WHERE interaction_id = ?",
+                (pending.interaction_id,),
+            ).fetchone()
+        assert cancelled["status"] == "cancelled"
+        assert cancelled["last_error"] == "transport revoked"
         assert requests == []
 
         InteractionStore(kernel.database).send(

@@ -22,6 +22,7 @@ from .outreach import (
     OutreachAuthorization,
     OutreachDenied,
     eligible_recipients,
+    expression_outbox_event_id,
     recipient_key,
     recipient_policy,
     route_allows,
@@ -307,7 +308,7 @@ class ExpressionStore:
                         "sent",
                         "subject self-reviewed expression",
                     )
-                    event_id = "evt_outbox_" + content_hash(interaction.interaction_id)
+                    event_id = expression_outbox_event_id(interaction.interaction_id)
                     self.events._append_connection(
                         connection,
                         self.subject_id,

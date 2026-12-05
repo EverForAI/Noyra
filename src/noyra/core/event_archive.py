@@ -594,34 +594,15 @@ class EventPayloadArchive:
         return int(manifest["item_count"])
 
     def reconcile_staging(self, subject_id: str, *, limit: int = 16) -> dict[str, int]:
-        """Replay stored manifests and quarantine/delete incomplete objects."""
-        bounded_limit = max(1, min(limit, 100))
         finalized = abandoned = 0
-        examined = 0
-        order_cursor: tuple[str, str] | None = None
-        while examined < bounded_limit:
-            with self.database.connection() as connection:
-                if order_cursor is None:
-                    row = connection.execute(
-                        "SELECT * FROM archive_staging_manifests WHERE subject_id = ? "
-                        "AND archive_kind = 'event_payload' AND status IN ('prepared','stored') "
-                        "ORDER BY updated_at, manifest_id LIMIT 1",
-                        (subject_id,),
-                    ).fetchone()
-                else:
-                    row = connection.execute(
-                        "SELECT * FROM archive_staging_manifests WHERE subject_id = ? "
-                        "AND archive_kind = 'event_payload' AND status IN ('prepared','stored') "
-                        "AND (updated_at > ? OR (updated_at = ? AND manifest_id > ?)) "
-                        "ORDER BY updated_at, manifest_id LIMIT 1",
-                        (subject_id, order_cursor[0], order_cursor[0], order_cursor[1]),
-                    ).fetchone()
-            if row is None:
-                break
-            examined += 1
-            order_cursor = (str(row["updated_at"]), str(row["manifest_id"]))
+        for row in self.staging.replay_batch(subject_id, "event_payload", limit=limit):
             object_key = str(row["object_key"])
-            provider = self._provider_for_manifest(row)
+            try:
+                provider = self._provider_for_manifest(row)
+            except (IntegrityError, OSError):
+                # The key or archive root may become available later.
+                self.staging.defer_replay(str(row["manifest_id"]))
+                continue
             error_code: str | None
             try:
                 stored_size, stored_hash = provider.stored_metadata(
@@ -634,13 +615,16 @@ class EventPayloadArchive:
                 error_code = "staged_object_missing"
             except PayloadLimitError:
                 error_code = "staged_object_oversize"
+            except (ArchiveUnavailableError, ArchiveKeyUnavailableError, OSError):
+                self.staging.defer_replay(str(row["manifest_id"]))
+                continue
             except IntegrityError as error:
                 error_code = (
                     "staged_object_hash_mismatch"
                     if "hash" in str(error).lower()
                     else "staged_object_format_mismatch"
                 )
-            except (OSError, ValueError):
+            except ValueError:
                 error_code = "staged_object_unreadable"
             else:
                 error_code = None
@@ -658,6 +642,7 @@ class EventPayloadArchive:
                         str(row["manifest_id"]), byte_size=stored_size, stored_hash=stored_hash
                     )
                 except IntegrityError:
+                    self.staging.defer_replay(str(row["manifest_id"]))
                     continue
             if stored_hash != str(row["stored_hash"] or stored_hash) or stored_size != int(
                 row["stored_byte_size"] or stored_size
@@ -680,7 +665,9 @@ class EventPayloadArchive:
                     abandoned += 1
             except IntegrityError:
                 # Keep a verified stored manifest for an operator/retry path;
-                # only a proven source conflict is destructive.
+                # only a proven source conflict is destructive. Rotate it so a
+                # bounded replay cannot starve later manifests.
+                self.staging.defer_replay(str(row["manifest_id"]))
                 continue
             else:
                 finalized += 1

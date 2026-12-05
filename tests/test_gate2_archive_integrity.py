@@ -22,7 +22,7 @@ from noyra.core.archive import (
     resolve_subject_archive_root,
 )
 from noyra.core.database import CURRENT_SCHEMA_VERSION
-from noyra.core.errors import IntegrityError
+from noyra.core.errors import ArchiveKeyUnavailableError, IntegrityError
 from noyra.core.event_archive import EventPayloadArchive
 from noyra.core.integrity import IntegrityAuditLimits, IntegrityRegistry
 from noyra.core.storage import StorageLayout, StorageUsage, StorageUsageScanner
@@ -1158,6 +1158,243 @@ def test_integrity_registry_rejects_archive_staging_source_hash_tampering(
 
     assert report.status == "corrupt"
     assert report.p0 == ("core.archive_dead_letter:integrity_error",)
+
+
+def _stage_event_for_replay_fairness(
+    archive: EventPayloadArchive, subject_id: str, event: Any, segment_id: str
+) -> str:
+    source_state = [
+        {
+            "event_id": event.event_id,
+            "occurred_at": event.occurred_at,
+            "payload_hash": event.payload_hash,
+        }
+    ]
+    object_key = f"events/{segment_id}.json.zlib.enc"
+    compressed = zlib.compress(
+        canonical_json(
+            {
+                "format": archive.format,
+                "subject_id": subject_id,
+                "events": [
+                    {
+                        "event_id": event.event_id,
+                        "payload_json": canonical_json(event.payload),
+                        "payload_hash": event.payload_hash,
+                    }
+                ],
+            }
+        ).encode("utf-8"),
+        level=9,
+    )
+    manifest_id = archive.staging.prepare(
+        subject_id,
+        archive_kind="event_payload",
+        segment_id=segment_id,
+        object_key=object_key,
+        source_state=source_state,
+        item_count=1,
+        first_item_at=event.occurred_at,
+        last_item_at=event.occurred_at,
+        plaintext_hash=hashlib.sha256(compressed).hexdigest(),
+        archive_format=archive.format,
+        encryption_key_id=str(archive.provider.key_id),
+        encryption_key_fingerprint=str(archive.provider.key_fingerprint),
+    )
+    archive.provider.put(object_key, compressed)
+    byte_size, stored_hash = archive.provider.stored_metadata(object_key)
+    archive.staging.mark_stored(manifest_id, byte_size=byte_size, stored_hash=stored_hash)
+    return manifest_id
+
+
+def _stage_observation_for_replay_fairness(
+    archive: ObservationContentArchive,
+    subject_id: str,
+    observation: Any,
+    segment_id: str,
+) -> str:
+    source_state = [
+        {
+            "observation_id": observation.observation_id,
+            "fetched_at": observation.fetched_at,
+            "content_hash": observation.content_hash,
+        }
+    ]
+    object_key = f"observations/{segment_id}.json.zlib.enc"
+    compressed = zlib.compress(
+        canonical_json(
+            {
+                "format": archive.format,
+                "subject_id": subject_id,
+                "observations": [
+                    {
+                        "observation_id": observation.observation_id,
+                        "content": observation.content,
+                        "content_hash": observation.content_hash,
+                    }
+                ],
+            }
+        ).encode("utf-8"),
+        level=9,
+    )
+    manifest_id = archive.staging.prepare(
+        subject_id,
+        archive_kind="observation_content",
+        segment_id=segment_id,
+        object_key=object_key,
+        source_state=source_state,
+        item_count=1,
+        first_item_at=observation.fetched_at,
+        last_item_at=observation.fetched_at,
+        plaintext_hash=hashlib.sha256(compressed).hexdigest(),
+        archive_format=archive.format,
+        encryption_key_id=str(archive.provider.key_id),
+        encryption_key_fingerprint=str(archive.provider.key_fingerprint),
+    )
+    archive.provider.put(object_key, compressed)
+    byte_size, stored_hash = archive.provider.stored_metadata(object_key)
+    archive.staging.mark_stored(manifest_id, byte_size=byte_size, stored_hash=stored_hash)
+    return manifest_id
+
+
+def test_event_replay_defers_nonterminal_failure_to_avoid_starvation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_archive_key(monkeypatch)
+    database = Database(tmp_path / "event-replay-fairness.sqlite3")
+    subject_id = "Noyra-event-replay-fairness"
+    IdentityStore(database).ensure(subject_id, content_hash({"seed": subject_id}))
+    events = EventStore(database)
+    first = events.append(
+        subject_id, "replay_fairness", "test", {"item": 1}, occurred_at="2020-01-01T00:00:00+00:00"
+    )
+    second = events.append(
+        subject_id, "replay_fairness", "test", {"item": 2}, occurred_at="2020-01-02T00:00:00+00:00"
+    )
+    archive = EventPayloadArchive(database, tmp_path / "subject" / "cold", subject_id=subject_id)
+    blocked = _stage_event_for_replay_fairness(archive, subject_id, first, "event-replay-blocked")
+    eligible = _stage_event_for_replay_fairness(
+        archive, subject_id, second, "event-replay-eligible"
+    )
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE archive_staging_manifests SET updated_at = CASE manifest_id "
+            "WHEN ? THEN '2000-01-01T00:00:00.000+00:00' "
+            "WHEN ? THEN '2000-01-02T00:00:00.000+00:00' END "
+            "WHERE manifest_id IN (?, ?)",
+            (blocked, eligible, blocked, eligible),
+        )
+    original_finalize = archive._finalize_staged_manifest
+    blocked_attempts = []
+
+    def fail_blocked(manifest_id: str, candidate_subject: str) -> int:
+        if manifest_id == blocked:
+            blocked_attempts.append(manifest_id)
+            raise IntegrityError("simulated non-terminal replay integrity conflict")
+        return original_finalize(manifest_id, candidate_subject)
+
+    monkeypatch.setattr(archive, "_finalize_staged_manifest", fail_blocked)
+    assert archive.reconcile_staging(subject_id, limit=1) == {"finalized": 0, "abandoned": 0}
+    restarted = type(archive)(Database(database.path), archive.root, subject_id=subject_id)
+    assert restarted.reconcile_staging(subject_id, limit=1) == {"finalized": 1, "abandoned": 0}
+    assert archive.reconcile_staging(subject_id, limit=10) == {"finalized": 0, "abandoned": 0}
+    assert blocked_attempts == [blocked, blocked]
+    with database.connection() as connection:
+        statuses = dict(
+            connection.execute(
+                "SELECT segment_id, status FROM archive_staging_manifests "
+                "WHERE subject_id = ? AND archive_kind = 'event_payload'",
+                (subject_id,),
+            ).fetchall()
+        )
+    assert statuses == {"event-replay-blocked": "stored", "event-replay-eligible": "committed"}
+    assert restarted.reconcile_staging(subject_id, limit=1) == {"finalized": 1, "abandoned": 0}
+
+
+def test_observation_replay_defers_nonterminal_failure_to_avoid_starvation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_archive_key(monkeypatch)
+    database = Database(tmp_path / "observation-replay-fairness.sqlite3")
+    subject_id = "Noyra-observation-replay-fairness"
+    IdentityStore(database).ensure(subject_id, content_hash({"seed": subject_id}))
+    source = SourceRegistry(database).register(
+        subject_id,
+        "Replay fairness source",
+        "https://example.com/replay-fairness",
+        "news",
+        trust_score=0.8,
+        status="active",
+        reason="replay fairness test",
+    )
+    observations = ObservationStore(database)
+
+    def record(item: int) -> Any:
+        content = f"replay fairness content {item}"
+        return observations.record(
+            subject_id,
+            source.source_id,
+            FetchedDocument(
+                url=source.url,
+                title=f"Replay fairness {item}",
+                content=content,
+                content_hash=content_hash(content),
+                media_type="text/plain",
+                injection_signals=(),
+                etag=None,
+                last_modified=None,
+                fetched_at=f"2020-01-0{item}T00:00:00+00:00",
+            ),
+        )[0]
+
+    first, second = record(1), record(2)
+    archive = ObservationContentArchive(
+        database, tmp_path / "subject" / "cold", subject_id=subject_id
+    )
+    blocked = _stage_observation_for_replay_fairness(
+        archive, subject_id, first, "observation-replay-blocked"
+    )
+    eligible = _stage_observation_for_replay_fairness(
+        archive, subject_id, second, "observation-replay-eligible"
+    )
+    with database.transaction() as connection:
+        connection.execute(
+            "UPDATE archive_staging_manifests SET updated_at = CASE manifest_id "
+            "WHEN ? THEN '2000-01-01T00:00:00.000+00:00' "
+            "WHEN ? THEN '2000-01-02T00:00:00.000+00:00' END "
+            "WHERE manifest_id IN (?, ?)",
+            (blocked, eligible, blocked, eligible),
+        )
+    original_provider = archive._provider_for_manifest
+    blocked_attempts = []
+
+    def fail_blocked(row: Any) -> Any:
+        if row["manifest_id"] == blocked:
+            blocked_attempts.append(blocked)
+            raise ArchiveKeyUnavailableError("synthetic old key is unavailable")
+        return original_provider(row)
+
+    monkeypatch.setattr(archive, "_provider_for_manifest", fail_blocked)
+    assert archive.reconcile_staging(subject_id, limit=1) == {"finalized": 0, "abandoned": 0}
+    restarted = type(archive)(Database(database.path), archive.root, subject_id=subject_id)
+    assert restarted.reconcile_staging(subject_id, limit=1) == {"finalized": 1, "abandoned": 0}
+    assert archive.reconcile_staging(subject_id, limit=10) == {"finalized": 0, "abandoned": 0}
+    assert blocked_attempts == [blocked, blocked]
+    with database.connection() as connection:
+        statuses = dict(
+            connection.execute(
+                "SELECT segment_id, status FROM archive_staging_manifests "
+                "WHERE subject_id = ? AND archive_kind = 'observation_content'",
+                (subject_id,),
+            ).fetchall()
+        )
+    assert statuses == {
+        "observation-replay-blocked": "stored",
+        "observation-replay-eligible": "committed",
+    }
+    assert restarted.reconcile_staging(subject_id, limit=1) == {"finalized": 1, "abandoned": 0}
 
 
 def test_archive_staging_integrity_is_subject_scoped(tmp_path: Path) -> None:

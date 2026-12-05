@@ -21,6 +21,7 @@ from noyra.core.archive import (
 )
 from noyra.core.database import Database
 from noyra.core.errors import (
+    ArchiveKeyUnavailableError,
     ArchiveUnavailableError,
     IntegrityError,
     PayloadLimitError,
@@ -303,17 +304,15 @@ class ObservationContentArchive:
         return int(manifest["item_count"])
 
     def reconcile_staging(self, subject_id: str, *, limit: int = 16) -> dict[str, int]:
-        with self.database.connection() as connection:
-            rows = connection.execute(
-                "SELECT * FROM archive_staging_manifests WHERE subject_id = ? "
-                "AND archive_kind = 'observation_content' AND status IN ('prepared','stored') "
-                "ORDER BY updated_at, manifest_id LIMIT ?",
-                (subject_id, max(1, min(limit, 100))),
-            ).fetchall()
         finalized = abandoned = 0
-        for row in rows:
+        for row in self.staging.replay_batch(subject_id, "observation_content", limit=limit):
             object_key = str(row["object_key"])
-            provider = self._provider_for_manifest(row)
+            try:
+                provider = self._provider_for_manifest(row)
+            except (IntegrityError, OSError):
+                # The key or archive root may become available later.
+                self.staging.defer_replay(str(row["manifest_id"]))
+                continue
             error_code: str | None
             try:
                 stored_size, stored_hash = provider.stored_metadata(
@@ -326,13 +325,16 @@ class ObservationContentArchive:
                 error_code = "staged_object_missing"
             except PayloadLimitError:
                 error_code = "staged_object_oversize"
+            except (ArchiveUnavailableError, ArchiveKeyUnavailableError, OSError):
+                self.staging.defer_replay(str(row["manifest_id"]))
+                continue
             except IntegrityError as error:
                 error_code = (
                     "staged_object_hash_mismatch"
                     if "hash" in str(error).lower()
                     else "staged_object_format_mismatch"
                 )
-            except (OSError, ValueError):
+            except ValueError:
                 error_code = "staged_object_unreadable"
             else:
                 error_code = None
@@ -350,6 +352,7 @@ class ObservationContentArchive:
                         str(row["manifest_id"]), byte_size=stored_size, stored_hash=stored_hash
                     )
                 except IntegrityError:
+                    self.staging.defer_replay(str(row["manifest_id"]))
                     continue
             if stored_hash != str(row["stored_hash"] or stored_hash) or stored_size != int(
                 row["stored_byte_size"] or stored_size
@@ -371,6 +374,7 @@ class ObservationContentArchive:
                     self.staging.mark_removed(manifest_id)
                     abandoned += 1
             except IntegrityError:
+                self.staging.defer_replay(str(row["manifest_id"]))
                 continue
             else:
                 finalized += 1

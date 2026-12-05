@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .database import Database
@@ -145,6 +147,62 @@ class ArchiveStagingLedger:
                 "SELECT * FROM archive_staging_manifests WHERE manifest_id = ?",
                 (manifest_id,),
             ).fetchone()
+
+    def replay_batch(self, subject_id: str, kind: str, *, limit: int) -> Iterator[Any]:
+        # Capture only identifiers so deferring a row cannot cause the same
+        # manifest to be examined again in this batch.
+        with self.database.connection() as connection:
+            candidates = connection.execute(
+                "SELECT manifest_id FROM archive_staging_manifests WHERE subject_id=? "
+                "AND archive_kind=? AND status IN ('prepared','stored') "
+                "ORDER BY updated_at, manifest_id LIMIT ?",
+                (subject_id, kind, max(1, min(limit, 100))),
+            ).fetchall()
+        for candidate in candidates:
+            row = self.get(candidate["manifest_id"])
+            if row is not None and row["status"] in {"prepared", "stored"}:
+                yield row
+
+    def defer_replay(self, manifest_id: str) -> bool:
+        """Move a still-live manifest behind its peers after a non-terminal replay error.
+
+        Replay loops are bounded.  Without rotating a row that cannot currently
+        be finalized, the same oldest batch can consume every later maintenance
+        pass forever.  ``updated_at`` is the queue's existing stable ordering
+        field, so advancing it provides durable round-robin progress without
+        changing the manifest identity or declaring questionable data abandoned.
+        """
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                "SELECT subject_id, archive_kind, status FROM archive_staging_manifests "
+                "WHERE manifest_id = ?",
+                (manifest_id,),
+            ).fetchone()
+            if row is None or str(row["status"]) not in {"prepared", "stored"}:
+                return False
+            latest = connection.execute(
+                "SELECT MAX(updated_at) FROM archive_staging_manifests "
+                "WHERE subject_id = ? AND archive_kind = ? "
+                "AND status IN ('prepared', 'stored')",
+                (row["subject_id"], row["archive_kind"]),
+            ).fetchone()[0]
+            now = datetime.now(UTC)
+            try:
+                latest_at = datetime.fromisoformat(str(latest))
+                if latest_at.tzinfo is None:
+                    latest_at = latest_at.replace(tzinfo=UTC)
+                next_at = max(now, latest_at.astimezone(UTC) + timedelta(milliseconds=1))
+            except (TypeError, ValueError, OverflowError):
+                # A malformed schedule timestamp is independently covered by
+                # integrity checks; do not let it prevent other valid manifests
+                # from making progress.
+                next_at = now
+            changed = connection.execute(
+                "UPDATE archive_staging_manifests SET updated_at = ? "
+                "WHERE manifest_id = ? AND status IN ('prepared', 'stored')",
+                (next_at.isoformat(timespec="milliseconds"), manifest_id),
+            )
+        return changed.rowcount == 1
 
     def mark_abandoned(self, manifest_id: str, error_code: str) -> bool:
         """CAS a live manifest to abandoned.

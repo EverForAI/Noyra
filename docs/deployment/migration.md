@@ -76,6 +76,11 @@ bearer 和该凭据创建的 cookie 会话共享同一绑定，多开浏览器�
 
 ## 恢复执行环境
 
+Ubuntu 安装器随目标激活路径监听器部署 `noyra-target-activation.timer`。路径变更可立即触发处理，
+定时器每 30 秒检查积压，包括启动前已存在的请求。每批最多处理 64 个符合命名约定的请求，
+签名、目标和请求摘要仍须通过核验。停用路径监听器会同时停止定时器。已写入匹配回执的激活请求
+可在重启后移出队列，无需重复切换运行时。
+
 root runner 仅使用相邻安装的 root 所有标准库 helper 与 /usr/bin/python3 -I，
 不再从 NOYRA_PYTHON/NOYRA_MIGRATION_RUNNER_PY 或普通应用包选择执行代码。
 加密备份恢复通过现有 noyra-migration-agent.service 的无特权账户及专用运行环境

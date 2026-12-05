@@ -32,6 +32,7 @@ deploy/systemd/noyra-soak.timer
 deploy/systemd/noyra-target-activation-recover.service
 deploy/systemd/noyra-target-activation.path
 deploy/systemd/noyra-target-activation.service
+deploy/systemd/noyra-target-activation.timer
 deploy/systemd/noyra-upgrade-recover.service
 deploy/systemd/noyra-upgrade.path
 deploy/systemd/noyra-upgrade.service

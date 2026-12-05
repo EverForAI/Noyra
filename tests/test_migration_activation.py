@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from noyra.core import Database, IdentityStore
 from noyra.core.events import EventStore
 from noyra.core.lifecycle import LifecycleManager
-from noyra.core.types import content_hash
+from noyra.core.types import canonical_json, content_hash
 from noyra.migration import activation as activation_module
 from noyra.migration.activation import (
     TargetActivationError,
@@ -1209,7 +1209,7 @@ def test_root_activation_rejects_manifest_artifact_digest_mismatch(tmp_path: Pat
     assert systemd.calls == []
 
 
-def test_root_activation_runner_rejects_unsigned_request_and_persists_failure(
+def test_root_activation_runner_skips_junk_and_records_invalid_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from noyra.migration.activation import _atomic_json
@@ -1227,6 +1227,10 @@ def test_root_activation_runner_rejects_unsigned_request_and_persists_failure(
     )
     data_root = tmp_path / "var-lib-noyra"
     data_root.mkdir()
+    for index in range(65):
+        (requests / f"invalid-{index:03}.json").write_text("{}", encoding="utf-8")
+    invalid_directory = requests / "aaa-directorytask.activate.json"
+    invalid_directory.mkdir()
     task_id = "migrationtask_unsigned"
     _atomic_json(
         requests / f"{task_id}.activate.json",
@@ -1267,9 +1271,79 @@ def test_root_activation_runner_rejects_unsigned_request_and_persists_failure(
 
     assert json.loads(status.read_text())["error_code"] == "activation_request_signature_invalid"
     assert status.is_file(), "root runner result must remain available for audit"
+    assert invalid_directory.is_dir()
+    assert (
+        run_target_activation_requests(
+            root=root,
+            identity_file=tmp_path / "missing-identity.json",
+            data_root=data_root,
+            config_root=tmp_path / "etc-noyra",
+            systemd=_Systemd(),
+        )
+        == 0
+    )
     if os.name != "nt":
         assert group_calls == [(str(status), 0, 4242)]
         assert stat.S_IMODE(status.stat().st_mode) == 0o640
+
+
+def test_activation_runner_consumes_completed_request_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "target-activation"
+    requests = root / "requests"
+    statuses = root / "status"
+    requests.mkdir(parents=True)
+    statuses.mkdir()
+    private = Ed25519PrivateKey.generate()
+    public = private.public_key().public_bytes_raw()
+    identity_file = tmp_path / "identity.json"
+    identity_file.write_text(
+        json.dumps(
+            {"target_id": TARGET_ID, "public_key": base64.urlsafe_b64encode(public).decode()}
+        )
+    )
+    task_id = "migrationtask_recovered"
+    payload = _request(task_id, "c" * 64)
+    digest = content_hash(payload)
+    name = f"{task_id}.activate.json"
+    signature = private.sign(canonical_json(payload).encode())
+    (requests / name).write_text(
+        json.dumps(
+            {
+                "payload": payload,
+                "signature": base64.urlsafe_b64encode(signature).decode(),
+                "request_digest": digest,
+            }
+        )
+    )
+    receipt = {
+        "status": "active",
+        "task_id": task_id,
+        "target_id": TARGET_ID,
+        "request_digest": digest,
+    }
+    original = json.dumps(receipt)
+    (statuses / name).write_text(original)
+
+    def reject_repeat(*_args: Any) -> None:
+        pytest.fail("completed activation was dispatched again")
+
+    monkeypatch.setattr(TargetRuntimeActivator, "activate", reject_repeat)
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    assert (
+        run_target_activation_requests(
+            root=root,
+            identity_file=identity_file,
+            data_root=data_root,
+            config_root=tmp_path / "etc",
+            systemd=_Systemd(),
+        )
+        == 1
+    )
+    assert not (requests / name).exists()
+    assert (statuses / name).read_text() == original
 
 
 def test_activation_systemd_units_use_fixed_entrypoint_and_recovery_precedes_service() -> None:
@@ -1278,6 +1352,7 @@ def test_activation_systemd_units_use_fixed_entrypoint_and_recovery_precedes_ser
     deploy = Path(__file__).resolve().parents[1] / "deploy" / "systemd"
     runner = (deploy / "noyra-target-activation.service").read_text(encoding="utf-8")
     path = (deploy / "noyra-target-activation.path").read_text(encoding="utf-8")
+    timer = (deploy / "noyra-target-activation.timer").read_text(encoding="utf-8")
     recovery = (deploy / "noyra-target-activation-recover.service").read_text(encoding="utf-8")
     service = (deploy / "noyra.service").read_text(encoding="utf-8")
     installer = (deploy.parents[1] / "scripts" / "install-ubuntu.sh").read_text(encoding="utf-8")
@@ -1286,6 +1361,11 @@ def test_activation_systemd_units_use_fixed_entrypoint_and_recovery_precedes_ser
     assert "noyra-target-activation-runner.py" in runner
     assert "ExecStart=" in runner and "systemctl" not in runner
     assert "PathChanged=/var/lib/noyra/migration/target-activation/requests" in path
+    assert "PathExistsGlob=" not in path
+    assert "Wants=noyra-target-activation.timer" in path
+    assert "PartOf=noyra-target-activation.path" in timer
+    assert "OnCalendar=*-*-* *:*:00,30" in timer
+    assert "Unit=noyra-target-activation.service" in timer
     assert "noyra-target-activation-recover.service" in service
     assert "noyra-target-activation-runner.py" in recovery
     assert "--recover" in recovery
@@ -1303,7 +1383,9 @@ def test_activation_systemd_units_use_fixed_entrypoint_and_recovery_precedes_ser
         unit_text = (deploy / unit_name).read_text(encoding="utf-8")
         assert f"ExecCondition={storage_preflight}" in unit_text
     assert "noyra-target-activation.path" in installer
-    assert "enable --now noyra-target-activation.path" in installer
+    assert "enable noyra-target-activation.path" in installer
+    assert "restart noyra-target-activation.path" in installer
+    assert "noyra-target-activation.timer" in installer
     assert 'noyra_control_layout_prepare_activation_state "$DATA_DIR"' in installer
     control_layout = (deploy.parents[1] / "scripts/lib/control-layout.sh").read_text(
         encoding="utf-8"

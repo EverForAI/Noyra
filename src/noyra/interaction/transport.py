@@ -68,6 +68,7 @@ from .outreach import (
     OutreachChange,
     OutreachDenied,
     eligible_recipients,
+    expression_outbox_event_id,
     recipient_key,
     recipient_policy,
     route_allows,
@@ -759,6 +760,9 @@ class TransportStore:
                         f"{transport_id} ({channel})"
                     )
                 if quarantine:
+                    self._cancel_pending_deliveries(
+                        connection, str(row["subject_id"]), transport_id, updated_at
+                    )
                     self.secret_cleanup.prepare_delete(
                         str(row["subject_id"]),
                         "transport",
@@ -789,6 +793,17 @@ class TransportStore:
                     )
             upgraded += 1
         return upgraded
+
+    @staticmethod
+    def _cancel_pending_deliveries(
+        connection: Any, subject_id: str, transport_id: str, updated_at: str
+    ) -> None:
+        connection.execute(
+            "UPDATE interaction_deliveries SET status='cancelled', "
+            "last_error='transport revoked', next_retry_at=NULL, updated_at=? "
+            "WHERE subject_id=? AND transport_id=? AND status IN ('queued','failed')",
+            (updated_at, subject_id, transport_id),
+        )
 
     def delivery_counterparty(self, transport_id: str, interaction: Any, *, subject_id: str) -> str:
         """Resolve a configured recipient for a web-originated help request."""
@@ -929,6 +944,10 @@ class TransportStore:
                     "(SELECT binding_id FROM interaction_bindings WHERE transport_id=?)",
                     (subject_id, transport_id),
                 )
+            if status == "revoked":
+                # Revocation is terminal. Do not leave unsent messages occupying
+                # the pending queue or make them eligible for a later retry.
+                self._cancel_pending_deliveries(connection, subject_id, transport_id, now)
             if status == "revoked" and row["secret_reference"]:
                 self.secret_cleanup.prepare_delete(
                     str(row["subject_id"]),
@@ -1343,7 +1362,27 @@ class DeliveryDispatcher:
 
     def enqueue_pending(self, subject_id: str, *, limit: int = 50) -> int:
         created = 0
+        bounded = max(1, min(limit, 200))
         with self.database.transaction() as connection:
+            connection.create_function(
+                "expression_outbox_event_id",
+                1,
+                expression_outbox_event_id,
+                deterministic=True,
+            )
+            # Reconcile unsent rows left by versions that revoked the transport
+            # without cancelling its pending deliveries. This uses a separate
+            # bounded quota from the work eligible for dispatch.
+            connection.execute(
+                "UPDATE interaction_deliveries SET status='cancelled', "
+                "last_error='transport revoked', next_retry_at=NULL, updated_at=? "
+                "WHERE delivery_id IN (SELECT d.delivery_id FROM interaction_deliveries d "
+                "JOIN interaction_transports t ON t.transport_id=d.transport_id "
+                "AND t.subject_id=d.subject_id AND t.status='revoked' "
+                "WHERE d.subject_id=? AND d.status IN ('queued','failed') "
+                "ORDER BY d.updated_at,d.delivery_id LIMIT ?)",
+                (utc_now(), subject_id, bounded),
+            )
             interactions = connection.execute(
                 "SELECT i.* FROM interactions i WHERE i.subject_id = ? "
                 "AND i.direction = 'outgoing' "
@@ -1351,8 +1390,9 @@ class DeliveryDispatcher:
                 "AND (i.channel != 'web' OR i.kind = 'help_request') "
                 "AND NOT EXISTS (SELECT 1 FROM interaction_deliveries d "
                 "WHERE d.interaction_id = i.interaction_id) "
-                # Limit eligible external deliveries, not internal replies or
-                # messages whose original authenticated transport is unavailable.
+                # Limit generic deliveries to eligible external destinations.
+                # Pinned expression outboxes are included separately below.
+                "AND ((i.idempotency_key NOT GLOB 'expression-message:*' "
                 "AND EXISTS (SELECT 1 FROM interaction_transports t "
                 "WHERE t.subject_id=i.subject_id AND t.status='active' AND ("
                 "(i.channel='web' AND i.kind='help_request') OR "
@@ -1362,22 +1402,39 @@ class DeliveryDispatcher:
                 "e.interaction_id=i.related_interaction_id) OR "
                 "EXISTS (SELECT 1 FROM interaction_inbound_events e "
                 "WHERE e.subject_id=i.subject_id AND "
-                "e.interaction_id=i.related_interaction_id AND t.transport_id=e.transport_id))))) "
+                "e.interaction_id=i.related_interaction_id AND t.transport_id=e.transport_id)))))) "
+                # A signed expression outbox has its own immutable pinned route.
+                # Include it even when that route is paused/revoked or no other
+                # channel transport remains, so it can be durably queued or
+                # terminalized rather than silently stranded behind eligibility.
+                "OR (i.idempotency_key GLOB 'expression-message:*' "
+                "AND EXISTS (SELECT 1 FROM events e WHERE e.subject_id=i.subject_id "
+                "AND e.event_id=expression_outbox_event_id(i.interaction_id) "
+                "AND e.event_type='expression_outbox'))) "
                 "ORDER BY i.created_at,i.interaction_id LIMIT ?",
-                (subject_id, max(1, min(limit, 200))),
+                (subject_id, bounded),
             ).fetchall()
             for interaction in interactions:
                 expression = self._expression_route(
                     connection, subject_id, str(interaction["interaction_id"])
                 )
+                if expression is None and interaction["idempotency_key"].startswith(
+                    "expression-message:"
+                ):
+                    # Never reinterpret a pinned message as a generic one if
+                    # its outbox evidence is missing.
+                    continue
                 transport = None
                 if expression is not None:
                     transport = connection.execute(
                         "SELECT * FROM interaction_transports "
-                        "WHERE subject_id=? AND transport_id=? AND status='active'",
+                        "WHERE subject_id=? AND transport_id=?",
                         (subject_id, expression["transport_id"]),
                     ).fetchone()
-                    if transport is None:
+                    if transport is None or transport["channel"] != interaction["channel"]:
+                        # A missing or malformed pinned route remains fail-closed;
+                        # never substitute a different account. Valid disabled
+                        # routes are retained below as queued, without a send.
                         continue
                 related_id = interaction["related_interaction_id"]
                 if related_id is not None and interaction["channel"] != "web":
@@ -1405,7 +1462,10 @@ class DeliveryDispatcher:
                         ).fetchone()
                         # Do not fall through to a different account while the
                         # source transport is disabled or revoked.
-                        if transport is None:
+                        if transport is None or (
+                            expression is not None
+                            and transport["transport_id"] != expression["transport_id"]
+                        ):
                             continue
                 if (
                     transport is None
@@ -1445,17 +1505,19 @@ class DeliveryDispatcher:
                     f"interaction:{interaction['interaction_id']}:"
                     f"transport:{transport['transport_id']}"
                 )
+                revoked = transport["status"] == "revoked"
                 connection.execute(
                     "INSERT OR IGNORE INTO interaction_deliveries(delivery_id, interaction_id, "
-                    "subject_id, transport_id, idempotency_key, status, attempts, "
-                    "created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, 'queued', 0, ?, ?)",
+                    "subject_id, transport_id, idempotency_key, status, attempts, last_error, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
                     (
                         new_id("delivery"),
                         interaction["interaction_id"],
                         subject_id,
                         transport["transport_id"],
                         key,
+                        "cancelled" if revoked else "queued",
+                        "transport revoked" if revoked else None,
                         now,
                         now,
                     ),
@@ -1512,7 +1574,7 @@ class DeliveryDispatcher:
     ) -> dict[str, Any] | None:
         row = connection.execute(
             "SELECT * FROM events WHERE subject_id=? AND event_id=?",
-            (subject, "evt_outbox_" + content_hash(interaction_id)),
+            (subject, expression_outbox_event_id(interaction_id)),
         ).fetchone()
         if row is None:
             return None
@@ -1583,10 +1645,16 @@ class DeliveryDispatcher:
         now = utc_now()
         with self.database.connection() as connection:
             rows = connection.execute(
-                "SELECT * FROM interaction_deliveries WHERE subject_id = ? "
-                "AND status IN ('queued', 'failed') "
-                "AND (next_retry_at IS NULL OR next_retry_at <= ?) "
-                "AND attempts < 3 ORDER BY updated_at LIMIT ?",
+                "SELECT d.* FROM interaction_deliveries d "
+                "LEFT JOIN interaction_transports t ON t.transport_id=d.transport_id "
+                "WHERE d.subject_id = ? AND d.status IN ('queued', 'failed') "
+                # Paused transports wait without consuming retries. Corrupt or
+                # cross-subject references still reach _deliver's fail-closed
+                # ownership check instead of disappearing from diagnostics.
+                "AND (t.transport_id IS NULL OR t.subject_id != d.subject_id "
+                "OR t.status='active') "
+                "AND (d.next_retry_at IS NULL OR d.next_retry_at <= ?) "
+                "AND d.attempts < 3 ORDER BY d.updated_at, d.delivery_id LIMIT ?",
                 (subject_id, now, max(1, min(limit, 50))),
             ).fetchall()
         results: list[DeliveryRecord] = []
@@ -1650,7 +1718,10 @@ class DeliveryDispatcher:
             updated = connection.execute(
                 "UPDATE interaction_deliveries SET status = 'sending', attempts = attempts + 1, "
                 "provider_message_id = COALESCE(provider_message_id, ?), updated_at = ? "
-                "WHERE delivery_id = ? AND subject_id = ? AND status IN ('queued', 'failed')",
+                "WHERE delivery_id = ? AND subject_id = ? AND status IN ('queued', 'failed') "
+                "AND EXISTS (SELECT 1 FROM interaction_transports t "
+                "WHERE t.transport_id=interaction_deliveries.transport_id "
+                "AND t.subject_id=interaction_deliveries.subject_id AND t.status='active')",
                 (provider_reference, now, delivery.delivery_id, delivery.subject_id),
             )
             if updated.rowcount != 1:
