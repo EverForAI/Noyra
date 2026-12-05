@@ -76,7 +76,7 @@ from .execution import ProjectPhaseExecutor
 from .expression import AutonomousExpression
 from .governance import GoalGovernance
 from .interaction import InteractionCognition
-from .memory_integration import SemanticMemoryIntegrator
+from .memory_integration import MemoryRecoveryEvidenceError, SemanticMemoryIntegrator
 from .metacognition import MetacognitiveControl, metacognitive_wake_after
 from .motivation import MotivationDevelopment
 from .projects import AutonomousProjectManager
@@ -637,7 +637,12 @@ class CognitionCycle:
         if name == "memory_consolidation":
             return self.memory_consolidator.run_due()
         if name == "memory_integration":
-            return await self.memory_integrator.run_due()
+            try:
+                return await self.memory_integrator.run_due()
+            except MemoryRecoveryEvidenceError:
+                # Keep the evidence and the round available for integrity
+                # checks, while deferring this slot through the scheduler.
+                return "memory_integration_recovery_evidence_failed"
         if name == "motivation":
             return await self.motivation_development.run_due()
         if name == "self_model":

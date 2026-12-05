@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
-from noyra.cognition import CognitionSettings, SemanticMemoryIntegrator
+from noyra.cognition import CognitionCycle, CognitionSettings, SemanticMemoryIntegrator
 from noyra.core import EventStore, SubjectKernel
+from noyra.core.fair_scheduling import WorkflowOutcome
 from noyra.core.types import canonical_json, content_hash
 from noyra.mind import MemoryStore
 from noyra.model import (
@@ -428,6 +432,79 @@ async def test_bound_success_tampering_is_rejected_without_new_provider_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["bound-call", "legacy-receipt", "closed-round"])
+async def test_memory_evidence_failure_yields_to_the_next_workflow(
+    kernel: SubjectKernel, evidence: str
+) -> None:
+    from noyra.cognition.types import SemanticMemoryIntegrationProposal
+    from noyra.core.errors import IntegrityError
+    from noyra.core.operator_controls import OperatorControlService
+
+    worker, provider, _ = setup(kernel)
+    if evidence in {"bound-call", "closed-round"}:
+        if evidence == "closed-round":
+            assert await worker.run_due() == "memory_integration_committed"
+        else:
+            await interrupted(worker)
+        event_type = "semantic_memory_call_bound"
+    else:
+        await worker.gateway.complete_structured(
+            kernel.subject_id,
+            "semantic_memory_integration:0",
+            worker._messages('{"legacy":"original inputs unavailable"}'),
+            SemanticMemoryIntegrationProposal,
+            idempotency_key="semantic-memory-legacy-for-scheduler",
+        )
+        controls = OperatorControlService(kernel)
+        item = controls.memory_integration_recovery()["records"][0]
+        controls.pause(actor="operator", reason="Review legacy memory result")
+        controls.discard_legacy_memory_result(
+            item["call_id"],
+            expected_fingerprint=item["expected_fingerprint"],
+            evidence_sha256=content_hash("independent review"),
+            actor="operator",
+            reason="Discard reviewed legacy result",
+        )
+        controls.resume(actor="operator", reason="Resume after review")
+        event_type = "semantic_memory_legacy_discarded"
+    with kernel.database.transaction() as connection:
+        connection.execute("DROP TRIGGER prevent_event_immutable_update")
+        connection.execute(
+            "UPDATE events SET payload_hash=? WHERE subject_id=? AND event_type=?",
+            ("0" * 64, kernel.subject_id, event_type),
+        )
+
+    with pytest.raises(IntegrityError):
+        worker.rounds.verify_integrity()
+    calls, attempts = raw(kernel, "model_calls"), raw(kernel, "model_attempts")
+    integrations = raw(kernel, "memory_integrations")
+    cycle = CognitionCycle(kernel, worker.gateway, CognitionSettings(enabled=True))
+    cycle.memory_integrator = worker
+    cycle.scheduler.monotonic_clock = lambda: 0.0
+
+    async def dispatch(name: str) -> str | WorkflowOutcome | None:
+        if name == "memory_integration":
+            return await cycle._dispatch_workflow(name)
+        if name == "motivation":
+            return WorkflowOutcome("motivation_committed", made_progress=True)
+        return None
+
+    try:
+        assert await cycle.scheduler.run(dispatch, active=lambda: True) == "motivation_committed"
+        with kernel.database.read_transaction() as connection:
+            state = cycle.scheduler.state.read_connection(connection, kernel.subject_id)
+        record = state["workflows"]["memory_integration"]
+        assert record["reason"] == "memory_integration_recovery_evidence_failed"
+        assert record["next_due_at"] is not None
+        assert not record["did_execute"] and not record["made_progress"]
+    finally:
+        await cycle.aclose()
+    assert len(provider.requests) == 1
+    assert raw(kernel, "memory_integrations") == integrations
+    assert raw(kernel, "model_calls") == calls and raw(kernel, "model_attempts") == attempts
+
+
+@pytest.mark.asyncio
 async def test_legacy_success_is_not_implicitly_replayed_and_explicit_discard_preserves_cost(
     kernel: SubjectKernel,
 ) -> None:
@@ -466,6 +543,48 @@ async def test_legacy_success_is_not_implicitly_replayed_and_explicit_discard_pr
     assert (
         len(provider.requests) == 2
     )  # One explicitly discarded legacy call and one new normal round.
+
+
+@pytest.mark.asyncio
+async def test_orphaned_legacy_disposition_receipt_is_not_ignored(kernel: SubjectKernel) -> None:
+    from noyra.cognition.types import SemanticMemoryIntegrationProposal
+    from noyra.core.errors import IntegrityError
+    from noyra.core.operator_controls import OperatorControlService
+
+    worker, _provider, _ = setup(kernel)
+    await worker.gateway.complete_structured(
+        kernel.subject_id,
+        "semantic_memory_integration:0",
+        worker._messages('{"legacy":"original inputs unavailable"}'),
+        SemanticMemoryIntegrationProposal,
+        idempotency_key="legacy-orphan-receipt",
+    )
+    controls = OperatorControlService(kernel)
+    item = controls.memory_integration_recovery()["records"][0]
+    controls.pause(actor="operator", reason="Review legacy memory result")
+    controls.discard_legacy_memory_result(
+        item["call_id"],
+        expected_fingerprint=item["expected_fingerprint"],
+        evidence_sha256=content_hash("independent review"),
+        actor="operator",
+        reason="Discard reviewed legacy result",
+    )
+    controls.resume(actor="operator", reason="Resume after review")
+
+    with closing(sqlite3.connect(kernel.database.path)) as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("BEGIN IMMEDIATE")
+        deleted = connection.execute(
+            "DELETE FROM model_calls WHERE call_id=?", (item["call_id"],)
+        ).rowcount
+        assert deleted == 1
+        connection.commit()
+
+    with kernel.database.read_transaction() as connection:
+        with pytest.raises(IntegrityError, match="legacy memory disposition"):
+            worker.rounds.verify_connection(connection)
+        with pytest.raises(IntegrityError, match="legacy memory disposition"):
+            worker.rounds.legacy_blocked(connection)
 
 
 @pytest.mark.asyncio
@@ -572,6 +691,40 @@ async def test_successful_non_commit_decision_is_closed_once_after_crash(
     assert not raw(kernel, "memory_integrations")
     assert raw(kernel, "model_calls") == calls and raw(kernel, "model_attempts") == attempts
     assert len(provider.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disposition", ["wait", "rejected"])
+async def test_paid_non_commit_round_observes_interval_across_restart(
+    kernel: SubjectKernel, disposition: str
+) -> None:
+    worker, provider, proposal = setup(kernel)
+    now = datetime.now(UTC)
+    settings = CognitionSettings(memory_integration_interval_seconds=3600)
+    worker.settings = settings
+    worker.clock = lambda: now.isoformat()
+    outcome = (
+        {"disposition": "wait", "reason": "More evidence required"}
+        if disposition == "wait"
+        else {**proposal, "source_memory_ids": ["missing-one", "missing-two"]}
+    )
+    provider._outcomes.appendleft(
+        ProviderResponse(content=json.dumps(outcome), usage=ModelUsage(100, 50))
+    )
+    assert await worker.run_due() == (
+        "memory_integration_waited" if disposition == "wait" else "memory_integration_rejected"
+    )
+    calls, attempts = raw(kernel, "model_calls"), raw(kernel, "model_attempts")
+    restarted = SemanticMemoryIntegrator(
+        kernel.database, kernel.subject_id, worker.gateway, settings, clock=lambda: now.isoformat()
+    )
+    now += timedelta(minutes=59, seconds=59)
+    assert await restarted.run_due() is None
+    assert len(provider.requests) == 1
+    assert raw(kernel, "model_calls") == calls and raw(kernel, "model_attempts") == attempts
+    now += timedelta(seconds=1)
+    assert await restarted.run_due() == "memory_integration_committed"
+    assert len(provider.requests) == 2
 
 
 @pytest.mark.asyncio

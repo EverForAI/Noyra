@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from datetime import UTC, datetime
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError, RuntimeOwnershipError
 from noyra.core.locking import ProcessLock
 from noyra.core.model_admission import track_model_preparation
+from noyra.core.scheduling_clock import aware_time
 from noyra.core.types import canonical_json, content_hash, utc_now
 from noyra.mind import MemoryIntegrationError, MemoryIntegrationSupervisor, MemoryStore
 from noyra.model import ModelGateway, ModelLedger, ModelMessage
@@ -24,6 +25,18 @@ from .memory_conflicts import configured_request, retire_unsent
 from .memory_rounds import MemoryIntegrationRounds
 from .settings import CognitionSettings
 from .types import SemanticMemoryIntegrationProposal
+
+
+class MemoryRecoveryEvidenceError(IntegrityError):
+    """Stored memory-round evidence could not be verified for local recovery."""
+
+
+@contextmanager
+def _checking_recovery_evidence() -> Iterator[None]:
+    try:
+        yield
+    except IntegrityError as error:
+        raise MemoryRecoveryEvidenceError(*error.args) from error
 
 
 class SemanticMemoryIntegrator:
@@ -69,15 +82,27 @@ class SemanticMemoryIntegrator:
             )
         except ModelCallStateError:
             return "memory_integration_model_failed"
-        with self.database.read_transaction() as connection:
+        with self.database.read_transaction() as connection, _checking_recovery_evidence():
             row = self.rounds.read(connection)
-            if (
-                row is None or self.rounds.state(row)["phase"] == "closed"
-            ) and self.rounds.legacy_blocked(connection):
+            previous = None if row is None else self.rounds.state(row)
+            needs_new_round = previous is None or previous["phase"] == "closed"
+            if row is not None and previous is not None and needs_new_round:
+                self.rounds.verify_latest_closed(connection, row, previous)
+            if needs_new_round and self.rounds.legacy_blocked(connection):
                 return "memory_integration_legacy_recovery_required"
-        if row is None or self.rounds.state(row)["phase"] == "closed":
-            memories = self.memories.search(self.subject_id, limit=16)
-            if len(memories) < 2 or not self._due():
+        if needs_new_round:
+            # A paid wait or rejection closes the round without creating an
+            # integration row. Apply the same minimum interval to its decision.
+            paid_decision_at = (
+                row["created_at"]
+                if previous is not None and previous["outcome"] in {"waited", "rejected"}
+                else None
+            )
+            with _checking_recovery_evidence():
+                if not self._due(paid_decision_at=paid_decision_at):
+                    return None
+                memories = self.memories.search(self.subject_id, limit=16)
+            if len(memories) < 2:
                 return None
             if self._calls_today() >= self.settings.max_memory_integration_calls_per_day:
                 return None
@@ -121,7 +146,7 @@ class SemanticMemoryIntegrator:
                 )
                 row = self.rounds.prepare(connection, payload, memories, options, self.clock())
         state = self.rounds.state(row)
-        with self.database.read_transaction() as connection:
+        with self.database.read_transaction() as connection, _checking_recovery_evidence():
             calls = self.rounds.calls(connection, state)
             if self._unresolved(connection, calls):
                 return "memory_integration_waiting_reconciliation"
@@ -129,7 +154,7 @@ class SemanticMemoryIntegrator:
             if len(success) > 1:
                 raise IntegrityError("memory round has multiple successful calls")
         try:
-            with self.database.read_transaction() as connection:
+            with self.database.read_transaction() as connection, _checking_recovery_evidence():
                 payload = self.rounds.reconstruct(connection, state)
                 self.rounds.validate_prompt(state, payload)
         except (MemoryIntegrationError, PermissionError):
@@ -147,7 +172,7 @@ class SemanticMemoryIntegrator:
             if self._calls_today() >= self.settings.max_memory_integration_calls_per_day:
                 return None
             try:
-                with track_model_preparation(self.rounds.bind):
+                with track_model_preparation(self._bind_model_call):
                     result = await self.gateway.complete_structured(
                         self.subject_id,
                         self.rounds.purpose(state),
@@ -169,6 +194,10 @@ class SemanticMemoryIntegrator:
         else:
             call_id = success[0].call_id
         return self._commit_round(state, call_id)
+
+    def _bind_model_call(self, connection: Any, call: Any) -> None:
+        with _checking_recovery_evidence():
+            self.rounds.bind(connection, call)
 
     def _unresolved(self, connection: Any, calls: list[Any]) -> bool:
         for call in calls:
@@ -195,7 +224,7 @@ class SemanticMemoryIntegrator:
         self, state: dict[str, Any], original_calls: list[Any], payload: dict[str, Any]
     ) -> str:
         configured = configured_request(self.gateway, state, payload)
-        with self.database.transaction() as connection:
+        with self.database.transaction() as connection, _checking_recovery_evidence():
             current = self.rounds.read(connection)
             if current is not None and self.rounds.state(current)["phase"] == "closed":
                 return "memory_integration_replayed"
@@ -225,7 +254,7 @@ class SemanticMemoryIntegrator:
         return "memory_integration_context_changed"
 
     def _close_context_changed(self, state: dict[str, Any]) -> str:
-        with self.database.transaction() as connection:
+        with self.database.transaction() as connection, _checking_recovery_evidence():
             current = self.rounds.read(connection)
             if current is not None and self.rounds.state(current)["phase"] == "closed":
                 return "memory_integration_replayed"
@@ -263,21 +292,22 @@ class SemanticMemoryIntegrator:
     def _commit_round(self, state: dict[str, Any], call_id: str) -> str:
         try:
             with self.database.transaction() as connection:
-                current = self.rounds.read(connection)
-                if current is not None and self.rounds.state(current)["phase"] == "closed":
-                    return "memory_integration_replayed"
-                self.rounds.current(connection, state)
-                calls = self.rounds.calls(connection, state)
-                if self._unresolved(connection, calls):
-                    return "memory_integration_waiting_reconciliation"
-                successes = [c for c in calls if c.status == "succeeded"]
-                if len(successes) != 1 or successes[0].call_id != call_id:
-                    raise IntegrityError("memory result belongs to another round")
-                payload = self.rounds.reconstruct(connection, state)
-                self.rounds.validate_prompt(state, payload)
-                proposal = ModelGateway._cached_result(
-                    successes[0], SemanticMemoryIntegrationProposal
-                ).output
+                with _checking_recovery_evidence():
+                    current = self.rounds.read(connection)
+                    if current is not None and self.rounds.state(current)["phase"] == "closed":
+                        return "memory_integration_replayed"
+                    self.rounds.current(connection, state)
+                    calls = self.rounds.calls(connection, state)
+                    if self._unresolved(connection, calls):
+                        return "memory_integration_waiting_reconciliation"
+                    successes = [c for c in calls if c.status == "succeeded"]
+                    if len(successes) != 1 or successes[0].call_id != call_id:
+                        raise IntegrityError("memory result belongs to another round")
+                    payload = self.rounds.reconstruct(connection, state)
+                    self.rounds.validate_prompt(state, payload)
+                    proposal = ModelGateway._cached_result(
+                        successes[0], SemanticMemoryIntegrationProposal
+                    ).output
                 if proposal.disposition == "wait":
                     self.rounds.close(connection, state, "waited", self.clock(), call_id=call_id)
                     return "memory_integration_waited"
@@ -288,7 +318,8 @@ class SemanticMemoryIntegrator:
                 ).issubset(available_events):
                     self.rounds.close(connection, state, "rejected", self.clock(), call_id=call_id)
                     return "memory_integration_rejected"
-                assert proposal.operation is not None and proposal.synthesis is not None
+                if proposal.operation is None or proposal.synthesis is None:
+                    raise MemoryRecoveryEvidenceError("memory integration proposal is incomplete")
                 connection.execute("SAVEPOINT memory_integration")
                 try:
                     identifier = self.supervisor._integrate_connection(
@@ -315,21 +346,28 @@ class SemanticMemoryIntegrator:
                     integration_id=identifier,
                 )
             return "memory_integration_committed"
+        except IntegrityError as error:
+            if isinstance(error, MemoryRecoveryEvidenceError):
+                raise
+            raise MemoryRecoveryEvidenceError(*error.args) from error
         except (MemoryIntegrationError, PermissionError):
             return self._close_context_changed(state)
 
-    def _due(self) -> bool:
+    def _due(self, *, paid_decision_at: str | None) -> bool:
         with self.database.connection() as connection:
             row = connection.execute(
                 "SELECT created_at FROM memory_integrations WHERE subject_id = ? "
                 "ORDER BY created_at DESC LIMIT 1",
                 (self.subject_id,),
             ).fetchone()
-        if row is None:
+        completed_times = [
+            aware_time(stamp)
+            for stamp in (None if row is None else str(row["created_at"]), paid_decision_at)
+            if stamp is not None
+        ]
+        if not completed_times:
             return True
-        elapsed = datetime.fromisoformat(self.clock()).astimezone(UTC) - datetime.fromisoformat(
-            str(row["created_at"])
-        ).astimezone(UTC)
+        elapsed = aware_time(self.clock()) - max(completed_times)
         return elapsed.total_seconds() >= self.settings.memory_integration_interval_seconds
 
     def _calls_today(self) -> int:

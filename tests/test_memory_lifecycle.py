@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Self
@@ -10,7 +11,7 @@ from typing import Self
 from noyra.core import Database, EventStore, IdentityStore
 from noyra.core.database import CURRENT_SCHEMA_VERSION
 from noyra.core.errors import IntegrityError
-from noyra.core.types import content_hash
+from noyra.core.types import canonical_json, content_hash
 from noyra.mind import MemoryConsolidator, MemoryStore
 from noyra.mind.types import MemoryRecord, MemoryType
 
@@ -55,6 +56,239 @@ class MemoryLifecycleTestCase(unittest.TestCase):
             source_event_ids=(event.event_id,),
         )
 
+    def test_memory_revision_history_rejects_cross_subject_sources(self: Self) -> None:
+        other_subject = "Noyra-memory-lifecycle-other"
+        IdentityStore(self.database).ensure(other_subject, content_hash({"seed": other_subject}))
+        foreign_event = self.events.append(
+            other_subject, "memory-evidence", "test", {"content": "foreign evidence"}
+        )
+        memory = self.create_memory("Owned memory with a local source event.")
+        with closing(sqlite3.connect(self.database.path)) as connection:
+            connection.execute("PRAGMA foreign_keys=OFF")
+            connection.execute("BEGIN IMMEDIATE")
+            triggers = connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='trigger' "
+                "AND tbl_name='memory_revisions'"
+            ).fetchall()
+            for (name,) in triggers:
+                connection.execute(f'DROP TRIGGER "{name}"')
+            connection.execute(
+                "UPDATE memory_revisions SET source_event_ids_json=? "
+                "WHERE memory_id=? AND revision_number=1",
+                (canonical_json([foreign_event.event_id]), memory.memory_id),
+            )
+            connection.commit()
+
+        with self.assertRaisesRegex(IntegrityError, "crosses a subject boundary"):
+            MemoryStore(self.database).verify_lifecycle_integrity(self.subject_id)
+
+    def test_source_event_ids_uses_the_persisted_current_revision(self: Self) -> None:
+        foreign_subject = "Noyra-memory-lifecycle-orphan-revision"
+        IdentityStore(self.database).ensure(
+            foreign_subject, content_hash({"seed": foreign_subject})
+        )
+        local_event = self.events.append(
+            self.subject_id, "memory-evidence", "test", {"content": "local source"}
+        )
+        foreign_event = self.events.append(
+            foreign_subject, "memory-evidence", "test", {"content": "unselected source"}
+        )
+        memory = MemoryStore(self.database).create(
+            self.subject_id,
+            "semantic",
+            "Memory with an explicit current revision.",
+            salience=0.5,
+            confidence=0.7,
+            source_event_ids=(local_event.event_id,),
+        )
+        with self.database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO memory_revisions(revision_id,memory_id,revision_number,content,"
+                "content_hash,state_hash,salience,confidence,status,reason,source_event_ids_json,"
+                "created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "mrev_orphan_after_current",
+                    memory.memory_id,
+                    2,
+                    memory.content,
+                    memory.content_hash,
+                    MemoryStore._state_hash(
+                        memory.content, memory.salience, memory.confidence, memory.status
+                    ),
+                    memory.salience,
+                    memory.confidence,
+                    memory.status,
+                    "unreferenced later revision",
+                    canonical_json([foreign_event.event_id]),
+                    self.clock_value,
+                ),
+            )
+
+        self.assertEqual(
+            MemoryStore(self.database).source_event_ids(memory.memory_id), (local_event.event_id,)
+        )
+        with self.assertRaisesRegex(IntegrityError, "revision history is incomplete"):
+            MemoryStore(self.database).verify_lifecycle_integrity(self.subject_id)
+
+    def test_memory_revision_integrity_checks_historical_content(self: Self) -> None:
+        memory = self.create_memory("The first immutable memory revision.")
+        store = MemoryStore(self.database)
+        store.revise(
+            memory.memory_id,
+            content="The current immutable memory revision.",
+            salience=memory.salience,
+            confidence=memory.confidence,
+            status="active",
+            reason="append a current revision",
+            source_event_ids=(
+                self.events.append(
+                    self.subject_id, "memory-evidence", "test", {"version": 2}
+                ).event_id,
+            ),
+            expected_revision=memory.current_revision,
+        )
+        with closing(sqlite3.connect(self.database.path)) as connection:
+            connection.execute("PRAGMA foreign_keys=OFF")
+            connection.execute("BEGIN IMMEDIATE")
+            triggers = connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='trigger' "
+                "AND tbl_name='memory_revisions'"
+            ).fetchall()
+            for (name,) in triggers:
+                connection.execute(f'DROP TRIGGER "{name}"')
+            connection.execute(
+                "UPDATE memory_revisions SET content=? WHERE memory_id=? AND revision_number=1",
+                ("tampered historical content", memory.memory_id),
+            )
+            connection.commit()
+
+        with self.assertRaisesRegex(IntegrityError, "content hash mismatch"):
+            store.verify_lifecycle_integrity(self.subject_id)
+
+    def test_memory_access_integrity_checks_memory_ownership(self: Self) -> None:
+        other_subject = "Noyra-memory-lifecycle-access-owner"
+        IdentityStore(self.database).ensure(other_subject, content_hash({"seed": other_subject}))
+        foreign = MemoryStore(self.database).create(
+            other_subject,
+            "semantic",
+            "Foreign memory access target.",
+            salience=0.5,
+            confidence=0.7,
+            source_event_ids=(
+                self.events.append(other_subject, "memory-evidence", "test", {"x": 1}).event_id,
+            ),
+        )
+        query_hash = content_hash("local recall")
+        access_hash = MemoryStore._access_hash(
+            "test", "context", query_hash, 0.5, 1, self.clock_value, self.clock_value
+        )
+        with closing(sqlite3.connect(self.database.path)) as connection:
+            connection.execute("PRAGMA foreign_keys=OFF")
+            connection.execute("BEGIN IMMEDIATE")
+            triggers = connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='memory_accesses'"
+            ).fetchall()
+            for (name,) in triggers:
+                connection.execute(f'DROP TRIGGER "{name}"')
+            connection.execute(
+                "INSERT INTO memory_accesses(access_id,subject_id,memory_id,context_type,"
+                "context_id,query_hash,relevance,access_count,state_hash,first_accessed_at,"
+                "last_accessed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "macc_cross_subject",
+                    self.subject_id,
+                    foreign.memory_id,
+                    "test",
+                    "context",
+                    query_hash,
+                    0.5,
+                    1,
+                    access_hash,
+                    self.clock_value,
+                    self.clock_value,
+                ),
+            )
+            connection.commit()
+
+        with self.assertRaisesRegex(IntegrityError, "memory access ownership"):
+            MemoryStore(self.database).verify_lifecycle_integrity(self.subject_id)
+
+    def test_memory_consolidation_integrity_checks_member_ownership(self: Self) -> None:
+        other_subject = "Noyra-memory-lifecycle-member-owner"
+        IdentityStore(self.database).ensure(other_subject, content_hash({"seed": other_subject}))
+        foreign = MemoryStore(self.database).create(
+            other_subject,
+            "semantic",
+            "Foreign consolidation member.",
+            salience=0.5,
+            confidence=0.7,
+            source_event_ids=(
+                self.events.append(other_subject, "memory-evidence", "test", {"x": 2}).event_id,
+            ),
+        )
+        created_at = self.clock_value
+        consolidation_id = "mcon_cross_subject"
+        summary = "Reviewed one cross-subject member."
+        state_hash = content_hash(
+            {
+                "status": "no_change",
+                "reviewed_count": 1,
+                "archived_memory_ids": [],
+                "strengthened_memory_ids": [],
+                "summary_memory_ids": [],
+                "summary": summary,
+                "created_at": created_at,
+            }
+        )
+        member_hash = content_hash(
+            {
+                "source_memory_id": foreign.memory_id,
+                "result_memory_id": foreign.memory_id,
+                "disposition": "retained",
+                "reason": "retained",
+                "created_at": created_at,
+            }
+        )
+        with self.database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO memory_consolidation_runs(consolidation_id,subject_id,"
+                "idempotency_key,status,reviewed_count,archived_memory_ids_json,"
+                "strengthened_memory_ids_json,summary_memory_ids_json,summary,state_hash,"
+                "created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    consolidation_id,
+                    self.subject_id,
+                    "memory-consolidation:cross-subject",
+                    "no_change",
+                    1,
+                    "[]",
+                    "[]",
+                    "[]",
+                    summary,
+                    state_hash,
+                    created_at,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO memory_consolidation_members(member_id,consolidation_id,"
+                "source_memory_id,result_memory_id,disposition,reason,state_hash,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "mconmember_cross_subject",
+                    consolidation_id,
+                    foreign.memory_id,
+                    foreign.memory_id,
+                    "retained",
+                    "retained",
+                    member_hash,
+                    created_at,
+                ),
+            )
+
+        with self.assertRaisesRegex(IntegrityError, "member source memory ownership"):
+            MemoryStore(self.database).verify_lifecycle_integrity(self.subject_id)
+
     def test_contextual_recall_ranks_matches_and_records_access(self: Self) -> None:
         store = MemoryStore(self.database, clock=lambda: self.clock_value)
         related = self.create_memory(
@@ -80,6 +314,49 @@ class MemoryLifecycleTestCase(unittest.TestCase):
         history = store.access_history(related.memory_id)
         self.assertEqual(history[0]["access_count"], 2)
         self.assertEqual(len(history[0]["query_hash"]), 64)
+
+    def test_recall_type_filter_is_allowlisted_and_keeps_typed_results(self: Self) -> None:
+        store = MemoryStore(self.database, clock=lambda: self.clock_value)
+        semantic = self.create_memory(
+            "The rare memorytype marker appears in this fact.", memory_type="semantic"
+        )
+        self.create_memory(
+            "The rare memorytype marker appears in this episode.", memory_type="episodic"
+        )
+
+        recalls = store.recall(
+            self.subject_id,
+            "rare memorytype marker",
+            context_type="test",
+            context_id="typed-filter",
+            memory_types=("semantic",),
+            record_access=False,
+        )
+        self.assertEqual([item.memory.memory_id for item in recalls], [semantic.memory_id])
+        memory_types = ("semantic'legacy",)
+        with (
+            self.subTest(memory_types=memory_types),
+            self.assertRaisesRegex(ValueError, "type filter"),
+        ):
+            store.recall(
+                self.subject_id,
+                "rare memorytype marker",
+                context_type="test",
+                context_id="invalid-filter",
+                memory_types=memory_types,
+                record_access=False,
+            )
+
+    def test_owned_id_query_rejects_unknown_sql_selector(self: Self) -> None:
+        with self.assertRaisesRegex(IntegrityError, "source selector is invalid"):
+            MemoryStore._verify_owned_ids(
+                object(),
+                "memories'legacy",
+                "memory_id",
+                self.subject_id,
+                (),
+                "test memory source",
+            )
 
     def test_repeated_recall_strengthens_memory_during_consolidation(self: Self) -> None:
         store = MemoryStore(self.database, clock=lambda: self.clock_value)

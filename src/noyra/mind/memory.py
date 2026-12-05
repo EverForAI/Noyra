@@ -29,6 +29,7 @@ MEMORY_STATUSES = frozenset({"active", "superseded", "archived"})
 CONSOLIDATION_STATUSES = frozenset({"committed", "no_change"})
 MEMORY_INTEGRATION_OPERATIONS = frozenset({"merge", "supersede", "contradict"})
 MEMORY_INTEGRATION_STATUSES = frozenset({"active", "reverted"})
+_OWNED_ID_SELECTORS = frozenset({("memories", "memory_id"), ("events", "event_id")})
 TOKEN_PATTERN = re.compile(r"[\w]+", re.UNICODE)
 RETRIEVAL_MEMORY_TYPES = (
     "episodic",
@@ -275,6 +276,12 @@ class MemoryStore:
             raise ValueError("memory recall query must be nonblank and bounded")
         if not context_type.strip() or not context_id.strip():
             raise ValueError("memory recall context is required")
+        if not isinstance(memory_types, tuple) or any(
+            not isinstance(memory_type, str) or memory_type not in RETRIEVAL_MEMORY_TYPES
+            for memory_type in memory_types
+        ):
+            raise ValueError("memory recall type filter is invalid")
+        allowed_types = set(memory_types)
         bounded = max(1, min(limit, 32))
         now = self._parse_time(self.clock())
         query_tokens = self._tokens(normalized_query)
@@ -299,8 +306,10 @@ class MemoryStore:
             entity_scores,
             causal_scores,
         )
+        # Candidate IDs are capped by BoundedRetrievalConfig above and allowed
+        # memory types are restricted to RETRIEVAL_MEMORY_TYPES; both IN lists
+        # therefore have bounded shape, with all values still parameter-bound.
         placeholders = ",".join("?" for _ in candidate_ids)
-        allowed_types = set(memory_types)
         with self.database.connection() as connection:
             # Keep the IN-list as point lookups instead of scanning every memory for the subject.
             query = (
@@ -582,55 +591,157 @@ class MemoryStore:
 
     def verify_lifecycle_integrity(self, subject_id: str) -> dict[str, int]:
         with self.database.read_transaction() as connection:
+            revision_count = self._verify_memory_revision_history(connection, subject_id)
             access_rows = connection.execute(
-                "SELECT * FROM memory_accesses WHERE subject_id = ?", (subject_id,)
+                "SELECT a.*, m.subject_id AS memory_owner_subject_id "
+                "FROM memory_accesses a LEFT JOIN memories m ON m.memory_id=a.memory_id "
+                "WHERE a.subject_id = ?",
+                (subject_id,),
             ).fetchall()
             for row in access_rows:
                 context = f"memory access {row['access_id']}"
+                if row["memory_owner_subject_id"] != subject_id:
+                    raise IntegrityError(f"{context} memory access ownership is invalid")
                 relevance = self._persisted_float(
                     row["relevance"], f"{context} relevance", minimum=0.0, maximum=1.0
                 )
                 access_count = self._persisted_integer(
                     row["access_count"], f"{context} access_count", minimum=1
                 )
+                query_hash = row["query_hash"]
+                if not self._valid_hash(query_hash):
+                    raise IntegrityError(f"{context} query hash is invalid")
+                context_type = self._persisted_text(row["context_type"], f"{context} type")
+                context_id = self._persisted_text(row["context_id"], f"{context} context")
+                first = self._persisted_timestamp(
+                    row["first_accessed_at"], f"{context} first access time"
+                )
+                last = self._persisted_timestamp(
+                    row["last_accessed_at"], f"{context} last access time"
+                )
+                if self._parse_time(last) < self._parse_time(first):
+                    raise IntegrityError(f"{context} access time sequence is invalid")
                 expected = self._access_hash(
-                    row["context_type"],
-                    row["context_id"],
-                    row["query_hash"],
+                    context_type,
+                    context_id,
+                    query_hash,
                     relevance,
                     access_count,
-                    row["first_accessed_at"],
-                    row["last_accessed_at"],
+                    first,
+                    last,
                 )
                 if expected != row["state_hash"]:
                     raise IntegrityError(f"memory access hash mismatch: {row['access_id']}")
             run_rows = connection.execute(
                 "SELECT * FROM memory_consolidation_runs WHERE subject_id = ?", (subject_id,)
             ).fetchall()
+            member_rows = connection.execute(
+                "SELECT cm.*, cr.subject_id AS run_subject_id, "
+                "source.subject_id AS source_subject_id, result.subject_id AS result_subject_id "
+                "FROM memory_consolidation_members cm "
+                "LEFT JOIN memory_consolidation_runs cr "
+                "ON cr.consolidation_id=cm.consolidation_id "
+                "LEFT JOIN memories source ON source.memory_id=cm.source_memory_id "
+                "LEFT JOIN memories result ON result.memory_id=cm.result_memory_id "
+                "WHERE cr.subject_id=? ORDER BY cm.consolidation_id, cm.member_id",
+                (subject_id,),
+            ).fetchall()
+            members_by_run: dict[str, list[Any]] = {}
+            for member in member_rows:
+                run_id = self._persisted_text(
+                    member["consolidation_id"], "memory consolidation member run id"
+                )
+                if (
+                    member["run_subject_id"] != subject_id
+                    or member["source_subject_id"] != subject_id
+                ):
+                    raise IntegrityError(
+                        "memory consolidation member source memory ownership is invalid"
+                    )
+                if (
+                    member["result_memory_id"] is not None
+                    and member["result_subject_id"] != subject_id
+                ):
+                    raise IntegrityError(
+                        "memory consolidation member result memory ownership is invalid"
+                    )
+                context = f"memory consolidation member {member['member_id']}"
+                source_id = self._persisted_text(
+                    member["source_memory_id"], f"{context} source memory"
+                )
+                result_id = member["result_memory_id"]
+                if result_id is not None:
+                    result_id = self._persisted_text(result_id, f"{context} result memory")
+                disposition = member["disposition"]
+                if not isinstance(disposition, str) or disposition not in {
+                    "retained",
+                    "strengthened",
+                    "archived_duplicate",
+                    "summarized",
+                }:
+                    raise IntegrityError(f"{context} disposition is invalid")
+                reason = self._persisted_text(member["reason"], f"{context} reason")
+                created_at = self._persisted_timestamp(member["created_at"], f"{context} time")
+                if disposition in {"retained", "strengthened"} and result_id != source_id:
+                    raise IntegrityError(f"{context} result does not match its disposition")
+                if disposition == "archived_duplicate" and (
+                    result_id is None or result_id == source_id
+                ):
+                    raise IntegrityError(f"{context} duplicate result is invalid")
+                expected = content_hash(
+                    {
+                        "source_memory_id": source_id,
+                        "result_memory_id": result_id,
+                        "disposition": disposition,
+                        "reason": reason,
+                        "created_at": created_at,
+                    }
+                )
+                if expected != member["state_hash"]:
+                    raise IntegrityError(
+                        f"memory consolidation member mismatch: {member['member_id']}"
+                    )
+                members_by_run.setdefault(run_id, []).append(member)
+
             for row in run_rows:
                 record = self._consolidation_from_row(row)
-                members = connection.execute(
-                    "SELECT * FROM memory_consolidation_members WHERE consolidation_id = ?",
-                    (record.consolidation_id,),
-                ).fetchall()
-                for member in members:
-                    expected = content_hash(
-                        {
-                            "source_memory_id": member["source_memory_id"],
-                            "result_memory_id": member["result_memory_id"],
-                            "disposition": member["disposition"],
-                            "reason": member["reason"],
-                            "created_at": member["created_at"],
-                        }
+                members = members_by_run.get(record.consolidation_id, [])
+                if len(members) != record.reviewed_count:
+                    raise IntegrityError(
+                        f"memory consolidation member count mismatch: {record.consolidation_id}"
                     )
-                    if expected != member["state_hash"]:
-                        raise IntegrityError(
-                            f"memory consolidation member mismatch: {member['member_id']}"
-                        )
+                archived_members = {
+                    str(member["source_memory_id"])
+                    for member in members
+                    if member["disposition"] in {"archived_duplicate", "summarized"}
+                }
+                strengthened_members = {
+                    str(member["source_memory_id"])
+                    for member in members
+                    if member["disposition"] == "strengthened"
+                }
+                if archived_members != set(record.archived_memory_ids):
+                    raise IntegrityError(
+                        f"memory consolidation archived members mismatch: {record.consolidation_id}"
+                    )
+                if strengthened_members != set(record.strengthened_memory_ids):
+                    raise IntegrityError(
+                        "memory consolidation strengthened members mismatch: "
+                        f"{record.consolidation_id}"
+                    )
+                self._verify_owned_ids(
+                    connection,
+                    "memories",
+                    "memory_id",
+                    subject_id,
+                    record.summary_memory_ids,
+                    f"memory consolidation {record.consolidation_id} summary memory",
+                )
             integration_count, integration_revision_count = self._verify_memory_integrations(
                 connection, subject_id
             )
         return {
+            "memory_revisions": revision_count,
             "memory_accesses": len(access_rows),
             "memory_consolidations": len(run_rows),
             "memory_integrations": integration_count,
@@ -638,18 +749,32 @@ class MemoryStore:
         }
 
     def source_event_ids(self, memory_id: str) -> tuple[str, ...]:
-        with self.database.connection() as connection:
+        with self.database.read_transaction() as connection:
             row = connection.execute(
-                "SELECT source_event_ids_json FROM memory_revisions WHERE memory_id = ? "
-                "ORDER BY revision_number DESC LIMIT 1",
+                "SELECT m.subject_id,r.source_event_ids_json "
+                "FROM memories m LEFT JOIN memory_revisions r "
+                "ON r.memory_id=m.memory_id AND r.revision_number=m.current_revision "
+                "WHERE m.memory_id=?",
                 (memory_id,),
             ).fetchone()
-        if row is None:
-            raise NotFoundError(f"memory not found: {memory_id}")
-        value = json.loads(row["source_event_ids_json"])
-        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-            raise IntegrityError(f"memory sources are invalid: {memory_id}")
-        return tuple(value)
+            if row is None:
+                raise NotFoundError(f"memory not found: {memory_id}")
+            if row["source_event_ids_json"] is None:
+                raise IntegrityError(f"memory current revision is missing: {memory_id}")
+            sources = self._persisted_json_strings(
+                row["source_event_ids_json"], f"memory {memory_id} source event ids"
+            )
+            if not sources or len(sources) > 64:
+                raise IntegrityError(f"memory sources are invalid: {memory_id}")
+            self._verify_owned_ids(
+                connection,
+                "events",
+                "event_id",
+                str(row["subject_id"]),
+                sources,
+                f"memory {memory_id} source event",
+            )
+        return sources
 
     def revisions(self, memory_id: str) -> list[dict[str, Any]]:
         with self.database.connection() as connection:
@@ -821,6 +946,75 @@ class MemoryStore:
             row["summary"],
             row["created_at"],
         )
+
+    @classmethod
+    def _verify_memory_revision_history(cls, connection: Any, subject_id: str) -> int:
+        memories = connection.execute(
+            "SELECT memory_id, current_revision FROM memories WHERE subject_id=?",
+            (subject_id,),
+        ).fetchall()
+        current_revisions: dict[str, int] = {}
+        for memory in memories:
+            memory_id = cls._persisted_text(memory["memory_id"], "memory id")
+            current_revisions[memory_id] = cls._persisted_integer(
+                memory["current_revision"], f"memory {memory_id} current revision", minimum=1
+            )
+        rows = connection.execute(
+            "SELECT r.*, m.subject_id AS memory_owner_subject_id "
+            "FROM memory_revisions r LEFT JOIN memories m ON m.memory_id=r.memory_id "
+            "WHERE m.subject_id=? ORDER BY r.memory_id,r.revision_number",
+            (subject_id,),
+        )
+        seen: dict[str, int] = {}
+        source_ids: set[str] = set()
+        for row in rows:
+            memory_id = cls._persisted_text(row["memory_id"], "memory revision memory id")
+            context = f"memory revision {row['revision_id']}"
+            if row["memory_owner_subject_id"] != subject_id or memory_id not in current_revisions:
+                raise IntegrityError(f"{context} ownership is invalid")
+            number = cls._persisted_integer(row["revision_number"], f"{context} number", minimum=1)
+            expected_number = seen.get(memory_id, 0) + 1
+            if number != expected_number:
+                raise IntegrityError(f"{context} sequence is invalid")
+            seen[memory_id] = number
+            content = cls._persisted_text(row["content"], f"{context} content")
+            content_digest = row["content_hash"]
+            if not cls._valid_hash(content_digest) or content_hash(content) != content_digest:
+                raise IntegrityError(f"{context} content hash mismatch")
+            salience = cls._persisted_float(
+                row["salience"], f"{context} salience", minimum=0.0, maximum=1.0
+            )
+            confidence = cls._persisted_float(
+                row["confidence"], f"{context} confidence", minimum=0.0, maximum=1.0
+            )
+            status = row["status"]
+            if not isinstance(status, str) or status not in MEMORY_STATUSES:
+                raise IntegrityError(f"{context} status is invalid")
+            cls._persisted_text(row["reason"], f"{context} reason")
+            cls._persisted_timestamp(row["created_at"], f"{context} created_at")
+            cls._persisted_text(row["revision_id"], f"{context} id")
+            if not cls._valid_hash(row["state_hash"]) or row["state_hash"] != cls._state_hash(
+                content, salience, confidence, status
+            ):
+                raise IntegrityError(f"{context} state hash mismatch")
+            sources = cls._persisted_json_strings(
+                row["source_event_ids_json"], f"{context} source event ids"
+            )
+            if not sources or len(sources) > 64:
+                raise IntegrityError(f"{context} source event ids are invalid")
+            source_ids.update(sources)
+        for memory_id, current_revision in current_revisions.items():
+            if seen.get(memory_id, 0) != current_revision:
+                raise IntegrityError(f"memory {memory_id} revision history is incomplete")
+        cls._verify_owned_ids(
+            connection,
+            "events",
+            "event_id",
+            subject_id,
+            tuple(sorted(source_ids)),
+            "memory revision source event",
+        )
+        return sum(seen.values())
 
     @classmethod
     def _verify_memory_integrations(cls, connection: Any, subject_id: str) -> tuple[int, int]:
@@ -1093,6 +1287,12 @@ class MemoryStore:
         values: tuple[str, ...],
         context: str,
     ) -> None:
+        if (
+            not isinstance(table, str)
+            or not isinstance(key, str)
+            or (table, key) not in _OWNED_ID_SELECTORS
+        ):
+            raise IntegrityError("memory source selector is invalid")
         found: set[str] = set()
         for chunk in cls._chunks(list(values), 500):
             placeholders = ",".join("?" for _ in chunk)

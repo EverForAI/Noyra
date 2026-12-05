@@ -16,6 +16,22 @@ from noyra.interaction.conversations import ConversationStore
 from noyra.mind import MemoryIntegrationError, MemoryIntegrationSupervisor, MemoryStore
 
 
+@pytest.mark.parametrize(
+    ("table", "key"),
+    [
+        ("memories'legacy", "memory_id"),
+        ("events", "event_id'legacy"),
+    ],
+)
+def test_verify_owned_ids_rejects_unknown_sql_selectors_before_querying(
+    table: str, key: str
+) -> None:
+    with pytest.raises(IntegrityError, match="memory source selector is invalid"):
+        MemoryStore._verify_owned_ids(
+            object(), table, key, "Noyra-selector-test", ("synthetic-id",), "test source"
+        )
+
+
 class MemoryIntegrationTestCase(unittest.TestCase):
     def test_merge_preserves_sources_and_can_rollback(self: Self) -> None:
         with tempfile.TemporaryDirectory() as directory:

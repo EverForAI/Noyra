@@ -18,6 +18,7 @@ from noyra.core.private_sources import assert_event_sources_available
 from noyra.core.types import canonical_json, content_hash
 from noyra.mind import MemoryIntegrationError, MemoryStore
 from noyra.model import ModelGateway, ModelLedger
+from noyra.model.errors import ModelCallStateError
 from noyra.model.request_identity import UNRUNNABLE_BUSINESS_CALL_SQL, logical_key_from_route
 
 from .types import SemanticMemoryIntegrationProposal
@@ -29,6 +30,8 @@ LEGACY_PENDING_CALL_SQL = (
     + ")"
 )
 EVENT_FIELDS = ("event_id", "event_type", "source", "occurred_at", "payload_hash")
+_LEGACY_RECEIPT_PREFIX = "evt_memory_legacy_discarded_"
+_LEGACY_PURPOSE_PREFIX = "semantic_memory_integration:"
 
 
 class MemoryIntegrationRounds:
@@ -356,7 +359,13 @@ class MemoryIntegrationRounds:
             ).fetchone()
             if event is None:
                 raise IntegrityError("memory call has no original context binding")
+            if event["subject_id"] != self.subject_id:
+                raise IntegrityError("memory call context binding is invalid")
             payload = self.events.payload_from_row(event, connection=connection)
+            try:
+                logical_key = logical_key_from_route(call.idempotency_key, call.resource_pool)
+            except ModelCallStateError as error:
+                raise IntegrityError("memory call context binding is invalid") from error
             expected = {
                 "format": FORMAT,
                 "prepared_hash": self.prepared_hash(state),
@@ -367,14 +376,12 @@ class MemoryIntegrationRounds:
                 "idempotency_key": call.idempotency_key,
             }
             if (
-                event["subject_id"] != self.subject_id
-                or event["event_type"] != "semantic_memory_call_bound"
+                event["event_type"] != "semantic_memory_call_bound"
                 or event["source"] != "memory_integration"
                 or event["privacy_level"] != "private"
                 or content_hash(payload) != event["payload_hash"]
                 or payload != expected
-                or logical_key_from_route(call.idempotency_key, call.resource_pool)
-                != self.logical_key(state)
+                or logical_key != self.logical_key(state)
             ):
                 raise IntegrityError("memory call context binding is invalid")
             from .memory_conflicts import verify_retirement
@@ -407,6 +414,100 @@ class MemoryIntegrationRounds:
             now,
         )
 
+    def verify_latest_closed(self, connection: Any, row: Any, state: dict[str, Any]) -> None:
+        previous = connection.execute(
+            "SELECT * FROM workflow_checkpoints WHERE workflow_id=? AND checkpoint_version=?",
+            (self.key, row["checkpoint_version"] - 1),
+        ).fetchone()
+        if previous is None:
+            raise IntegrityError("memory round terminal context is missing")
+        prepared = self.decode(previous)
+        if prepared["phase"] != "prepared" or self.prepared_hash(prepared) != self.prepared_hash(
+            state
+        ):
+            raise IntegrityError("memory round terminal context is invalid")
+        self._verify_terminal_result(connection, state, self.calls(connection, state))
+
+    def _verify_terminal_result(
+        self, connection: Any, state: dict[str, Any], calls: list[Any]
+    ) -> None:
+        if sum(c.status == "succeeded" for c in calls) > 1:
+            raise IntegrityError("memory round has multiple successful calls")
+        if any(c.status in {"executing", "unknown"} for c in calls):
+            raise IntegrityError("closed memory round still has an ambiguous model call")
+        for call in calls:
+            if (
+                call.status == "prepared"
+                or connection.execute(
+                    "SELECT 1 FROM model_calls c WHERE c.call_id=:call AND "
+                    + UNRUNNABLE_BUSINESS_CALL_SQL,
+                    {"call": call.call_id, "require_prepared_authorization": 1},
+                ).fetchone()
+            ):
+                raise IntegrityError("closed memory round bypassed model reconciliation")
+            if connection.execute(
+                "SELECT 1 FROM model_attempts WHERE call_id=? AND subject_id=? "
+                "AND status IN ('authorized','executing') LIMIT 1",
+                (call.call_id, self.subject_id),
+            ).fetchone():
+                raise IntegrityError("closed memory round still has an unresolved attempt")
+        chosen = next((c for c in calls if c.call_id == state["call_id"]), None)
+        if (
+            state["outcome"] == "context_changed"
+            and any(c.status == "succeeded" for c in calls)
+            and (chosen is None or chosen.status != "succeeded")
+        ):
+            raise IntegrityError("discarded memory context lost its successful call binding")
+        if state["outcome"] == "model_failed" and (
+            not calls or any(c.status != "failed" for c in calls)
+        ):
+            raise IntegrityError("failed memory round has no definite model failure")
+        if state["outcome"] in {"committed", "waited", "rejected"}:
+            if chosen is None or chosen.status != "succeeded":
+                raise IntegrityError("memory terminal result is not a bound success")
+            proposal = ModelGateway._cached_result(chosen, SemanticMemoryIntegrationProposal).output
+            if state["outcome"] == "waited" and proposal.disposition != "wait":
+                raise IntegrityError("memory wait does not match its paid response")
+            if state["outcome"] == "rejected" and proposal.disposition != "integrate":
+                raise IntegrityError("memory rejection does not match its paid response")
+            if state["outcome"] == "committed":
+                from noyra.mind import MemoryIntegrationSupervisor
+
+                integration = connection.execute(
+                    "SELECT * FROM memory_integrations WHERE subject_id=? AND integration_id=?",
+                    (self.subject_id, state["integration_id"]),
+                ).fetchone()
+                if integration is None:
+                    raise IntegrityError("memory round result is missing")
+                try:
+                    record = MemoryIntegrationSupervisor._record(integration)
+                except (TypeError, ValueError) as error:
+                    raise IntegrityError("memory round result is invalid") from error
+                if record.output_memory_id is None:
+                    raise IntegrityError("memory round output is missing")
+                try:
+                    output = MemoryStore._load_connection(connection, record.output_memory_id)
+                except NotFoundError as error:
+                    raise IntegrityError("memory round output is missing") from error
+                initial = connection.execute(
+                    "SELECT content,content_hash FROM memory_revisions "
+                    "WHERE memory_id=? AND revision_number=1",
+                    (record.output_memory_id,),
+                ).fetchone()
+                if initial is None or content_hash(initial["content"]) != initial["content_hash"]:
+                    raise IntegrityError("memory round original output revision is invalid")
+                if (
+                    proposal.disposition != "integrate"
+                    or record.source_memory_ids != proposal.source_memory_ids
+                    or record.evidence_event_ids != proposal.evidence_event_ids
+                    or record.operation != proposal.operation
+                    or record.reason != proposal.reason.strip()
+                    or record.confidence != proposal.confidence
+                    or output.subject_id != self.subject_id
+                    or initial["content"] != str(proposal.synthesis).strip()
+                ):
+                    raise IntegrityError("memory round integration does not match its response")
+
     def verify_integrity(self) -> int:
         with self.database.read_transaction() as connection:
             return self.verify_connection(connection)
@@ -437,99 +538,16 @@ class MemoryIntegrationRounds:
                     or self.prepared_hash(state) != self.prepared_hash(previous)
                 ):
                     raise IntegrityError("memory round terminal context is invalid")
-                if any(c.status in {"executing", "unknown"} for c in calls):
-                    raise IntegrityError("closed memory round still has an ambiguous model call")
-                for call in calls:
-                    if (
-                        call.status == "prepared"
-                        or connection.execute(
-                            "SELECT 1 FROM model_calls c WHERE c.call_id=:call AND "
-                            + UNRUNNABLE_BUSINESS_CALL_SQL,
-                            {"call": call.call_id, "require_prepared_authorization": 1},
-                        ).fetchone()
-                    ):
-                        raise IntegrityError("closed memory round bypassed model reconciliation")
-                    if connection.execute(
-                        "SELECT 1 FROM model_attempts WHERE call_id=? AND subject_id=? "
-                        "AND status IN ('authorized','executing') LIMIT 1",
-                        (call.call_id, self.subject_id),
-                    ).fetchone():
-                        raise IntegrityError("closed memory round still has an unresolved attempt")
-                chosen = next((c for c in calls if c.call_id == state["call_id"]), None)
-                if (
-                    state["outcome"] == "context_changed"
-                    and any(c.status == "succeeded" for c in calls)
-                    and (chosen is None or chosen.status != "succeeded")
-                ):
-                    raise IntegrityError(
-                        "discarded memory context lost its successful call binding"
-                    )
-                if state["outcome"] == "model_failed" and (
-                    not calls or any(c.status != "failed" for c in calls)
-                ):
-                    raise IntegrityError("failed memory round has no definite model failure")
-                if state["outcome"] in {"committed", "waited", "rejected"}:
-                    if chosen is None or chosen.status != "succeeded":
-                        raise IntegrityError("memory terminal result is not a bound success")
-                    proposal = ModelGateway._cached_result(
-                        chosen, SemanticMemoryIntegrationProposal
-                    ).output
-                    if state["outcome"] == "waited" and proposal.disposition != "wait":
-                        raise IntegrityError("memory wait does not match its paid response")
-                    if state["outcome"] == "rejected" and proposal.disposition != "integrate":
-                        raise IntegrityError("memory rejection does not match its paid response")
-                    if state["outcome"] == "committed":
-                        from noyra.mind import MemoryIntegrationSupervisor
-
-                        integration = connection.execute(
-                            "SELECT * FROM memory_integrations WHERE subject_id=? "
-                            "AND integration_id=?",
-                            (self.subject_id, state["integration_id"]),
-                        ).fetchone()
-                        if integration is None:
-                            raise IntegrityError("memory round result is missing")
-                        record = MemoryIntegrationSupervisor._record(integration)
-                        if record.output_memory_id is None:
-                            raise IntegrityError("memory round output is missing")
-                        output = MemoryStore._load_connection(connection, record.output_memory_id)
-                        initial = connection.execute(
-                            "SELECT content,content_hash FROM memory_revisions "
-                            "WHERE memory_id=? AND revision_number=1",
-                            (record.output_memory_id,),
-                        ).fetchone()
-                        if (
-                            initial is None
-                            or content_hash(initial["content"]) != initial["content_hash"]
-                        ):
-                            raise IntegrityError("memory round original output revision is invalid")
-                        if (
-                            proposal.disposition != "integrate"
-                            or record.source_memory_ids != proposal.source_memory_ids
-                            or record.evidence_event_ids != proposal.evidence_event_ids
-                            or record.operation != proposal.operation
-                            or record.reason != proposal.reason.strip()
-                            or record.confidence != proposal.confidence
-                            or output.subject_id != self.subject_id
-                            or initial["content"] != str(proposal.synthesis).strip()
-                        ):
-                            raise IntegrityError(
-                                "memory round integration does not match its response"
-                            )
+                self._verify_terminal_result(connection, state, calls)
             previous = state
         # Validate issued legacy dispositions even while another legacy object
-        # still waits for operator review.
-        receipts = connection.execute(
-            "SELECT c.* FROM model_calls c JOIN events e ON e.event_id=?||c.call_id "
-            "WHERE c.subject_id=?",
-            ("evt_memory_legacy_discarded_", self.subject_id),
-        )
-        for row in receipts:
-            self.legacy_receipt(connection, ModelLedger._call_from_row(row))
+        # still waits for operator review, including orphaned receipt events.
+        self.verify_legacy_receipts(connection)
         return count
 
     @staticmethod
     def legacy_id(call_id: str) -> str:
-        return "evt_memory_legacy_discarded_" + call_id
+        return _LEGACY_RECEIPT_PREFIX + call_id
 
     def legacy_receipt(self, connection: Any, call: Any) -> bool:
         event = connection.execute(
@@ -537,10 +555,11 @@ class MemoryIntegrationRounds:
         ).fetchone()
         if event is None:
             return False
+        if event["subject_id"] != self.subject_id or call.subject_id != self.subject_id:
+            raise IntegrityError("legacy memory disposition ownership is invalid")
         payload = self.events.payload_from_row(event, connection=connection)
         if (
-            event["subject_id"] != self.subject_id
-            or event["event_type"] != "semantic_memory_legacy_discarded"
+            event["event_type"] != "semantic_memory_legacy_discarded"
             or event["source"] != "operator_control"
             or event["privacy_level"] != "private"
             or content_hash(payload) != event["payload_hash"]
@@ -563,6 +582,47 @@ class MemoryIntegrationRounds:
         ):
             raise IntegrityError("legacy memory disposition evidence is invalid")
         return True
+
+    def verify_legacy_receipts(self, connection: Any) -> None:
+        prefix = _LEGACY_RECEIPT_PREFIX
+        # The reserved receipt namespace is a primary-key range, independent
+        # of the size of the subject's unrelated event history.
+        receipts = connection.execute(
+            "SELECT event_id,subject_id FROM events WHERE event_id>=? AND event_id<? "
+            "ORDER BY event_id",
+            (prefix, prefix[:-1] + "`"),
+        )
+        for receipt in receipts:
+            if receipt["subject_id"] != self.subject_id:
+                continue
+            event_id = receipt["event_id"]
+            if not isinstance(event_id, str) or not event_id.startswith(prefix):
+                raise IntegrityError("legacy memory disposition event identity is invalid")
+            call_id = event_id[len(prefix) :]
+            call_row = connection.execute(
+                "SELECT * FROM model_calls WHERE subject_id=? AND call_id=?",
+                (self.subject_id, call_id),
+            ).fetchone()
+            if call_row is None:
+                raise IntegrityError("legacy memory disposition call is missing")
+            self.legacy_receipt(connection, ModelLedger._call_from_row(call_row))
+
+        # A globally unique event id may have been forged under a different
+        # subject. Probe calls owned here as well so that such a receipt cannot
+        # disappear from this subject's integrity view.
+        foreign_receipt = connection.execute(
+            "SELECT 1 FROM model_calls c JOIN events e ON e.event_id=?||c.call_id "
+            "WHERE c.subject_id=? AND c.purpose>=? AND c.purpose<? AND e.subject_id!=? LIMIT 1",
+            (
+                prefix,
+                self.subject_id,
+                _LEGACY_PURPOSE_PREFIX,
+                _LEGACY_PURPOSE_PREFIX[:-1] + ";",
+                self.subject_id,
+            ),
+        ).fetchone()
+        if foreign_receipt is not None:
+            raise IntegrityError("legacy memory disposition ownership is invalid")
 
     def legacy_records(self, connection: Any, *, limit: int = 100) -> list[Any]:
         prefix = "semantic_memory_integration:"
@@ -604,13 +664,7 @@ class MemoryIntegrationRounds:
                 "evt_memory_legacy_discarded_",
             ),
         ).fetchall()
-        discarded = connection.execute(
-            "SELECT c.* FROM model_calls c JOIN events e ON e.event_id=?||c.call_id "
-            "WHERE c.subject_id=?",
-            ("evt_memory_legacy_discarded_", self.subject_id),
-        )
-        for row in discarded:
-            self.legacy_receipt(connection, ModelLedger._call_from_row(row))
+        self.verify_legacy_receipts(connection)
         return bool(rows)
 
     def discard_legacy(
