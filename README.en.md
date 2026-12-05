@@ -71,9 +71,10 @@ experience, evidence, relationships, and developing values.
 
 Human collaboration is organized around the subject's own projects: identifying a need for help,
 publishing paid tasks, receiving deliverables, reviewing results, and paying compensation. Bounty,
-order, ledger, and isolated signer-adapter foundations are implemented. Publication and payment
-remain subject to authorization, budgets, and review. Real employment and automatic payments are
-not enabled in the current preview; see the capability details below.
+order, ledger, and isolated signer-adapter foundations are implemented. The subject can request
+help for its projects. Operators set bounty amounts and acceptance criteria and decide whether
+to accept submitted work. Publication and payment remain subject to authorization, budgets, and
+review. Real employment and automatic payments are disabled in the current preview.
 
 Non-command describes the architectural boundary between interaction and action: people can
 participate in the subject's projects without gaining command authority through ordinary messages.
@@ -84,8 +85,9 @@ and the [prior-art record](docs/research/2026-09-06-ncas-prior-art.md).
 ## Current Capabilities and Preview Limits
 
 This is an **experimental research preview**, not a production release or a certification of years of
-unattended operation. The source migration target is schema `119` (defined in
-`src/noyra/core/schema/base.py`); this does not mean any deployed database has been migrated to it.
+unattended operation. The [runtime and database compatibility guide](docs/deployment/runtime-data-compatibility.md)
+lists the current source migration target and rollback requirements. Inspect each installation to
+confirm its deployed database schema.
 See the [current source status and evidence index](docs/release/current-source-status.md) for version identifiers
 and the scope of the public verification records.
 

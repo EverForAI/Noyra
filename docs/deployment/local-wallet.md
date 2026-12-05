@@ -60,6 +60,9 @@ Sepolia 测试环境，必须同时设置 `NOYRA_WALLET_TESTNET_ENABLED=true`，
 应使用符合独立验收要求的 `external` signer。RPC URL 仍须为 HTTPS origin，不接受明文 HTTP、URL 中的
 凭据、查询参数或重复链键。
 
+进程内 `local` 签名和仓库随附的独立签名服务均使用带 `gasPrice` 的 legacy 交易格式。
+随附签名服务固定使用 Sepolia（chain ID `11155111`）。
+
 本地迁移会在源端取得、目标 migration-agent 解封和 root activation 各阶段分别
 检查显式测试网授权。仅用于隔离测试迁移时，源服务、migration-agent 和目标服务
 均需显式设置 `NOYRA_PROFILE=development`（或 `test`）及测试网开关；production
