@@ -554,15 +554,39 @@ def test_native_execution_confirm_and_settle(tmp_path: Path) -> None:
     ]
 
 
-def test_automatic_execution_does_not_apply_legacy_minimum_balance_reserve(
+@pytest.mark.parametrize(
+    "updated_policy",
+    [
+        PaymentPolicyInput(
+            mode="automatic",
+            per_order_limit="20",
+            daily_limit="100",
+            monthly_limit="9",
+        ),
+        PaymentPolicyInput(
+            mode="automatic",
+            per_order_limit="20",
+            daily_limit="100",
+            min_balance="1",
+        ),
+    ],
+    ids=("monthly-limit-tightened", "minimum-balance-requirement-added"),
+)
+def test_automatic_execution_rechecks_current_policy_before_signing(
     tmp_path: Path,
+    updated_policy: PaymentPolicyInput,
 ) -> None:
-    db, subject, network, _asset, source, order = fixture(tmp_path, min_balance="100000000000000")
-    record = WalletPaymentExecutionEngine(
-        db, MockSigner(chain_id=network.chain_id, source_address=source.address)
-    ).execute_order(order.order_id, subject, actor="operator")
+    db, subject, network, _asset, source, order = fixture(tmp_path)
+    WalletEconomyStore(db).update_policy(
+        subject, updated_policy, expected_version=2, actor="operator"
+    )
+    signer = MockSigner(chain_id=network.chain_id, source_address=source.address)
 
-    assert record.status == "broadcast"
+    with pytest.raises(ValueError, match="no longer authorized"):
+        WalletPaymentExecutionEngine(db, signer).execute_order(
+            order.order_id, subject, actor="operator"
+        )
+    assert signer.requests == []
 
 
 def test_broadcast_response_loss_is_unknown_and_requires_explicit_retry(tmp_path: Path) -> None:
@@ -703,6 +727,27 @@ def test_token_transfer_calldata_is_fixed_and_canonical() -> None:
         envelope.data
         == "0xa9059cbb" + "0" * 24 + "b111111111111111111111111111111111111111" + "0" * 63 + "a"
     )
+
+
+def test_token_transfer_adapter_rejects_missing_contract_on_unvalidated_intent() -> None:
+    intent = WalletTransferIntent.model_construct(
+        order_id="o",
+        subject_id="s",
+        network_id="n",
+        asset_id="a",
+        asset_type="token",
+        contract_address=None,
+        source_address="0xA111111111111111111111111111111111111111",
+        recipient_address="0xB111111111111111111111111111111111111111",
+        amount="10",
+        chain_id=1,
+        nonce=4,
+        gas_limit=100_000,
+        max_fee_per_gas="2",
+    )
+
+    with pytest.raises(ValueError, match="token transfer requires its registered contract"):
+        EVMTransferAdapter().build(intent)
 
 
 def test_execution_identity_and_attempt_cross_subject_triggers(tmp_path: Path) -> None:

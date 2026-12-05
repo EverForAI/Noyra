@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from noyra.core import (
     ArchiveRecovery,
+    ArchiveReplicaResolver,
     ArchiveTransferQueue,
     CloudArchiveCoordinator,
     Database,
@@ -21,7 +22,15 @@ from noyra.core import (
     StorageLifecycleManager,
     StorageQuota,
 )
-from noyra.core.archive import S3ArchiveProvider
+from noyra.core.archive import (
+    ArchiveProvider,
+    ArchiveReplicaLedger,
+    ArchiveStagingLedger,
+    S3ArchiveProvider,
+    archive_object_kind,
+    archive_provider_id,
+    get_archive_payload,
+)
 
 
 class FakeS3:
@@ -62,6 +71,43 @@ class MemoryArchiveProvider:
 
 
 class S3ArchiveProviderTestCase(unittest.TestCase):
+    def test_archive_facades_preserve_class_identity(self: Self) -> None:
+        from noyra.core.archive_coordinator import (
+            CloudArchiveCoordinator as ExtractedCoordinator,
+        )
+        from noyra.core.archive_provider import (
+            ArchiveProvider as ExtractedProvider,
+        )
+        from noyra.core.archive_provider import (
+            S3ArchiveProvider as ExtractedS3Provider,
+        )
+        from noyra.core.archive_provider import (
+            archive_provider_id as extracted_provider_id,
+        )
+        from noyra.core.archive_provider import (
+            get_archive_payload as extracted_get_payload,
+        )
+        from noyra.core.archive_replica_ledger import (
+            ArchiveReplicaLedger as ExtractedReplicaLedger,
+        )
+        from noyra.core.archive_replica_ledger import (
+            archive_object_kind as extracted_object_kind,
+        )
+        from noyra.core.archive_replica_resolver import ArchiveReplicaResolver as ExtractedResolver
+        from noyra.core.archive_staging import ArchiveStagingLedger as ExtractedStagingLedger
+        from noyra.core.archive_transfer_queue import ArchiveTransferQueue as ExtractedQueue
+
+        self.assertIs(ArchiveTransferQueue, ExtractedQueue)
+        self.assertIs(CloudArchiveCoordinator, ExtractedCoordinator)
+        self.assertIs(ArchiveReplicaResolver, ExtractedResolver)
+        self.assertIs(ArchiveStagingLedger, ExtractedStagingLedger)
+        self.assertIs(ArchiveReplicaLedger, ExtractedReplicaLedger)
+        self.assertIs(archive_object_kind, extracted_object_kind)
+        self.assertIs(ArchiveProvider, ExtractedProvider)
+        self.assertIs(S3ArchiveProvider, ExtractedS3Provider)
+        self.assertIs(archive_provider_id, extracted_provider_id)
+        self.assertIs(get_archive_payload, extracted_get_payload)
+
     def test_put_get_exists_and_prefix_boundary(self: Self) -> None:
         provider = S3ArchiveProvider(FakeS3(), bucket="noyra", prefix="subject-a")
         digest = provider.put("cold/state.bin", b"state")

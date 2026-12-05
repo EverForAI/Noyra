@@ -6,8 +6,46 @@ from unittest.mock import patch
 import pytest
 
 from noyra.cognition import EpistemicReviewProposal
+from noyra.cognition.epistemic_recovery import EpistemicRecovery
+from noyra.core.errors import IntegrityError
 from test_epistemic_terminal_selection import case as case
 from test_epistemic_terminal_selection import no_change, setup_review, snapshot
+
+
+def test_state_row_rejects_unknown_kind_before_selecting_a_target_table(case: Any) -> None:
+    recovery = EpistemicRecovery(case.kernel.database, case.subject_id)
+    with (
+        case.kernel.database.read_transaction() as connection,
+        pytest.raises(IntegrityError, match="epistemic target kind is invalid"),
+    ):
+        recovery.state_row(connection, "beliefs'legacy", "synthetic-target")
+
+
+def test_foreign_belief_is_rejected_before_its_contents_are_loaded(case: Any) -> None:
+    from noyra.core import EventStore, IdentityStore
+    from noyra.core.types import content_hash
+    from noyra.mind import BeliefStore
+
+    database = case.kernel.database
+    other = "epistemic-fixture-other"
+    IdentityStore(database).ensure(other, content_hash(other))
+    event = EventStore(database).append(other, "fixture", "test", {})
+    belief = BeliefStore(database).create(
+        other,
+        "Separate subject evidence",
+        confidence=0.5,
+        scope="fixture",
+        supporting_event_ids=(event.event_id,),
+    )
+    recovery = EpistemicRecovery(database, case.subject_id)
+    with (
+        database.read_transaction() as connection,
+        patch.object(
+            BeliefStore, "_from_row", side_effect=AssertionError("foreign content loaded")
+        ),
+        pytest.raises(IntegrityError, match="epistemic input belongs to another subject"),
+    ):
+        recovery.state_row(connection, "beliefs", belief.belief_id)
 
 
 async def paid_before_commit(review: Any) -> None:

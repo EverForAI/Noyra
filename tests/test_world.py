@@ -494,6 +494,27 @@ class WorldTestCase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(IntegrityError):
             WorldIntegrity(self.database).verify(self.subject_id)
 
+    def test_world_reference_queries_reject_unknown_sql_selectors_before_execution(
+        self: Self,
+    ) -> None:
+        with self.assertRaisesRegex(GenesisProtocolError, "genesis source selector is invalid"):
+            GenesisProtocol._validate_ids(
+                object(),
+                "observations'legacy",
+                "observation_id",
+                self.subject_id,
+                ("synthetic-id",),
+                required=True,
+            )
+        with self.assertRaisesRegex(IntegrityError, "world entity selector is invalid"):
+            WorldIntegrity._verify_entity_subject(
+                object(),
+                "observations",
+                "observation_id'legacy",
+                self.subject_id,
+                ("synthetic-id",),
+            )
+
     def test_genesis_requires_real_cycles_and_sleep_before_completion(self: Self) -> None:
         protocol = GenesisProtocol(self.database)
         run = protocol.start(self.subject_id, minimum_cycles=3)

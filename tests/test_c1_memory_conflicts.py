@@ -430,7 +430,7 @@ async def test_corrupt_original_binding_is_not_disguised_as_obsolete_work(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["payload", "missing", "hash"])
+@pytest.mark.parametrize("damage", ["payload", "missing", "hash", "call-marker"])
 async def test_integrity_rejects_missing_or_changed_unsent_retirement_evidence(
     kernel: SubjectKernel, damage: str
 ) -> None:
@@ -456,6 +456,12 @@ async def test_integrity_rejects_missing_or_changed_unsent_retirement_evidence(
                 "WHERE event_type='semantic_memory_unsent_retired'",
                 ("0" * 64,),
             )
+        elif damage == "call-marker":
+            changed = c.execute(
+                "UPDATE model_calls SET error_code=NULL "
+                "WHERE error_code='memory_prepared_context_obsolete'"
+            ).rowcount
+            assert changed == 1
         else:
             row = c.execute(
                 "SELECT event_id,payload_json FROM events "

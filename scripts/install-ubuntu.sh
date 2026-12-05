@@ -106,6 +106,7 @@ MIGRATION_RUNNER_PY=/usr/local/libexec/noyra-migration-runner.py
 TARGET_ACTIVATION_RUNNER=/usr/local/libexec/noyra-target-activation-runner.py
 TARGET_ACTIVATION_UNIT=/etc/systemd/system/noyra-target-activation.service
 TARGET_ACTIVATION_PATH_UNIT=/etc/systemd/system/noyra-target-activation.path
+TARGET_ACTIVATION_TIMER_UNIT=/etc/systemd/system/noyra-target-activation.timer
 TARGET_ACTIVATION_RECOVER_UNIT=/etc/systemd/system/noyra-target-activation-recover.service
 SOAK_COLLECTOR=/usr/local/libexec/noyra-soak-collector.py
 SOAK_SERVICE_UNIT=/etc/systemd/system/noyra-soak.service
@@ -873,7 +874,8 @@ on_error() {
     if ! noyra_migration_components_restore \
       "$MIGRATION_RUNNER" "$MIGRATION_AGENT_UNIT" "$MIGRATION_RUNNER_UNIT" \
       "$TARGET_ACTIVATION_RUNNER" "$TARGET_ACTIVATION_UNIT" \
-      "$TARGET_ACTIVATION_PATH_UNIT" "$TARGET_ACTIVATION_RECOVER_UNIT" "$MIGRATION_RUNNER_PY"; then
+      "$TARGET_ACTIVATION_PATH_UNIT" "$TARGET_ACTIVATION_RECOVER_UNIT" "$MIGRATION_RUNNER_PY" \
+      "$TARGET_ACTIVATION_TIMER_UNIT"; then
       migration_components_restored=false
       echo 'Failed to restore migration agent components; Noyra will remain stopped.' >&2
       status=1
@@ -1355,11 +1357,12 @@ MIGRATION_COMPONENT_BACKUP_DIR="$INSTALL_DIR/.migration-components.$$.$RANDOM"
 noyra_migration_components_snapshot \
   "$MIGRATION_COMPONENT_BACKUP_DIR" "$MIGRATION_RUNNER" "$MIGRATION_AGENT_UNIT" \
   "$MIGRATION_RUNNER_UNIT" "$TARGET_ACTIVATION_RUNNER" "$TARGET_ACTIVATION_UNIT" \
-  "$TARGET_ACTIVATION_PATH_UNIT" "$TARGET_ACTIVATION_RECOVER_UNIT" "$MIGRATION_RUNNER_PY"
+  "$TARGET_ACTIVATION_PATH_UNIT" "$TARGET_ACTIVATION_RECOVER_UNIT" "$MIGRATION_RUNNER_PY" \
+  "$TARGET_ACTIVATION_TIMER_UNIT"
 noyra_migration_components_mark_changed
 for migration_file in "$MIGRATION_RUNNER" "$MIGRATION_AGENT_UNIT" "$MIGRATION_RUNNER_UNIT" \
   "$TARGET_ACTIVATION_RUNNER" "$TARGET_ACTIVATION_UNIT" "$TARGET_ACTIVATION_PATH_UNIT" \
-  "$TARGET_ACTIVATION_RECOVER_UNIT" "$MIGRATION_RUNNER_PY"; do
+  "$TARGET_ACTIVATION_RECOVER_UNIT" "$MIGRATION_RUNNER_PY" "$TARGET_ACTIVATION_TIMER_UNIT"; do
   if [[ -L "$migration_file" || ( -e "$migration_file" && ! -f "$migration_file" ) ]]; then
     echo "Migration system file must be regular and not a symlink: $migration_file" >&2
     exit 1
@@ -1425,6 +1428,7 @@ install -o root -g root -m 0644 "$SOURCE_DIR/deploy/systemd/noyra-migration-runn
 install -o root -g root -m 0750 "$SOURCE_DIR/scripts/noyra-target-activation-runner.py" "$TARGET_ACTIVATION_RUNNER"
 install -o root -g root -m 0644 "$SOURCE_DIR/deploy/systemd/noyra-target-activation.service" "$TARGET_ACTIVATION_UNIT"
 install -o root -g root -m 0644 "$SOURCE_DIR/deploy/systemd/noyra-target-activation.path" "$TARGET_ACTIVATION_PATH_UNIT"
+install -o root -g root -m 0644 "$SOURCE_DIR/deploy/systemd/noyra-target-activation.timer" "$TARGET_ACTIVATION_TIMER_UNIT"
 install -o root -g root -m 0644 "$SOURCE_DIR/deploy/systemd/noyra-target-activation-recover.service" "$TARGET_ACTIVATION_RECOVER_UNIT"
 if [[ ! -f "$CONFIG_DIR/noyra.env" ]]; then
   install -o root -g noyra -m 0640 "$SOURCE_DIR/deploy/noyra.env.example" "$CONFIG_DIR/noyra.env"
@@ -1490,7 +1494,8 @@ atomic_pointer "$CURRENT_LINK" "$release_id"
 systemctl daemon-reload
 systemctl enable noyra-upgrade-recover.service >/dev/null
 systemctl enable --now noyra-upgrade.path >/dev/null
-systemctl enable --now noyra-target-activation.path >/dev/null
+systemctl enable noyra-target-activation.path >/dev/null
+systemctl restart noyra-target-activation.path
 if [[ "$MIGRATION_AGENT_WAS_ENABLED" == true ]]; then
   systemctl enable noyra-migration-agent.service >/dev/null
   if [[ "$MIGRATION_AGENT_WAS_ACTIVE" == true ]]; then

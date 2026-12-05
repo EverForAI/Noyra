@@ -125,11 +125,13 @@ class WalletEconomyStore:
         production: bool | None = None,
         protected_signing: bool = False,
         testnet_signing: bool = False,
+        require_separate_payment_approval: bool = False,
     ):
         self.database = database
         self.production = production
         self.protected_signing = protected_signing
         self.testnet_signing = testnet_signing
+        self.require_separate_payment_approval = require_separate_payment_approval
         self.clock = clock
         self.wallets = WalletStore(database)
 
@@ -709,14 +711,26 @@ class WalletEconomyStore:
                 ).fetchone()
             )
 
-    def list_orders(self, subject_id: str, *, limit: int = 100) -> list[PaymentOrderRecord]:
+    def list_orders(
+        self, subject_id: str, *, limit: int = 100, awaiting_confirmation_only: bool = False
+    ) -> list[PaymentOrderRecord]:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid order limit")
+        if type(awaiting_confirmation_only) is not bool:
+            raise ValueError("invalid order status filter")
+        if awaiting_confirmation_only:
+            query = (
+                "SELECT * FROM wallet_payment_orders WHERE subject_id=? "
+                "AND status='awaiting_confirmation' "
+                "ORDER BY created_at DESC,order_id DESC LIMIT ?"
+            )
+        else:
+            query = (
+                "SELECT * FROM wallet_payment_orders WHERE subject_id=? "
+                "ORDER BY created_at DESC,order_id DESC LIMIT ?"
+            )
         with self.database.connection() as c:
-            rows = c.execute(
-                "SELECT * FROM wallet_payment_orders WHERE subject_id=? ORDER BY created_at DESC,order_id DESC LIMIT ?",
-                (subject_id, limit),
-            ).fetchall()
+            rows = c.execute(query, (subject_id, limit)).fetchall()
         return [self._order_from_row(r) for r in rows]
 
     def list_audit_history(self, subject_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -768,6 +782,8 @@ class WalletEconomyStore:
 
     def confirm_order(self, order_id: str, subject_id: str, *, actor: str) -> PaymentOrderRecord:
         actor = self._operator(actor)
+        if self.require_separate_payment_approval and actor != "web-wallet-payment-approver":
+            raise PermissionError("separate wallet payment approval is required")
         with self.database.transaction() as c:
             row = self._order_row(c, order_id, subject_id)
             if row["status"] != "awaiting_confirmation":
@@ -843,17 +859,30 @@ class WalletEconomyStore:
             self.database.read_transaction() if _connection is None else nullcontext(_connection)
         ) as c:
             counts: dict[str, int] = {}
-            for table in (
-                "wallet_bounties",
-                "wallet_bounty_submissions",
-                "wallet_payment_orders",
-                "wallet_ledger_journals",
-                "wallet_ledger_entries",
+            for table, query in (
+                (
+                    "wallet_bounties",
+                    "SELECT count(*) AS n FROM wallet_bounties WHERE subject_id=?",
+                ),
+                (
+                    "wallet_bounty_submissions",
+                    "SELECT count(*) AS n FROM wallet_bounty_submissions WHERE subject_id=?",
+                ),
+                (
+                    "wallet_payment_orders",
+                    "SELECT count(*) AS n FROM wallet_payment_orders WHERE subject_id=?",
+                ),
+                (
+                    "wallet_ledger_journals",
+                    "SELECT count(*) AS n FROM wallet_ledger_journals WHERE subject_id=?",
+                ),
+                (
+                    "wallet_ledger_entries",
+                    "SELECT count(*) AS n FROM wallet_ledger_entries WHERE subject_id=?",
+                ),
             ):
                 try:
-                    row = c.execute(
-                        f"SELECT count(*) AS n FROM {table} WHERE subject_id=?", (subject_id,)
-                    ).fetchone()
+                    row = c.execute(query, (subject_id,)).fetchone()
                 except Exception as error:
                     raise IntegrityError("wallet economy table unavailable") from error
                 if row is None:
@@ -1195,6 +1224,10 @@ class WalletEconomyStore:
             )
         elif not self._policy_allows(c, row, policy):
             self._transition_order(c, row, "rejected", "system", "payment policy denied")
+        elif self.require_separate_payment_approval:
+            self._transition_order(
+                c, row, "awaiting_confirmation", "system", "separate payment approval required"
+            )
         else:
             self._reserve_order(c, row, "system")
 
@@ -1261,38 +1294,40 @@ class WalletEconomyStore:
             allowed = strict_json_loads(policy["allowed_recipient_addresses_json"])
             if row["recipient_address"] not in allowed:
                 return False
-        enforce_period_counts = row["payment_mode"] != "automatic"
         now = _parse_time(self.clock())
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
         active_status = ("reserved", "signing", "broadcast", "unknown", "confirmed")
-        placeholders = ",".join("?" for _ in active_status)
         # Aggregate in Python so valid per-order int64 values cannot overflow
-        # SQLite's signed integer SUM.  Authorization periods are anchored at
+        # SQLite's signed integer SUM. Authorization periods are anchored at
         # reservation time when the schema provides it, never at order creation.
         has_authorized_at = "authorized_at" in {
             str(item[1]) for item in c.execute("PRAGMA table_info(wallet_payment_orders)")
         }
-        query = (
-            "SELECT order_id,amount,created_at,updated_at"
-            + (",authorized_at " if has_authorized_at else " ")
-            + ""
-            f"FROM wallet_payment_orders WHERE subject_id=? AND network_id=? AND asset_id=? "
-            f"AND status IN ({placeholders})"
-        )
-        query_args: list[Any] = [
+        if has_authorized_at:
+            history_query = (
+                "SELECT order_id,amount,created_at,updated_at,authorized_at "
+                "FROM wallet_payment_orders WHERE subject_id=? AND network_id=? AND asset_id=? "
+                "AND status IN (?,?,?,?,?) AND (? IS NULL OR order_id<>?)"
+            )
+        else:
+            history_query = (
+                "SELECT order_id,amount,created_at,updated_at,NULL AS authorized_at "
+                "FROM wallet_payment_orders WHERE subject_id=? AND network_id=? AND asset_id=? "
+                "AND status IN (?,?,?,?,?) AND (? IS NULL OR order_id<>?)"
+            )
+        history_args: tuple[Any, ...] = (
             row["subject_id"],
             row["network_id"],
             row["asset_id"],
             *active_status,
-        ]
-        if exclude_order_id is not None:
-            query += " AND order_id<>?"
-            query_args.append(exclude_order_id)
+            exclude_order_id,
+            exclude_order_id,
+        )
         day_count = month_count = 0
         day_total = month_total = 0
-        for existing in c.execute(query, query_args):
-            period_value = existing["authorized_at"] if has_authorized_at else None
+        for existing in c.execute(history_query, history_args):
+            period_value = existing["authorized_at"]
             period_value = period_value or existing["updated_at"] or existing["created_at"]
             try:
                 value = int(existing["amount"])
@@ -1307,25 +1342,13 @@ class WalletEconomyStore:
             if period >= _parse_time(month_start):
                 month_count += 1
                 month_total += value
-        if (
-            enforce_period_counts
-            and int(policy["daily_order_limit"])
-            and day_count >= int(policy["daily_order_limit"])
-        ):
+        if int(policy["daily_order_limit"]) and day_count >= int(policy["daily_order_limit"]):
             return False
-        if (
-            enforce_period_counts
-            and int(policy["monthly_order_limit"])
-            and month_count >= int(policy["monthly_order_limit"])
-        ):
+        if int(policy["monthly_order_limit"]) and month_count >= int(policy["monthly_order_limit"]):
             return False
         if daily_limit and day_total + amount > daily_limit:
             return False
-        if (
-            row["payment_mode"] != "automatic"
-            and int(policy["monthly_limit"])
-            and month_total + amount > int(policy["monthly_limit"])
-        ):
+        if int(policy["monthly_limit"]) and month_total + amount > int(policy["monthly_limit"]):
             return False
         source = self._spending_address(c, row["subject_id"], row["network_id"])
         # Every reservable order must already have exactly one active spending
@@ -1341,8 +1364,7 @@ class WalletEconomyStore:
                 "ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1",
                 (row["subject_id"], row["network_id"], row["asset_id"], source["address_id"]),
             ).fetchone()
-        automatic = row["payment_mode"] == "automatic"
-        if not automatic and int(policy["anomaly_block"]):
+        if int(policy["anomaly_block"]):
             if source is None:
                 return False
             previous = c.execute(
@@ -1360,14 +1382,10 @@ class WalletEconomyStore:
             # public observation health projection classifies them as
             # attention; payment authorization must fail closed as well.
             return False
-        if (
-            not automatic
-            and policy["max_observation_age_seconds"] > 0
-            and (
-                latest_balance is None
-                or (now - _parse_time(latest_balance["observed_at"])).total_seconds()
-                > int(policy["max_observation_age_seconds"])
-            )
+        if policy["max_observation_age_seconds"] > 0 and (
+            latest_balance is None
+            or (now - _parse_time(latest_balance["observed_at"])).total_seconds()
+            > int(policy["max_observation_age_seconds"])
         ):
             return False
         # A fresh balance observation is authoritative for this spending
@@ -1378,22 +1396,32 @@ class WalletEconomyStore:
         # already-reserved order during execution.
         if latest_balance is not None:
             available = int(latest_balance["balance"])
-            available -= sum(
-                int(item["amount"])
-                for item in c.execute(
+            reservation_args: tuple[Any, ...]
+            if exclude_order_id:
+                reservation_query = (
+                    "SELECT amount FROM wallet_payment_orders WHERE subject_id=? AND network_id=? "
+                    "AND asset_id=? AND status IN ('reserved','signing','broadcast','unknown') "
+                    "AND order_id<>?"
+                )
+                reservation_args = (
+                    row["subject_id"],
+                    row["network_id"],
+                    row["asset_id"],
+                    exclude_order_id,
+                )
+            else:
+                reservation_query = (
                     "SELECT amount FROM wallet_payment_orders WHERE subject_id=? AND network_id=? "
                     "AND asset_id=? AND status IN ('reserved','signing','broadcast','unknown')"
-                    + (" AND order_id<>?" if exclude_order_id else ""),
-                    (
-                        [row["subject_id"], row["network_id"], row["asset_id"]]
-                        + ([exclude_order_id] if exclude_order_id else [])
-                    ),
                 )
+                reservation_args = (row["subject_id"], row["network_id"], row["asset_id"])
+            available -= sum(
+                int(item["amount"]) for item in c.execute(reservation_query, reservation_args)
             )
-            minimum_reserve = 0 if automatic else int(policy["min_balance"])
+            minimum_reserve = int(policy["min_balance"])
             if available < amount + minimum_reserve:
                 return False
-        elif not automatic and int(policy["min_balance"]) > 0:
+        elif int(policy["min_balance"]) > 0:
             # Without an observation, an explicit reserve requirement cannot
             # be proven.  Preserve the legacy read-only behavior only when no
             # minimum balance was requested.

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
 from typing import Any
 
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
+from noyra.core.scheduling_clock import aware_time
 from noyra.core.types import content_hash
 
 from .feed import FEED_FINGERPRINT_VERSION
@@ -16,6 +16,37 @@ from .feed import FEED_FINGERPRINT_VERSION
 # fragments are compacted; this also accommodates the 2M-character reader
 # limit under the minimum supported (1024-character) cognition budget.
 MAX_SEEN_VERSIONS = 16_384
+_POLL_STATE_COLUMNS = (
+    "source_id",
+    "subject_id",
+    "fingerprint_version",
+    "last_attempt_at",
+    "last_success_at",
+    "last_change_at",
+    "outcome",
+    "checks",
+    "unchanged_checks",
+    "new_item_versions",
+    "baseline",
+)
+_POLL_STATE_UPSERT = """
+    INSERT INTO world_poll_state(
+        source_id, subject_id, fingerprint_version, last_attempt_at,
+        last_success_at, last_change_at, outcome, checks, unchanged_checks,
+        new_item_versions, baseline, state_hash
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(source_id) DO UPDATE SET
+        fingerprint_version=excluded.fingerprint_version,
+        last_attempt_at=excluded.last_attempt_at,
+        last_success_at=excluded.last_success_at,
+        last_change_at=excluded.last_change_at,
+        outcome=excluded.outcome,
+        checks=excluded.checks,
+        unchanged_checks=excluded.unchanged_checks,
+        new_item_versions=excluded.new_item_versions,
+        baseline=excluded.baseline,
+        state_hash=excluded.state_hash
+"""
 
 
 class SourcePollStore:
@@ -27,15 +58,59 @@ class SourcePollStore:
         connection: sqlite3.Connection, subject_id: str, source_id: str
     ) -> dict[str, Any] | None:
         row = connection.execute(
-            "SELECT * FROM world_poll_state WHERE subject_id=? AND source_id=?",
-            (subject_id, source_id),
+            "SELECT p.*,s.subject_id AS source_subject_id FROM world_poll_state p "
+            "LEFT JOIN world_sources s ON s.source_id=p.source_id WHERE p.source_id=? "
+            "AND (p.subject_id=? OR s.subject_id=?)",
+            (source_id, subject_id, subject_id),
         ).fetchone()
         if row is None:
             return None
+        return SourcePollStore.verified_payload(row, subject_id)
+
+    @staticmethod
+    def verified_payload(row: Any, subject_id: str) -> dict[str, Any]:
+        context = f"world poll state {row['source_id']}"
+        if row["subject_id"] != subject_id or row["source_subject_id"] != subject_id:
+            raise IntegrityError(f"{context} crosses a subject boundary")
         payload = dict(row)
+        payload.pop("source_subject_id")
         state_hash = payload.pop("state_hash")
-        if content_hash(payload) != state_hash:
-            raise IntegrityError("world poll state hash mismatch")
+        try:
+            expected_hash = content_hash(payload)
+        except (TypeError, ValueError) as error:
+            raise IntegrityError(f"{context} payload is invalid") from error
+        if expected_hash != state_hash:
+            raise IntegrityError(f"{context} hash mismatch")
+        for name, minimum in (("checks", 1), ("unchanged_checks", 0), ("new_item_versions", 0)):
+            if type(row[name]) is not int or row[name] < minimum:
+                raise IntegrityError(f"{context} {name} is invalid")
+        if (
+            type(row["fingerprint_version"]) is not int
+            or row["fingerprint_version"] != FEED_FINGERPRINT_VERSION
+        ):
+            raise IntegrityError(f"{context} fingerprint version is unsupported")
+        if row["outcome"] not in ("changed", "unchanged", "failed"):
+            raise IntegrityError(f"{context} outcome is invalid")
+        if row["baseline"] not in ("fresh", "legacy_unavailable"):
+            raise IntegrityError(f"{context} baseline is invalid")
+        try:
+            attempt = aware_time(row["last_attempt_at"])
+            success = None if row["last_success_at"] is None else aware_time(row["last_success_at"])
+            change = None if row["last_change_at"] is None else aware_time(row["last_change_at"])
+        except (IntegrityError, OverflowError) as error:
+            raise IntegrityError(f"{context} timestamp is invalid") from error
+        if (
+            (success is not None and success > attempt)
+            or (change is not None and (success is None or change > success))
+            or (row["outcome"] != "failed" and success != attempt)
+            or (row["outcome"] == "changed" and change != attempt)
+            or row["unchanged_checks"] > row["checks"]
+            or (row["outcome"] != "unchanged" and row["unchanged_checks"] == row["checks"])
+            or (row["unchanged_checks"] and success is None)
+            or (change is not None and row["unchanged_checks"] == row["checks"])
+            or (row["new_item_versions"] and change is None)
+        ):
+            raise IntegrityError(f"{context} history is inconsistent")
         return payload
 
     def last_checked_at(self, subject_id: str, source_id: str) -> str | None:
@@ -63,12 +138,16 @@ class SourcePollStore:
         new_versions: int = 0,
     ) -> None:
         previous = cls._read(connection, subject_id, source_id)
-        checked = datetime.fromisoformat(checked_at)
-        if checked.tzinfo is None or checked.utcoffset() is None:
-            raise IntegrityError("world poll timestamp must be timezone aware")
-        if previous is not None and checked < datetime.fromisoformat(previous["last_attempt_at"]):
+        if outcome not in ("changed", "unchanged", "failed") or (
+            type(new_versions) is not int
+            or new_versions < 0
+            or (outcome != "changed" and new_versions != 0)
+        ):
+            raise IntegrityError("world poll completion evidence is invalid")
+        checked = aware_time(checked_at)
+        if previous is not None and checked < aware_time(previous["last_attempt_at"]):
             raise IntegrityError("world poll completion is out of order")
-        legacy = (
+        legacy = previous is None and (
             connection.execute(
                 "SELECT 1 FROM observations WHERE subject_id=? AND source_id=? LIMIT 1",
                 (subject_id, source_id),
@@ -106,19 +185,15 @@ class SourcePollStore:
             if legacy
             else "fresh",
         }
-        columns = (*tuple(payload), "state_hash")
-        updates = ",".join(f"{name}=excluded.{name}" for name in columns if name != "source_id")
         connection.execute(
-            f"INSERT INTO world_poll_state({','.join(columns)}) "
-            f"VALUES ({','.join('?' for _ in columns)}) "
-            f"ON CONFLICT(source_id) DO UPDATE SET {updates}",
-            (*payload.values(), content_hash(payload)),
+            _POLL_STATE_UPSERT,
+            (*(payload[column] for column in _POLL_STATE_COLUMNS), content_hash(payload)),
         )
 
     def failed(self, subject_id: str, source_id: str, checked_at: str) -> None:
         with self.database.transaction() as connection:
             previous = self._read(connection, subject_id, source_id)
-            if previous is not None and datetime.fromisoformat(checked_at) < datetime.fromisoformat(
+            if previous is not None and aware_time(checked_at) < aware_time(
                 previous["last_attempt_at"]
             ):
                 # A failed read during clock recovery cannot rewrite ordered history.

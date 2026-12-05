@@ -2,6 +2,7 @@
 Description=Noyra fixed target activation bridge
 After=noyra-migration-agent.service
 RequiresMountsFor=/var/lib/noyra
+ConditionDirectoryNotEmpty=/var/lib/noyra/migration/target-activation/requests
 
 [Service]
 ExecCondition=/opt/noyra/current/.venv/bin/python -m noyra storage-check --data-dir /var/lib/noyra

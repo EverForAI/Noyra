@@ -884,9 +884,11 @@ def resource_cooldown_elapsed() -> Iterator[None]:
             return cls.fromtimestamp(future.timestamp(), tz)
 
     # Advance natural route cooldowns without changing any ledger/unknown row.
+    timestamp = future.isoformat(timespec="milliseconds")
     with (
         patch("noyra.core.provider_health.datetime", Future),
-        patch("noyra.model.resources.utc_now", lambda: future.isoformat(timespec="milliseconds")),
+        patch("noyra.model.resource_store.utc_now", return_value=timestamp),
+        patch("noyra.model.routed_gateway.utc_now", return_value=timestamp),
     ):
         yield
 

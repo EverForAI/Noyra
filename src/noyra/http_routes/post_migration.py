@@ -280,11 +280,15 @@ def admin_migration_proposals_approve(self: RequestHandler, owner: NoyraHTTPServ
         .removesuffix("/approve")
         .strip("/")
     )
-    payload = self._request_json()
+    strict_assertion = owner.settings.migration_require_request_bound_principal
+    payload = self._request_json(bind_body_digest=strict_assertion)
     if payload is None:
         return True
     try:
         actor, identity_binding, reviewer_principal = self._approval_identity()
+        if strict_assertion and reviewer_principal is None:
+            self._json(HTTPStatus.CONFLICT, {"error": "migration_reviewer_principal_required"})
+            return True
         task = owner.migration_manager.approve(
             proposal_id,
             actor=actor,

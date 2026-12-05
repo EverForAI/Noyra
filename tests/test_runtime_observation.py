@@ -24,6 +24,7 @@ from noyra.core.runtime_observation import (
     CALL_LIMIT,
     ObservationBusy,
     RuntimeObserver,
+    _unknown_effect_attention,
     autonomy_progress_observation,
     loop_observation,
     resource_observation,
@@ -36,6 +37,42 @@ from noyra.service import NoyraHTTPServer, NoyraService, ServiceSettings
 from noyra.sleep import FatigueInputs, FatigueTracker, SleepEngine, SleepReflectionPlan
 
 NOW = datetime(2026, 10, 22, tzinfo=UTC)
+
+
+class _Rows:
+    def __init__(self, rows: list[tuple[int]]) -> None:
+        self._rows = rows
+
+    def fetchall(self) -> list[tuple[int]]:
+        return self._rows
+
+
+class _RecordingObservationConnection:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def execute(self, query: str, parameters: tuple[object, ...]) -> _Rows:
+        self.calls.append((query, parameters))
+        return _Rows([(1,)] * 51)
+
+
+def test_unknown_effect_observation_uses_fixed_queries_and_bounded_results() -> None:
+    connection = _RecordingObservationConnection()
+    subject = "subject'legacy"
+
+    result = _unknown_effect_attention(connection, subject)
+
+    assert result == {
+        "unknown_actions": {"count": 50, "more": True},
+        "unknown_model_calls": {"count": 50, "more": True},
+        "unknown_payments": {"count": 50, "more": True},
+    }
+    assert [query for query, _ in connection.calls] == [
+        "SELECT 1 FROM actions WHERE subject_id=? AND status='unknown' LIMIT 51",
+        "SELECT 1 FROM model_calls WHERE subject_id=? AND status='unknown' LIMIT 51",
+        "SELECT 1 FROM wallet_payment_executions WHERE subject_id=? AND status='unknown' LIMIT 51",
+    ]
+    assert all(parameters == (subject,) for _, parameters in connection.calls)
 
 
 @pytest.mark.parametrize(

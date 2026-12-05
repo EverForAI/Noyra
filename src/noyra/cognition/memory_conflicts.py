@@ -145,20 +145,22 @@ def retire_unsent(
 def verify_retirement(
     connection: Any, rounds: MemoryIntegrationRounds, state: dict[str, Any], call: CallRecord
 ) -> None:
-    if call.error_code != ERROR_CODE:
-        return
     row = connection.execute(
         "SELECT * FROM events WHERE event_id=?", ("evt_memory_unsent_retired_" + call.call_id,)
     ).fetchone()
     if row is None:
-        raise IntegrityError("memory unsent retirement receipt is missing")
+        if call.error_code == ERROR_CODE:
+            raise IntegrityError("memory unsent retirement receipt is missing")
+        return
+    if row["subject_id"] != rounds.subject_id:
+        raise IntegrityError("memory unsent retirement receipt is invalid")
     value = EventStore(rounds.database).payload_from_row(row, connection=connection)
     if (
-        row["subject_id"] != rounds.subject_id
-        or row["event_type"] != "semantic_memory_unsent_retired"
+        row["event_type"] != "semantic_memory_unsent_retired"
         or row["source"] != "memory_integration"
         or row["privacy_level"] != "private"
         or call.status != "failed"
+        or call.error_code != ERROR_CODE
         or call.response is not None
         or call.usage_estimated
         or row["occurred_at"] != call.completed_at

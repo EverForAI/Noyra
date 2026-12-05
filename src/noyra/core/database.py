@@ -405,12 +405,20 @@ class Database:
 
     @staticmethod
     def _schema_fingerprint(connection: sqlite3.Connection, *, include_triggers: bool) -> str:
+        return content_hash(
+            Database._schema_definitions(connection, include_triggers=include_triggers)
+        )
+
+    @staticmethod
+    def _schema_definitions(
+        connection: sqlite3.Connection, *, include_triggers: bool
+    ) -> list[dict[str, str]]:
         shadow_tables = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_list").fetchall()
             if str(row["type"]) == "shadow"
         }
-        definitions = [
+        return [
             {
                 "type": str(row["type"]),
                 "name": str(row["name"]),
@@ -424,7 +432,6 @@ class Database:
             if str(row["name"]) not in shadow_tables
             and (include_triggers or str(row["type"]) != "trigger")
         ]
-        return content_hash(definitions)
 
     @staticmethod
     def _persistent_feature_ddl_fingerprint(
@@ -516,13 +523,17 @@ class Database:
             raise SchemaContractError(
                 f"schema contract mismatch: structural contract unavailable for schema {version}"
             )
-        structure_actual = self.schema_structure_fingerprint(connection)
+        # The structure contract uses the same canonical definitions, minus triggers.
+        definitions = self._schema_definitions(connection, include_triggers=True)
+        structure_actual = content_hash(
+            [entry for entry in definitions if entry["type"] != "trigger"]
+        )
         if structure_actual != structure_expected:
             raise SchemaContractError(
                 f"schema contract mismatch: structural mismatch for schema {version}: "
                 f"expected {structure_expected}, found {structure_actual}"
             )
-        actual = self.schema_ddl_fingerprint(connection)
+        actual = content_hash(definitions)
         if strict and actual != expected:
             raise SchemaContractError(
                 f"schema contract mismatch: DDL mismatch for schema {version}: "
@@ -2387,24 +2398,38 @@ BEGIN SELECT RAISE(ABORT,'wallet payment order transition is invalid'); END;
 
     @staticmethod
     def _upgrade_wallet_ledger_hashes(connection: sqlite3.Connection, *, approved: bool) -> None:
-        for table, primary_key, trigger, hasher, legacy_hasher in (
+        for (
+            primary_key,
+            hasher,
+            legacy_hasher,
+            drop_trigger,
+            select_rows,
+            update_hash,
+            create_trigger,
+        ) in (
             (
-                "wallet_ledger_journals",
                 "journal_id",
-                "prevent_wallet_journal_update",
                 wallet_journal_hash,
                 legacy_journal_hash,
+                "DROP TRIGGER IF EXISTS prevent_wallet_journal_update",
+                "SELECT * FROM wallet_ledger_journals ORDER BY journal_id",
+                "UPDATE wallet_ledger_journals SET state_hash=? WHERE journal_id=?",
+                "CREATE TRIGGER prevent_wallet_journal_update BEFORE UPDATE ON "
+                "wallet_ledger_journals BEGIN SELECT RAISE(ABORT,'wallet ledger is append-only'); END",
             ),
             (
-                "wallet_ledger_entries",
                 "entry_id",
-                "prevent_wallet_entry_update",
                 wallet_entry_hash,
                 legacy_entry_hash,
+                "DROP TRIGGER IF EXISTS prevent_wallet_entry_update",
+                "SELECT * FROM wallet_ledger_entries ORDER BY entry_id",
+                "UPDATE wallet_ledger_entries SET state_hash=? WHERE entry_id=?",
+                "CREATE TRIGGER prevent_wallet_entry_update BEFORE UPDATE ON "
+                "wallet_ledger_entries BEGIN SELECT RAISE(ABORT,'wallet ledger is append-only'); END",
             ),
         ):
-            connection.execute(f"DROP TRIGGER IF EXISTS {trigger}")
-            for row in connection.execute(f"SELECT * FROM {table} ORDER BY {primary_key}"):
+            connection.execute(drop_trigger)
+            for row in connection.execute(select_rows):
                 expected = hasher(row)
                 if row["state_hash"] == expected:
                     continue
@@ -2412,14 +2437,8 @@ BEGIN SELECT RAISE(ABORT,'wallet payment order transition is invalid'); END;
                     raise RuntimeError(f"wallet ledger legacy hash mismatch: {row[primary_key]}")
                 if not approved:
                     raise RuntimeError("wallet ledger legacy timestamps require explicit approval")
-                connection.execute(
-                    f"UPDATE {table} SET state_hash=? WHERE {primary_key}=?",
-                    (expected, row[primary_key]),
-                )
-            connection.execute(
-                f"CREATE TRIGGER {trigger} BEFORE UPDATE ON {table} "
-                "BEGIN SELECT RAISE(ABORT,'wallet ledger is append-only'); END"
-            )
+                connection.execute(update_hash, (expected, row[primary_key]))
+            connection.execute(create_trigger)
 
     @staticmethod
     def _upgrade_wallet_temporal_hashes(connection: sqlite3.Connection, *, approved: bool) -> None:

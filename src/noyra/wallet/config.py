@@ -26,6 +26,7 @@ _EXTERNAL_SETTINGS = (
     "NOYRA_WALLET_SIGNER_BEARER_TOKEN_FILE",
     "NOYRA_WALLET_SIGNER_BEARER_TOKEN_CREDENTIAL",
     "NOYRA_WALLET_SIGNER_TIMEOUT_SECONDS",
+    "NOYRA_WALLET_SIGNER_TRANSFER_PROTOCOL",
 )
 _LOCAL_SETTINGS = (
     "NOYRA_WALLET_KEYSTORE_PATH",
@@ -170,12 +171,16 @@ def configured_wallet_signer_from_env() -> WalletSigner | None:
             label="wallet signer credential",
         )
         timeout = float(_env("NOYRA_WALLET_SIGNER_TIMEOUT_SECONDS") or "15")
+        raw_protocol = _env("NOYRA_WALLET_SIGNER_TRANSFER_PROTOCOL") or "1"
+        if raw_protocol not in {"1", "2"}:
+            raise ValueError("wallet signer transfer protocol is invalid")
         return HTTPSWalletSigner(
             endpoint,
             signer_id=signer_id,
             wallet_address=(canonical_evm_address(signer_address) if signer_address else None),
             timeout_seconds=timeout,
             bearer_token=bearer or None,
+            transfer_protocol=int(raw_protocol),
         )
     except (TypeError, ValueError):
         raise ValueError("external wallet signer configuration is invalid") from None

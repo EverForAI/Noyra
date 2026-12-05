@@ -1099,6 +1099,7 @@ class RuntimeLogExporter:
 
     @staticmethod
     def _identifier(value: str) -> str:
+        """Quote one schema-derived identifier so its contents cannot become SQL."""
         return '"' + value.replace('"', '""') + '"'
 
     @classmethod

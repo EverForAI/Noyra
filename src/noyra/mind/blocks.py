@@ -186,14 +186,11 @@ class MemoryBlockStore:
         """Return verified source snapshots for every revision, including legacy unknowns."""
         with self.database.read_transaction() as connection:
             block = connection.execute(
-                "SELECT block_id FROM memory_blocks WHERE block_id = ?", (block_id,)
+                "SELECT * FROM memory_blocks WHERE block_id = ?", (block_id,)
             ).fetchone()
             if block is None:
                 raise NotFoundError(f"memory block not found: {block_id}")
-            revisions = connection.execute(
-                "SELECT * FROM memory_block_revisions WHERE block_id = ? ORDER BY version",
-                (block_id,),
-            ).fetchall()
+            _, revisions = self._verified_revisions(connection, block)
             result: list[MemoryBlockRevisionLineage] = []
             for revision in revisions:
                 version = self._persisted_version(
@@ -222,24 +219,69 @@ class MemoryBlockStore:
             ).fetchall()
             revision_count = 0
             for row in rows:
-                block = self._from_row(row)
-                revisions = connection.execute(
-                    "SELECT * FROM memory_block_revisions WHERE block_id = ? ORDER BY version",
-                    (row["block_id"],),
-                ).fetchall()
-                if len(revisions) != block.version:
-                    raise IntegrityError("memory block revision coverage mismatch")
-                for expected_version, revision in enumerate(revisions, start=1):
-                    revision_version = self._persisted_version(
-                        revision["version"], "memory block revision version"
-                    )
-                    if revision_version != expected_version:
-                        raise IntegrityError("memory block revision sequence mismatch")
-                    if content_hash(revision["content"]) != revision["content_hash"]:
-                        raise IntegrityError("memory block revision hash mismatch")
+                _, revisions = self._verified_revisions(connection, row)
+                for revision in revisions:
                     self._verified_revision_lineage(connection, revision)
                 revision_count += len(revisions)
         return {"memory_blocks": len(rows), "memory_block_revisions": revision_count}
+
+    @classmethod
+    def _verified_revisions(cls, connection: Any, row: Any) -> tuple[MemoryBlockRecord, list[Any]]:
+        block = cls._from_row(row)
+        revisions = connection.execute(
+            "SELECT * FROM memory_block_revisions WHERE block_id = ? ORDER BY version",
+            (block.block_id,),
+        ).fetchall()
+        if len(revisions) != block.version:
+            raise IntegrityError("memory block revision coverage mismatch")
+        for expected_version, revision in enumerate(revisions, start=1):
+            context = f"memory block {block.block_id} revision {expected_version}"
+            revision_id = revision["revision_id"]
+            revision_version = cls._persisted_version(revision["version"], f"{context} version")
+            status = revision["status"]
+            content = revision["content"]
+            digest = revision["content_hash"]
+            if (
+                not isinstance(revision_id, str)
+                or not revision_id
+                or revision["block_id"] != block.block_id
+                or revision_version != expected_version
+                or not isinstance(status, str)
+                or status not in {"active", "archived"}
+                or not isinstance(content, str)
+                or not content.strip()
+                or len(content) > 100_000
+                or not isinstance(digest, str)
+                or content_hash(content) != digest
+                or not isinstance(revision["reason"], str)
+                or not revision["reason"].strip()
+                or not isinstance(revision["actor"], str)
+                or not revision["actor"].strip()
+                or not isinstance(revision["created_at"], str)
+            ):
+                raise IntegrityError(f"{context} persisted state is invalid")
+            try:
+                MemoryStore._parse_time(revision["created_at"])
+            except (TypeError, ValueError) as error:
+                raise IntegrityError(f"{context} timestamp is invalid") from error
+        latest = revisions[-1]
+        # Privacy erasure may archive the current block without adding a regular
+        # revision; the redacted content/hash must still match the pinned latest row.
+        if latest["content"] != block.content or latest["content_hash"] != row["content_hash"]:
+            raise IntegrityError("current memory block does not match its latest revision")
+        if latest["status"] != block.status:
+            erased = connection.execute(
+                "SELECT 1 FROM private_erasure_receipts r "
+                "JOIN private_erasure_jobs j ON j.job_id = r.job_id "
+                "WHERE r.record_table = 'memory_blocks' AND r.record_id = ? "
+                "AND r.erased_hash = ? AND j.subject_id = ? LIMIT 1",
+                (block.block_id, row["content_hash"], block.subject_id),
+            ).fetchone()
+            if block.status != "archived" or block.content != "[erased]" or erased is None:
+                raise IntegrityError(
+                    "current memory block status does not match its latest revision"
+                )
+        return block, revisions
 
     @classmethod
     def _validate(cls, block_type: str, label: str, content: str, reason: str, actor: str) -> None:
@@ -656,22 +698,53 @@ class MemoryBlockStore:
 
     @staticmethod
     def _from_row(row: Any) -> MemoryBlockRecord:
-        if content_hash(row["content"]) != row["content_hash"]:
-            raise IntegrityError(f"memory block hash mismatch: {row['block_id']}")
-        version = MemoryBlockStore._persisted_version(
-            row["version"], f"memory block {row['block_id']} version"
-        )
+        block_id = row["block_id"]
+        context = f"memory block {block_id}"
+        content = row["content"]
+        digest = row["content_hash"]
+        block_type = row["block_type"]
+        status = row["status"]
+        label = row["label"]
+        privacy_level = row["privacy_level"]
+        if (
+            not isinstance(content, str)
+            or not content.strip()
+            or len(content) > 100_000
+            or not isinstance(digest, str)
+            or content_hash(content) != digest
+        ):
+            raise IntegrityError(f"{context} hash mismatch")
+        if not isinstance(block_type, str) or block_type not in MemoryBlockStore._TYPES:
+            raise IntegrityError(f"{context} type is invalid")
+        if not isinstance(status, str) or status not in {"active", "archived"}:
+            raise IntegrityError(f"{context} status is invalid")
+        if (
+            not isinstance(block_id, str)
+            or not block_id.strip()
+            or not isinstance(row["subject_id"], str)
+            or not row["subject_id"].strip()
+            or not isinstance(label, str)
+            or not label.strip()
+            or len(label) > 128
+            or not isinstance(privacy_level, str)
+            or not privacy_level.strip()
+            or len(privacy_level) > 64
+        ):
+            raise IntegrityError(f"{context} metadata is invalid")
+        version = MemoryBlockStore._persisted_version(row["version"], f"{context} version")
+        created_at = MemoryStore._persisted_timestamp(row["created_at"], f"{context} created_at")
+        updated_at = MemoryStore._persisted_timestamp(row["updated_at"], f"{context} updated_at")
         return MemoryBlockRecord(
-            str(row["block_id"]),
+            str(block_id),
             str(row["subject_id"]),
-            str(row["block_type"]),
-            str(row["label"]),
-            str(row["content"]),
-            str(row["privacy_level"]),
-            str(row["status"]),
+            block_type,
+            label,
+            content,
+            privacy_level,
+            status,
             version,
-            str(row["created_at"]),
-            str(row["updated_at"]),
+            created_at,
+            updated_at,
         )
 
     @staticmethod

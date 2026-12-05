@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -220,6 +221,104 @@ def test_memory_block_direct_event_sources_are_chain_bound_and_complete(tmp_path
             "WHERE block_id=?)",
             (block.block_id,),
         )
+
+
+def test_memory_block_reads_and_integrity_reject_current_revision_drift(
+    tmp_path: Path,
+) -> None:
+    database = Database(tmp_path / "noyra.sqlite3")
+    subject_id = "Noyra-memory-block-current-drift"
+    IdentityStore(database).ensure(subject_id, content_hash({"seed": subject_id}))
+    blocks = MemoryBlockStore(database)
+    block = blocks.create(
+        subject_id,
+        "working_context",
+        "current",
+        "Original immutable context.",
+        reason="test current revision binding",
+        source_memory_ids=(),
+        source_event_ids=(),
+    )
+    tampered = "Different but self-hashed context."
+    with closing(sqlite3.connect(database.path)) as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("BEGIN IMMEDIATE")
+        triggers = connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='memory_blocks'"
+        ).fetchall()
+        for (name,) in triggers:
+            connection.execute(f'DROP TRIGGER "{name}"')
+        connection.execute(
+            "UPDATE memory_blocks SET content=?,content_hash=? WHERE block_id=?",
+            (tampered, content_hash(tampered), block.block_id),
+        )
+        connection.commit()
+
+    with pytest.raises(IntegrityError, match="latest revision"):
+        blocks.verify_integrity(subject_id)
+    with pytest.raises(IntegrityError, match="latest revision"):
+        blocks.lineage_history(block.block_id)
+
+
+def test_memory_block_lineage_history_verifies_revision_content_hash(tmp_path: Path) -> None:
+    database = Database(tmp_path / "noyra.sqlite3")
+    subject_id = "Noyra-memory-block-history-hash"
+    IdentityStore(database).ensure(subject_id, content_hash({"seed": subject_id}))
+    blocks = MemoryBlockStore(database)
+    block = blocks.create(
+        subject_id,
+        "working_context",
+        "history",
+        "Immutable revision content.",
+        reason="test revision content hash",
+        source_memory_ids=(),
+        source_event_ids=(),
+    )
+    with closing(sqlite3.connect(database.path)) as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("BEGIN IMMEDIATE")
+        triggers = connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type='trigger' "
+            "AND tbl_name='memory_block_revisions'"
+        ).fetchall()
+        for (name,) in triggers:
+            connection.execute(f'DROP TRIGGER "{name}"')
+        connection.execute(
+            "UPDATE memory_block_revisions SET content=? WHERE block_id=? AND version=1",
+            ("Tampered historical revision.", block.block_id),
+        )
+        connection.commit()
+
+    with pytest.raises(IntegrityError, match="persisted state"):
+        blocks.lineage_history(block.block_id)
+
+
+def test_memory_block_integrity_rejects_unrecorded_status_drift(tmp_path: Path) -> None:
+    database = Database(tmp_path / "noyra.sqlite3")
+    subject_id = "Noyra-memory-block-status-drift"
+    IdentityStore(database).ensure(subject_id, content_hash({"seed": subject_id}))
+    blocks = MemoryBlockStore(database)
+    block = blocks.create(
+        subject_id,
+        "working_context",
+        "status",
+        "Current context with a pinned lifecycle state.",
+        reason="test current revision status binding",
+        source_memory_ids=(),
+        source_event_ids=(),
+    )
+    with closing(sqlite3.connect(database.path)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "UPDATE memory_blocks SET status='archived' WHERE block_id=?",
+            (block.block_id,),
+        )
+        connection.commit()
+
+    with pytest.raises(IntegrityError, match="status does not match its latest revision"):
+        blocks.verify_integrity(subject_id)
+    with pytest.raises(IntegrityError, match="status does not match its latest revision"):
+        blocks.lineage_history(block.block_id)
 
 
 def test_memory_block_source_rows_are_append_only(tmp_path: Path) -> None:

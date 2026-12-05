@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 from unittest.mock import Mock, patch
 
 import httpx
@@ -28,7 +28,11 @@ from noyra.cognition import (
     ProjectPhaseExecutor,
     WorldSourceConfig,
 )
-from noyra.cognition.execution import ProjectExecutionValidationError, _run_prototype_tests
+from noyra.cognition.execution import (
+    ProjectExecutionValidationError,
+    _prediction_calibration_rows,
+    _run_prototype_tests,
+)
 from noyra.core import Database, EventStore, IdentityStore, SubjectKernel
 from noyra.core.errors import IntegrityError
 from noyra.core.types import canonical_json, content_hash
@@ -540,6 +544,81 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
             ).fetchone()
             with self.assertRaises(ProjectExecutionValidationError):
                 ledger._validate_prediction_connection(connection, execution, forged, phase)
+
+    def test_prediction_calibration_lookup_chunks_bound_ids_and_keeps_values_separate(
+        self: Self,
+    ) -> None:
+        class RecordingConnection:
+            def __init__(self: Self) -> None:
+                self.queries: list[tuple[str, tuple[Any, ...]]] = []
+
+            def execute(
+                self: Self, statement: str, parameters: tuple[Any, ...]
+            ) -> list[dict[str, Any]]:
+                self.queries.append((statement, parameters))
+                return [
+                    {
+                        "prediction_id": prediction_id,
+                        "outcome": 1,
+                        "resolved_at": "2026-08-17T01:00:00.000+00:00",
+                    }
+                    for prediction_id in parameters[1:]
+                ]
+
+        prediction_ids = [f"prediction-{index}" for index in range(1_001)]
+        prediction_ids[0] = "prediction'legacy"
+        connection = RecordingConnection()
+
+        rows = _prediction_calibration_rows(connection, self.subject_id, prediction_ids)
+
+        self.assertEqual(len(rows), len(prediction_ids))
+        self.assertEqual(
+            [len(parameters) - 1 for _, parameters in connection.queries], [400, 400, 201]
+        )
+        self.assertTrue(
+            all(
+                statement.count("?") == len(parameters)
+                for statement, parameters in connection.queries
+            )
+        )
+        self.assertTrue(
+            all(prediction_ids[0] not in statement for statement, _ in connection.queries)
+        )
+
+    async def test_calibration_validation_checks_ownership_and_resolved_instant(self: Self) -> None:
+        ledger, execution = await self.prediction_execution()
+        evidence = dict(execution.acceptance["evidence"])
+        other = "project-calibration-other"
+        IdentityStore(self.kernel.database).ensure(other, content_hash(other))
+        with self.kernel.database.connection() as connection:
+            phase = connection.execute(
+                "SELECT * FROM autonomous_project_phases WHERE phase_id=?", (execution.phase_id,)
+            ).fetchone()
+            ids = evidence["calibration_prediction_ids"]
+            original = _prediction_calibration_rows(connection, self.subject_id, ids)
+            self.assertEqual(set(original), set(ids))
+            self.assertEqual(_prediction_calibration_rows(connection, other, ids), {})
+            created_at = datetime.fromisoformat(
+                connection.execute(
+                    "SELECT created_at FROM predictions WHERE prediction_id=?",
+                    (evidence["prediction_id"],),
+                ).fetchone()[0]
+            )
+            from datetime import timezone
+
+            # A later instant can have an earlier ISO timestamp as text.
+            later = (created_at + timedelta(seconds=1)).astimezone(timezone(timedelta(hours=-7)))
+            changed = {key: dict(row) for key, row in original.items()}
+            changed[ids[0]]["resolved_at"] = later.isoformat()
+            with (
+                patch(
+                    "noyra.cognition.execution._prediction_calibration_rows", return_value=changed
+                ),
+                self.assertRaisesRegex(
+                    ProjectExecutionValidationError, "calibration sources are invalid"
+                ),
+            ):
+                ledger._validate_prediction_connection(connection, execution, evidence, phase)
 
     async def test_prediction_validator_rejects_unhashable_calibration_ids(self: Self) -> None:
         ledger, execution = await self.prediction_execution()

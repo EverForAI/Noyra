@@ -35,6 +35,14 @@ class ServiceSettings(BaseModel):
     operator_token_file: Path | None = None
     export_token: SecretStr | None = None
     break_glass_token: SecretStr | None = None
+    capability_grants_require_separate_token: bool = False
+    capability_approver_token: SecretStr | None = None
+    upgrade_start_require_separate_token: bool = False
+    upgrade_approver_token: SecretStr | None = None
+    wallet_policy_require_separate_token: bool = False
+    wallet_policy_token: SecretStr | None = None
+    wallet_require_separate_payment_approval: bool = False
+    wallet_payment_approver_token: SecretStr | None = None
     allow_insecure_non_loopback: bool = False
     max_http_threads: int = Field(default=32, ge=4, le=512)
     request_rate_limit_per_minute: int = Field(default=120, ge=10, le=100_000)
@@ -60,6 +68,7 @@ class ServiceSettings(BaseModel):
     integrity_retry_seconds: float = Field(default=60, ge=1, le=86_400)
     integrity_startup_deadline_seconds: float = Field(default=10, ge=0.1, le=300)
     integrity_periodic_deadline_seconds: float = Field(default=30, ge=0.1, le=3_600)
+    integrity_sqlite_quick_check_deadline_seconds: float = Field(default=180, ge=0.1, le=3_600)
     integrity_max_rows_per_check: int = Field(default=20_000, ge=100, le=1_000_000)
     integrity_max_bytes_per_check: int = Field(default=64_000_000, ge=1_000_000, le=1_000_000_000)
     integrity_max_value_bytes: int = Field(default=16_000_000, ge=100_000, le=256_000_000)
@@ -111,6 +120,7 @@ class ServiceSettings(BaseModel):
         ),
     )
     migration_proxy_principal_hmac_key: SecretStr | None = None
+    migration_require_request_bound_principal: bool = False
 
     @field_validator("trusted_proxy_cidrs", mode="before")
     @classmethod
@@ -216,6 +226,10 @@ class ServiceSettings(BaseModel):
         "operator_token",
         "export_token",
         "break_glass_token",
+        "capability_approver_token",
+        "upgrade_approver_token",
+        "wallet_policy_token",
+        "wallet_payment_approver_token",
     )
     @classmethod
     def validate_admin_token(cls, value: SecretStr | None) -> SecretStr | None:
@@ -282,6 +296,13 @@ class ServiceSettings(BaseModel):
             )
         if self.integrity_max_value_bytes > self.integrity_max_bytes_per_check:
             raise ValueError("integrity max value bytes cannot exceed the per-check byte budget")
+        if (
+            self.migration_require_request_bound_principal
+            and not self.migration_require_independent_review
+        ):
+            raise ValueError(
+                "request-bound migration principal assertions require independent review mode"
+            )
         if self.migration_require_independent_review and (
             self.migration_proxy_principal_hmac_key is None
         ):
@@ -303,6 +324,26 @@ class ServiceSettings(BaseModel):
             and self.volume_attestation_path is None
         ):
             raise ValueError("attested at-rest mode needs NOYRA_VOLUME_ATTESTATION_PATH")
+        if self.capability_grants_require_separate_token != (
+            self.capability_approver_token is not None
+        ):
+            raise ValueError(
+                "separate capability grant mode and its token must be configured together"
+            )
+        if self.upgrade_start_require_separate_token != (self.upgrade_approver_token is not None):
+            raise ValueError(
+                "separate upgrade start mode and its token must be configured together"
+            )
+        if self.wallet_policy_require_separate_token != (self.wallet_policy_token is not None):
+            raise ValueError(
+                "the separate wallet policy mode and its token must be configured together"
+            )
+        if self.wallet_require_separate_payment_approval != (
+            self.wallet_payment_approver_token is not None
+        ):
+            raise ValueError(
+                "separate wallet payment approval and its token must be configured together"
+            )
         tokens = {
             name: secret.get_secret_value().strip()
             for name, secret in (
@@ -311,6 +352,10 @@ class ServiceSettings(BaseModel):
                 ("operator_token", self.operator_token),
                 ("export_token", self.export_token),
                 ("break_glass_token", self.break_glass_token),
+                ("capability_approver_token", self.capability_approver_token),
+                ("upgrade_approver_token", self.upgrade_approver_token),
+                ("wallet_policy_token", self.wallet_policy_token),
+                ("wallet_payment_approver_token", self.wallet_payment_approver_token),
             )
             if secret is not None
         }
@@ -394,6 +439,34 @@ class ServiceSettings(BaseModel):
                 label="operator token",
                 allow_inline=profile != "production",
             )
+            capability_approver_token = read_env_secret(
+                value_var="NOYRA_CAPABILITY_APPROVER_TOKEN",
+                file_var="NOYRA_CAPABILITY_APPROVER_TOKEN_FILE",
+                credential_var="NOYRA_CAPABILITY_APPROVER_TOKEN_CREDENTIAL",
+                label="capability approver token",
+                allow_inline=profile != "production",
+            )
+            upgrade_approver_token = read_env_secret(
+                value_var="NOYRA_UPGRADE_APPROVER_TOKEN",
+                file_var="NOYRA_UPGRADE_APPROVER_TOKEN_FILE",
+                credential_var="NOYRA_UPGRADE_APPROVER_TOKEN_CREDENTIAL",
+                label="upgrade approver token",
+                allow_inline=profile != "production",
+            )
+            wallet_policy_token = read_env_secret(
+                value_var="NOYRA_WALLET_POLICY_TOKEN",
+                file_var="NOYRA_WALLET_POLICY_TOKEN_FILE",
+                credential_var="NOYRA_WALLET_POLICY_TOKEN_CREDENTIAL",
+                label="wallet policy token",
+                allow_inline=profile != "production",
+            )
+            wallet_payment_approver_token = read_env_secret(
+                value_var="NOYRA_WALLET_PAYMENT_APPROVER_TOKEN",
+                file_var="NOYRA_WALLET_PAYMENT_APPROVER_TOKEN_FILE",
+                credential_var="NOYRA_WALLET_PAYMENT_APPROVER_TOKEN_CREDENTIAL",
+                label="wallet payment approver token",
+                allow_inline=profile != "production",
+            )
         except CredentialError as error:
             raise ValueError(str(error)) from error
         try:
@@ -429,6 +502,28 @@ class ServiceSettings(BaseModel):
             operator_token_file=operator_token_file,
             export_token=SecretStr(export_token) if export_token else None,
             break_glass_token=SecretStr(break_glass_token) if break_glass_token else None,
+            capability_grants_require_separate_token=cls._environment_flag(
+                "NOYRA_CAPABILITY_GRANTS_REQUIRE_SEPARATE_TOKEN", "false"
+            ),
+            capability_approver_token=(
+                SecretStr(capability_approver_token) if capability_approver_token else None
+            ),
+            upgrade_start_require_separate_token=cls._environment_flag(
+                "NOYRA_UPGRADE_START_REQUIRE_SEPARATE_TOKEN", "false"
+            ),
+            upgrade_approver_token=(
+                SecretStr(upgrade_approver_token) if upgrade_approver_token else None
+            ),
+            wallet_policy_require_separate_token=cls._environment_flag(
+                "NOYRA_WALLET_POLICY_REQUIRE_SEPARATE_TOKEN", "false"
+            ),
+            wallet_policy_token=SecretStr(wallet_policy_token) if wallet_policy_token else None,
+            wallet_require_separate_payment_approval=cls._environment_flag(
+                "NOYRA_WALLET_REQUIRE_SEPARATE_PAYMENT_APPROVAL", "false"
+            ),
+            wallet_payment_approver_token=(
+                SecretStr(wallet_payment_approver_token) if wallet_payment_approver_token else None
+            ),
             allow_insecure_non_loopback=cls._environment_flag(
                 "NOYRA_ALLOW_INSECURE_NON_LOOPBACK", "false"
             ),
@@ -494,6 +589,9 @@ class ServiceSettings(BaseModel):
             ),
             integrity_periodic_deadline_seconds=float(
                 os.getenv("NOYRA_INTEGRITY_PERIODIC_DEADLINE_SECONDS", "30")
+            ),
+            integrity_sqlite_quick_check_deadline_seconds=float(
+                os.getenv("NOYRA_INTEGRITY_SQLITE_QUICK_CHECK_DEADLINE_SECONDS", "180")
             ),
             integrity_max_rows_per_check=int(
                 os.getenv("NOYRA_INTEGRITY_MAX_ROWS_PER_CHECK", "20000")
@@ -593,6 +691,9 @@ class ServiceSettings(BaseModel):
             ),
             migration_require_independent_review=cls._environment_flag(
                 "NOYRA_MIGRATION_REQUIRE_INDEPENDENT_REVIEW", "false"
+            ),
+            migration_require_request_bound_principal=cls._environment_flag(
+                "NOYRA_MIGRATION_REQUIRE_REQUEST_BOUND_PRINCIPAL", "false"
             ),
             migration_proxy_principal_hmac_key=(
                 SecretStr(migration_proxy_principal_hmac_key)

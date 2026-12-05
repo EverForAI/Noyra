@@ -652,6 +652,7 @@ class ServiceTestCase(unittest.TestCase):
             "NOYRA_INTEGRITY_RETRY_SECONDS": "5",
             "NOYRA_INTEGRITY_STARTUP_DEADLINE_SECONDS": "2",
             "NOYRA_INTEGRITY_PERIODIC_DEADLINE_SECONDS": "3",
+            "NOYRA_INTEGRITY_SQLITE_QUICK_CHECK_DEADLINE_SECONDS": "181",
             "NOYRA_INTEGRITY_MAX_ROWS_PER_CHECK": "1234",
             "NOYRA_INTEGRITY_MAX_BYTES_PER_CHECK": "2000000",
             "NOYRA_INTEGRITY_MAX_VALUE_BYTES": "1000000",
@@ -681,6 +682,7 @@ class ServiceTestCase(unittest.TestCase):
         self.assertEqual(settings.integrity_retry_seconds, 5)
         self.assertEqual(settings.integrity_startup_deadline_seconds, 2)
         self.assertEqual(settings.integrity_periodic_deadline_seconds, 3)
+        self.assertEqual(settings.integrity_sqlite_quick_check_deadline_seconds, 181)
         self.assertEqual(settings.integrity_max_rows_per_check, 1_234)
         self.assertEqual(settings.integrity_max_bytes_per_check, 2_000_000)
         self.assertEqual(settings.integrity_max_value_bytes, 1_000_000)

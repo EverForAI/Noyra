@@ -17,6 +17,48 @@ from noyra.model import BudgetLimits, ModelGateway
 from noyra.model.errors import BudgetExhaustedError, ProviderCallError
 
 
+def test_pending_effects_uses_fixed_queries_and_binds_subject(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from noyra.cognition.execution_recovery import pending_effects
+
+    class Cursor:
+        def fetchone(self) -> tuple[int]:
+            return (0,)
+
+    class RecordingConnection:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+        def execute(self, query: str, parameters: tuple[object, ...]) -> Cursor:
+            self.calls.append((query, parameters))
+            return Cursor()
+
+    connection = RecordingConnection()
+    subject = "subject'legacy"
+    monkeypatch.setattr(
+        "noyra.cognition.execution_recovery.delivery_status_counts",
+        lambda _connection, _subject: {"queued": 0, "sending": 0, "unknown": 0},
+    )
+
+    assert pending_effects(connection, subject) == {
+        "actions": 0,
+        "model_calls": 0,
+        "model_attempts": 0,
+        "deliveries": 0,
+    }
+    assert [query for query, _ in connection.calls] == [
+        "SELECT EXISTS(SELECT 1 FROM actions WHERE subject_id=? AND status IN (?,?,?))",
+        "SELECT EXISTS(SELECT 1 FROM model_calls WHERE subject_id=? AND status IN (?,?,?))",
+        "SELECT EXISTS(SELECT 1 FROM model_attempts WHERE subject_id=? AND status IN (?,?,?))",
+    ]
+    assert [parameters for _, parameters in connection.calls] == [
+        (subject, "prepared", "executing", "unknown"),
+        (subject, "prepared", "executing", "unknown"),
+        (subject, "authorized", "executing", "unknown"),
+    ]
+
+
 @pytest.fixture
 def case(monkeypatch: pytest.MonkeyPatch) -> Iterator[helpers.AutonomousProjectsTestCase]:
     value = helpers.AutonomousProjectsTestCase(methodName="runTest")

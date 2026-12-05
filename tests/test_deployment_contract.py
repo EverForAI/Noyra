@@ -27,6 +27,19 @@ def test_reverse_proxy_examples_publish_the_complete_https_security_contract() -
     assert "Generated setup path: noyra setup --mode public" in CADDY
 
 
+def test_reverse_proxy_examples_strip_client_supplied_migration_assertions() -> None:
+    for header in (
+        "X-Noyra-Authenticated-Principal",
+        "X-Noyra-Principal-Timestamp",
+        "X-Noyra-Principal-Signature",
+        "X-Noyra-Principal-Version",
+        "X-Noyra-Principal-Nonce",
+        "X-Noyra-Principal-Body-SHA256",
+    ):
+        assert CADDY.count(f"header_up -{header}\n") == 2
+        assert f'proxy_set_header {header} "";' in NGINX
+
+
 def test_deployment_docs_match_proxy_and_session_contract() -> None:
     for marker in (
         "NOYRA_TRUSTED_PROXY_CIDRS",

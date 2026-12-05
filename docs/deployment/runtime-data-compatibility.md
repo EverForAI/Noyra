@@ -1,0 +1,66 @@
+# Runtime, database, and recovery compatibility
+
+Package version `0.1.0` is not a deployable-build identifier: different commits
+can report the same package version. For each installation, record the full Git
+commit SHA, actual database schema, and the recovery material/key generation
+that belongs to that deployment. Never infer rollback safety from the package
+version or matching schema numbers alone.
+
+## Runtime and database boundary
+
+The current source tree has package version `0.1.0` and schema ceiling `125`.
+The schema ceiling and migration list are defined in
+[`src/noyra/core/schema/base.py`](../../src/noyra/core/schema/base.py) and
+[`src/noyra/core/schema/migrations.py`](../../src/noyra/core/schema/migrations.py).
+
+| Runtime class | Database at startup | Upgrade and rollback boundary |
+| --- | --- | --- |
+| A build whose schema ceiling is `124` | A valid schema `124` database is within its ceiling; a schema `125` database is rejected as newer than the runtime. | This build must not be pointed at a database already migrated to `125`. |
+| A build whose schema ceiling is `125` | A fresh database is initialized at `125`; a valid schema `124` database can migrate forward through migration `125`. | Migration `125` adds entity-creation-evidence preservation/invalidation rules and an index for private-erasure receipt lookup. Returning to a schema-`124` build after migration requires restoring a matching pre-upgrade backup; changing only the runtime pointer is not a data rollback. |
+
+Both runtime classes may report package version `0.1.0`; the table therefore uses
+the schema ceiling, not the package version, to distinguish them. The `124 → 125`
+migration is in the current migration chain and is covered by schema/recovery
+tests. The recovery-publication tests also exercise historical source/target
+pairs `116 → 118`, `117 → 118`, and `124 → 125`; those tests do **not** certify
+every historical runtime pair as safe for code rollback. Older schemas and
+untested build pairs are not implied by this table. Review the exact candidate
+SHA, migration path, and rollback requirements before each deployment.
+
+## Recovery material is not interchangeable
+
+| Material | Format / identity | Compatibility boundary |
+| --- | --- | --- |
+| Offline encrypted backup | `noyra-encrypted-backup/v1`, encrypted with a key from a separate `noyra-backup-keyring/v1` keyring; record the keyring generation and backup identity. | Restore only with the matching key material and into an absent or empty target under the deployment's required protected storage. Verify the restored database with the intended runtime before starting it. Backup-format compatibility does not make a newer schema readable by older code. See [backup and restore publication](../development/backup-restore-publication.md). |
+| Online migration bundle | `noyra-migration-bundle/v1` envelope carrying `noyra-subject-state/v1`. | Used by the paired source/target migration protocol. It is not an offline rollback backup and does not replace source fencing, target proof-of-possession, target credential checks, or explicit activation approval. See [migration deployment](migration.md). |
+| Registered backup for migration standby recovery | Encrypted backup plus registered recovery evidence. | Recovery admission checks the recorded schema against the recovery runtime's schema. Do not edit recorded schema metadata to force admission. |
+| Automatic `.pre-migration` SQLite image | Local migration-failure recovery state. | Not a retained deployment backup and not a substitute for the matching encrypted pre-upgrade backup. |
+
+Runtime, training, and diagnostic exports are not full subject backups. An
+offline database backup may not include external archive objects, external key
+references, protected configuration, or recovery credentials. Verify the
+backup's actual inventory and retain the matching release and required external
+state separately. Store backup keys separately from encrypted backup data and
+protect both; do not place secrets in reports or logs.
+
+## Before upgrade or rollback
+
+1. Record the running and candidate full SHAs, source and target schema
+   ceilings, backup identity, keyring generation, and required external state.
+2. Verify the backup and rehearse restoration in an isolated target using the
+   intended runtime. Check subject identity, genesis hash, event-chain anchor,
+   schema fingerprints, database integrity, and required archive/credential
+   bindings before switching service traffic.
+3. If the candidate migrated the database beyond the previous runtime's
+   schema ceiling, keep the service stopped for rollback. Select the matched
+   pre-upgrade backup, account for writes made since that backup, restore and
+   verify it, and only then start the previous runtime. Do not hand-edit schema
+   metadata or point older code at a newer database.
+4. Follow the applicable [Ubuntu installer procedure](ubuntu.md#updates-and-rollback)
+   or platform-specific deployment procedure. A local restore rehearsal is not
+   proof of host-specific durability or release acceptance.
+
+When a change alters the schema or a supported recovery format, update this
+compatibility record and the relevant deployment notes in the same change. Add
+only the exact build/schema/recovery pairs that were reviewed or tested; do not
+infer compatibility from `0.1.0`, a format label, or a matching schema number.

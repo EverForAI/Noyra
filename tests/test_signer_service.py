@@ -12,6 +12,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 
 from noyra.core.types import canonical_json
+from noyra.signer_policy import SignerPolicy
 from noyra.signer_service import (
     SignerEngine,
     SignerError,
@@ -38,6 +39,45 @@ def identity_challenge() -> str:
             "nonce": "b" * 64,
         }
     )
+
+
+def policy_payload_for_tests(
+    *,
+    signer_id: str = "staging-signer-01",
+    source_address: str = ADDRESS,
+    enabled: bool = True,
+    recipients: list[str] | None = None,
+    changes: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "enabled": enabled,
+        "policy_version": 1,
+        "signer_id": signer_id,
+        "chain_id": CHAIN_ID,
+        "source_address": source_address,
+        "allowed_recipient_addresses": recipients
+        if recipients is not None
+        else [
+            "0x2222222222222222222222222222222222222222",
+            "0xb5ac3ebb4fd1be6561d0f56dcb2c4a114c98d5af",
+        ],
+        "max_single_amount": "1000000000000000",
+        "max_daily_exposure": "10000000000000000",
+        "max_monthly_exposure": "100000000000000000",
+        "max_daily_order_count": 10,
+        "max_monthly_order_count": 100,
+        "max_gas_limit": 100000,
+        "max_fee_per_gas": "5000000000",
+    }
+    if changes:
+        payload.update(changes)
+    return payload
+
+
+def policy_for_tests(**kwargs: Any) -> SignerPolicy:
+    payload = policy_payload_for_tests(**kwargs)
+    return SignerPolicy.from_json(canonical_json(payload), expected_signer_id=payload["signer_id"])
 
 
 def valid_transfer_payload(*, nonce: int = 0) -> dict[str, Any]:
@@ -117,6 +157,7 @@ def engine(tmp_path: Path, account: Any) -> SignerEngine:
         chain_id=CHAIN_ID,
         rpc=FakeRPC(),
         state=state,
+        policy=policy_for_tests(),
     )
 
 
@@ -137,25 +178,25 @@ def test_rpc_allow_list_is_enforced() -> None:
 def test_duplicate_request_id_returns_original_result_without_second_broadcast(
     engine: SignerEngine,
 ) -> None:
-    first = engine.transfer("request-1", native_transfer())
-    second = engine.transfer("request-1", native_transfer())
+    first = engine.transfer("payment-1:attempt:1", "payment-1", native_transfer())
+    second = engine.transfer("payment-1:attempt:1", "payment-1", native_transfer())
     assert second == first
     assert len(fake_rpc(engine).sent_raw_transactions) == 1
 
 
 def test_reusing_request_id_for_different_transfer_is_rejected(engine: SignerEngine) -> None:
-    engine.transfer("request-1", native_transfer())
+    engine.transfer("payment-1:attempt:1", "payment-1", native_transfer())
     with pytest.raises(SignerError, match="request identity"):
-        engine.transfer("request-1", native_transfer(nonce=1))
+        engine.transfer("payment-1:attempt:1", "payment-1", native_transfer(nonce=1))
 
 
 def test_ambiguous_broadcast_is_persisted_and_never_retried(engine: SignerEngine) -> None:
     fake_rpc(engine).raise_after_send = TimeoutError()
     with pytest.raises(SignerError, match="broadcast unknown"):
-        engine.transfer("request-2", native_transfer())
+        engine.transfer("payment-2:attempt:1", "payment-2", native_transfer())
     fake_rpc(engine).raise_after_send = None
     with pytest.raises(SignerError, match="broadcast unknown"):
-        engine.transfer("request-2", native_transfer())
+        engine.transfer("payment-2:attempt:1", "payment-2", native_transfer())
     assert len(fake_rpc(engine).sent_raw_transactions) == 1
 
 
@@ -164,7 +205,7 @@ def test_pending_request_is_fail_closed_after_restart(tmp_path: Path, account: A
     state.connection.execute(
         "INSERT INTO signer_requests("
         "request_id,transfer_hash,status,tx_hash,chain_id,nonce,gas_limit,max_fee_per_gas,"
-        "accepted_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        "accepted_at,payment_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (
             "request-pending",
             _transfer_hash_for_test(),
@@ -175,6 +216,7 @@ def test_pending_request_is_fail_closed_after_restart(tmp_path: Path, account: A
             21_000,
             "2000000000",
             None,
+            "legacy:request-pending",
         ),
     )
     state.connection.commit()
@@ -184,9 +226,10 @@ def test_pending_request_is_fail_closed_after_restart(tmp_path: Path, account: A
         chain_id=CHAIN_ID,
         rpc=FakeRPC(),
         state=state,
+        policy=policy_for_tests(),
     )
     with pytest.raises(SignerError, match="broadcast unknown"):
-        engine.transfer("request-pending", native_transfer())
+        engine.transfer("request-pending", None, native_transfer())
 
 
 def test_legacy_request_is_marked_unbound_during_state_migration(
@@ -228,6 +271,7 @@ def test_legacy_request_is_marked_unbound_during_state_migration(
         chain_id=CHAIN_ID,
         rpc=FakeRPC(),
         state=state,
+        policy=policy_for_tests(),
     )
     with pytest.raises(SignerError, match="legacy_unbound"):
         engine.receipt("0x" + "aa" * 32, CHAIN_ID)
@@ -249,16 +293,18 @@ def test_engine_state_survives_restart(tmp_path: Path, account: Any) -> None:
         chain_id=CHAIN_ID,
         rpc=rpc,
         state=SignerState.open(path),
+        policy=policy_for_tests(),
     )
-    result = first.transfer("request-1", native_transfer())
+    result = first.transfer("payment-1:attempt:1", "payment-1", native_transfer())
     second = SignerEngine(
         account=account,
         signer_id="staging-signer-01",
         chain_id=CHAIN_ID,
         rpc=rpc,
         state=SignerState.open(path),
+        policy=policy_for_tests(),
     )
-    assert second.transfer("request-1", native_transfer()) == result
+    assert second.transfer("payment-1:attempt:1", "payment-1", native_transfer()) == result
     assert len(rpc.sent_raw_transactions) == 1
 
 
@@ -282,6 +328,7 @@ def http_server(tmp_path: Path, account: Any) -> Any:
         chain_id=CHAIN_ID,
         rpc=FakeRPC(),
         state=state,
+        policy=policy_for_tests(),
     )
     server = SignerHTTPServer(engine, bearer_token=TOKEN, host="127.0.0.1", port=0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -376,7 +423,9 @@ def test_receipt_requires_matching_broadcast_envelope_and_clamps_stale_rpc_heigh
     engine: SignerEngine,
 ) -> None:
     transfer = native_transfer()
-    broadcast = engine.transfer("receipt-bound-request", transfer)
+    broadcast = engine.transfer(
+        "payment-receipt-bound:attempt:1", "payment-receipt-bound", transfer
+    )
     rpc = fake_rpc(engine)
     block_hash = "0x" + "ab" * 32
     rpc.receipts[broadcast.tx_hash] = {
@@ -418,6 +467,7 @@ def test_http_server_rejects_non_loopback_bind(account: Any, tmp_path: Path) -> 
         chain_id=CHAIN_ID,
         rpc=FakeRPC(),
         state=SignerState.open(tmp_path / "signer.sqlite3"),
+        policy=policy_for_tests(),
     )
     with pytest.raises(ValueError, match="loopback"):
         SignerHTTPServer(engine, bearer_token=TOKEN, host="0.0.0.0")
@@ -427,7 +477,7 @@ def test_systemd_unit_is_loopback_only_and_credential_backed() -> None:
     text = (Path(__file__).parents[1] / "deploy/systemd/noyra-signer.service").read_text()
     assert "User=noyra-signer" in text
     assert "127.0.0.1" in text and "8780" in text
-    assert text.count("LoadCredential=") == 3
+    assert text.count("LoadCredential=") == 4
     assert "--wallet-password-credential %d/wallet-password" in text
     assert "--rpc-url-credential %d/sepolia-rpc-url" in text
     assert "--bearer-token-credential %d/signer-token" in text
@@ -453,7 +503,7 @@ def test_transfer_accepts_canonical_lowercase_recipient_address(engine: SignerEn
     payload = valid_transfer_payload()
     payload["to_address"] = "0xb5ac3ebb4fd1be6561d0f56dcb2c4a114c98d5af"
     transfer = parse_transfer(payload)
-    result = engine.transfer("mixed-case-recipient-regression", transfer)
+    result = engine.transfer("payment-mixed-case:attempt:1", "payment-mixed-case", transfer)
     assert result.chain_id == CHAIN_ID
     assert len(fake_rpc(engine).sent_raw_transactions) == 1
 
@@ -504,7 +554,13 @@ def test_migration_validates_historical_envelopes(
             assert row["envelope_status"] == ("bound" if damage is None else "legacy_unbound")
             assert row["status"] == "unknown"
             rpc = FakeRPC()
-            engine = SignerEngine(account=account, signer_id="test", rpc=rpc, state=state)
+            engine = SignerEngine(
+                account=account,
+                signer_id="test",
+                rpc=rpc,
+                state=state,
+                policy=policy_for_tests(signer_id="test"),
+            )
             if damage is None:
                 assert engine.receipt("0x" + "aa" * 32, CHAIN_ID) is None
             else:
@@ -610,15 +666,15 @@ def test_rpc_absolute_deadline_closes_response_and_preserves_unknown(engine: Sig
     started = time.perf_counter()
     try:
         with pytest.raises(SignerError, match="broadcast unknown"):
-            engine.transfer("timeout", native_transfer())
+            engine.transfer("payment-timeout:attempt:1", "payment-timeout", native_transfer())
         assert time.perf_counter() - started < 1.0
         assert release.is_set()
         with pytest.raises(SignerError, match="broadcast unknown"):
-            engine.transfer("timeout", native_transfer())
+            engine.transfer("payment-timeout:attempt:1", "payment-timeout", native_transfer())
         assert len(sends) == 1
         assert (
             engine.state.connection.execute(
-                "SELECT status FROM signer_requests WHERE request_id='timeout'"
+                "SELECT status FROM signer_requests WHERE request_id='payment-timeout:attempt:1'"
             ).fetchone()[0]
             == "unknown"
         )
@@ -819,12 +875,12 @@ def test_rpc_worker_cannot_send_after_its_caller_timed_out(engine: SignerEngine)
     engine.rpc = SendRPC()
     try:
         with pytest.raises(SignerError, match="broadcast unknown"):
-            engine.transfer("late-send", native_transfer())
+            engine.transfer("payment-late-send:attempt:1", "payment-late-send", native_transfer())
         release.set()
         assert finished.wait(1)
         assert not sent
         with pytest.raises(SignerError, match="broadcast unknown"):
-            engine.transfer("late-send", native_transfer())
+            engine.transfer("payment-late-send:attempt:1", "payment-late-send", native_transfer())
         assert not sent
     finally:
         release.set()
@@ -883,3 +939,37 @@ def test_signer_non_ascii_authorization_is_unauthorized(http_server: SignerHTTPS
         ).status_code
         == 200
     )
+
+
+def test_legacy_http_client_has_no_new_transfer_route(http_server: SignerHTTPServer) -> None:
+    response = post_json(
+        http_server,
+        "/v1/transfer",
+        {
+            "request_id": "order:attempt:1",
+            "transfer": valid_transfer_payload(),
+        },
+        TOKEN,
+    )
+    assert response.status_code == 409
+    assert response.json()["code"] == "upgrade_required"
+
+
+def test_http_v2_reports_unknown_hash_and_keeps_a_single_attempt(
+    http_server: SignerHTTPServer,
+) -> None:
+    rpc = fake_rpc(http_server.engine)
+    rpc.raise_after_send = TimeoutError()
+    payload = {
+        "protocol_version": 2,
+        "request_id": "order:attempt:1",
+        "payment_id": "order",
+        "transfer": valid_transfer_payload(),
+    }
+    for attempt in (1, 2):
+        payload["request_id"] = f"order:attempt:{attempt}"
+        response = post_json(http_server, "/v2/transfer", payload, TOKEN)
+        assert response.status_code == 409
+        assert response.json()["code"] == "broadcast_unknown"
+        assert response.json()["tx_hash"] == rpc.sent_raw_transactions[0]
+    assert len(rpc.sent_raw_transactions) == 1

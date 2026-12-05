@@ -31,6 +31,16 @@ operator resume/wake and boot completion until the required checks finish.
 A deployment using readiness for routing should account for the more accurate
 503 response even in alert mode; management diagnostics remain accessible.
 
+The periodic `core.sqlite_quick_check` has a separate minimum hard deadline,
+configurable with `NOYRA_INTEGRITY_SQLITE_QUICK_CHECK_DEADLINE_SECONDS` (default
+180 seconds). The effective bound is the larger of this value and
+`NOYRA_INTEGRITY_PERIODIC_DEADLINE_SECONDS`; it applies only to that full-database
+SQLite scan. Other periodic shards keep the ordinary periodic deadline. The worker
+remains isolated and terminable, so a slow or stuck check still reports incomplete
+evidence instead of blocking the runtime or being treated as healthy. The separate
+limit gives a full-database scan more time without weakening its failure semantics. Startup checks
+continue to use their existing startup deadline.
+
 ## Local evidence diagnosis
 
 Use the installed application Python from the same release:

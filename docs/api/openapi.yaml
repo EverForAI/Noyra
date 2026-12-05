@@ -975,7 +975,8 @@ paths:
     post:
       tags: [configuration]
       operationId: startAdminUpgrade
-      security: [{ operatorBearer: [] }]
+      description: In separate upgrade-start mode, this operation requires the upgrade approver bearer. The operator role still serves version and status reads.
+      security: [{ operatorBearer: [] }, { upgradeApproverBearer: [] }]
       requestBody:
         required: true
         content:
@@ -994,6 +995,7 @@ paths:
           content: { application/json: { schema: { type: object, additionalProperties: true } } }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -1420,7 +1422,8 @@ paths:
     get:
       tags: [configuration]
       operationId: listWalletOrders
-      security: [{ operatorBearer: [] }]
+      description: The dedicated payment approver sees only orders awaiting confirmation.
+      security: [{ operatorBearer: [] }, { walletPaymentApproverBearer: [] }]
       responses:
         '200': { $ref: '#/components/responses/JsonList' }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -1688,7 +1691,7 @@ paths:
     get:
       tags: [configuration]
       operationId: getWalletPolicy
-      security: [{ operatorBearer: [] }]
+      security: [{ operatorBearer: [] }, { walletPolicyBearer: [] }]
       responses:
         '200': { $ref: '#/components/responses/JsonObject' }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -1696,14 +1699,68 @@ paths:
     post:
       tags: [configuration]
       operationId: updateWalletPolicy
-      security: [{ operatorBearer: [] }]
+      description: In separate policy mode, updates require the dedicated wallet policy bearer.
+      security: [{ operatorBearer: [] }, { walletPolicyBearer: [] }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '200': { $ref: '#/components/responses/JsonObject' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/admin/wallet-automation:
+    get:
+      tags: [configuration]
+      operationId: getWalletAutomation
+      security: [{ operatorBearer: [] }, { walletPolicyBearer: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/JsonObject' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [configuration]
+      operationId: updateWalletAutomation
+      description: In separate policy mode, automation setting changes require the wallet policy bearer; pause and resume have explicit endpoints.
+      security: [{ operatorBearer: [] }, { walletPolicyBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { $ref: '#/components/responses/JsonObject' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/admin/wallet-automation/pause:
+    post:
+      tags: [configuration]
+      operationId: pauseWalletAutomation
+      description: Operators retain emergency pause when policy changes are separated.
+      security: [{ operatorBearer: [] }, { walletPolicyBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { $ref: '#/components/responses/JsonObject' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/admin/wallet-automation/resume:
+    post:
+      tags: [configuration]
+      operationId: resumeWalletAutomation
+      description: In separate policy mode, resuming requires the dedicated wallet policy bearer.
+      security: [{ operatorBearer: [] }, { walletPolicyBearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { $ref: '#/components/responses/JsonObject' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/admin/wallet-ledger:
     get:
@@ -1817,7 +1874,8 @@ paths:
     post:
       tags: [configuration]
       operationId: walletOrderOperation
-      security: [{ operatorBearer: [] }]
+      description: The dedicated payment approver is limited to confirm when per-order approval is enabled.
+      security: [{ operatorBearer: [] }, { walletPaymentApproverBearer: [] }]
       parameters:
         - { name: orderId, in: path, required: true, schema: { type: string } }
         - { name: operation, in: path, required: true, schema: { type: string } }
@@ -1827,6 +1885,7 @@ paths:
         '200': { $ref: '#/components/responses/JsonObject' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -2583,12 +2642,14 @@ paths:
     post:
       tags: [configuration]
       operationId: grantCapability
-      security: [{ operatorBearer: [] }]
+      description: In separate grant mode, all capability types require the capability approver bearer. The server records the authenticated role as issuer.
+      security: [{ operatorBearer: [] }, { capabilityApproverBearer: [] }]
       requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
       responses:
         '201': { $ref: '#/components/responses/JsonObject' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
   /api/v1/config/capabilities/{grantId}/revoke:
     post:
@@ -3299,6 +3360,22 @@ components:
       type: http
       scheme: bearer
       description: NOYRA_EXPORT_TOKEN or break-glass/admin bearer; also grants management reads. Browser sessions and operator/read bearers cannot export; export policy gates still apply.
+    capabilityApproverBearer:
+      type: http
+      scheme: bearer
+      description: Dedicated bearer for issuing capability grants in separate grant mode.
+    upgradeApproverBearer:
+      type: http
+      scheme: bearer
+      description: Dedicated bearer for queuing upgrades in separate upgrade-start mode.
+    walletPolicyBearer:
+      type: http
+      scheme: bearer
+      description: Dedicated bearer limited to payment policy and automation changes when configured.
+    walletPaymentApproverBearer:
+      type: http
+      scheme: bearer
+      description: Dedicated bearer limited to confirming eligible reward and bounty payments when configured.
   parameters:
     PublicArchiveLimit:
       name: limit

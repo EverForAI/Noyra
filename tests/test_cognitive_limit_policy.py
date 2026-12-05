@@ -11,12 +11,16 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
+from noyra import model
 from noyra.core import IdentityStore
 from noyra.core import database as database_module
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.resource_policy import LIMIT_DIMENSIONS
 from noyra.core.types import content_hash
+from noyra.model import resource_store as store_module
+from noyra.model import resources as resource_api
+from noyra.model import routed_gateway as routing_module
 from noyra.model.errors import BudgetExhaustedError, ModelCallStateError
 from noyra.model.ledger import ModelLedger
 from noyra.model.resources import (
@@ -27,6 +31,21 @@ from noyra.model.resources import (
     RoutedModelGateway,
 )
 from noyra.model.types import BudgetLimits
+
+
+def test_model_resource_imports_keep_the_public_object_identities() -> None:
+    for name in (
+        "CognitiveResourceGroupInput",
+        "CognitiveResourceGroupUpdate",
+        "CognitiveResourceGroupRecord",
+        "CognitiveResourceKeyRecord",
+        "CognitiveResourceStore",
+        "resource_groups_from_env",
+    ):
+        assert getattr(model, name) is getattr(resource_api, name) is getattr(store_module, name)
+    assert model.RoutedModelGateway is resource_api.RoutedModelGateway
+    assert resource_api.RoutedModelGateway is routing_module.RoutedModelGateway
+    assert resource_api.CognitiveRouteDecisionRecord is routing_module.CognitiveRouteDecisionRecord
 
 
 @pytest.mark.parametrize(
@@ -225,6 +244,8 @@ def test_all_sixteen_switch_combinations_keep_zero_limits(
     ledger = ModelLedger(database)
     call = prepare(ledger, subject, group.group_id, "switch-combination")
     limits = RoutedModelGateway._limits_for_group(group)
+    assert limits == store_module.resource_group_limits(group)
+    assert limits.enabled == switches
     if any(switches):
         with pytest.raises(BudgetExhaustedError):
             ledger.authorize_attempt(
@@ -242,7 +263,6 @@ def test_all_sixteen_switch_combinations_keep_zero_limits(
             reserved_output_tokens=1,
             reserved_cost_microusd=1,
         )
-        assert limits.enabled == switches
 
 
 def test_revision_conflict_cannot_override_limits(tmp_path: Path) -> None:
