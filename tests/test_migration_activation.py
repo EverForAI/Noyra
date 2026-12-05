@@ -609,6 +609,7 @@ def test_approved_source_task_runs_real_bundle_cli_bridge_and_root_activation(
             activator.state_root / "runtime-environment" / f"{task.task_id}.env"
         ).read_text()
         assert "NOYRA_WALLET_TESTNET_ENABLED=true" in runtime_environment
+        assert "NOYRA_WALLET_SIGNER_TRANSFER_PROTOCOL=" in runtime_environment.splitlines()
         assert (wallet_root / "wallet.json").is_file()  # source retained and fenced
     assert result["status"] == "committed"
     assert boots == [{"subject_id": SUBJECT_ID, "genesis_hash": "a" * 64, "target_id": TARGET_ID}]

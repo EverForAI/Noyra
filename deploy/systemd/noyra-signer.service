@@ -14,11 +14,13 @@ ExecStart=/opt/noyra/current/.venv/bin/python -m noyra signer \
   --wallet-password-credential %d/wallet-password \
   --rpc-url-credential %d/sepolia-rpc-url \
   --bearer-token-credential %d/signer-token \
+  --policy-credential %d/transfer-policy \
   --host 127.0.0.1 --port 8780 --chain-id 11155111
 ExecStartPre=/usr/bin/test -x /opt/noyra/current/.venv/bin/python
 LoadCredential=wallet-password:/etc/noyra-signer/credentials/wallet-password
 LoadCredential=sepolia-rpc-url:/etc/noyra-signer/credentials/sepolia-rpc-url
 LoadCredential=signer-token:/etc/noyra/credentials/staging-signer-token
+LoadCredential=transfer-policy:/etc/noyra-signer/credentials/transfer-policy
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

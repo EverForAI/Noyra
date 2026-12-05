@@ -7,10 +7,14 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from noyra import __main__
 from noyra.core.at_rest import _windows_harden
 from noyra.core.credentials import CredentialError
+from noyra.core.types import canonical_json
+from test_signer_order_approval import approval, signed_payload
+from test_signer_service import ADDRESS
 
 PASSWORD = "  synthetic signer password  "
 TOKEN = "synthetic-signer-token"
@@ -32,6 +36,7 @@ def test_unit_reads_credentials_directly_without_persistent_copies() -> None:
         ("wallet-password", "wallet-password"),
         ("rpc-url", "sepolia-rpc-url"),
         ("bearer-token", "signer-token"),
+        ("policy", "transfer-policy"),
     ):
         assert f"--{option}-credential %d/{credential}" in text
     assert "PermissionsStartOnly=" not in text
@@ -42,7 +47,7 @@ def test_unit_reads_credentials_directly_without_persistent_copies() -> None:
     assert "/var/lib/noyra-signer/.signer-token" not in text
     assert "User=noyra-signer" in text
     assert "ReadWritePaths=/var/lib/noyra-signer" in text
-    assert text.count("LoadCredential=") == 3
+    assert text.count("LoadCredential=") == 4
 
 
 @pytest.mark.parametrize(
@@ -76,6 +81,8 @@ def test_signer_rejects_invalid_credentials_before_loading_wallet_or_opening_sta
                 str(rpc),
                 "--bearer-token-credential",
                 str(token),
+                "--policy-credential",
+                str(tmp_path / "unused-policy"),
             ]
         )
     account.assert_not_called()
@@ -90,10 +97,21 @@ def test_signer_consumes_read_only_credentials_without_copying_or_trimming_passw
     password = private_file(credentials / "wallet-password", (PASSWORD + "\r\n").encode())
     rpc = private_file(credentials / "sepolia-rpc-url", (RPC_URL + "\n").encode())
     token = private_file(credentials / "signer-token", (TOKEN + "\n").encode())
+    recipients = [f"0x{number:040x}" for number in range(1, 257)]
+    orders = [
+        approval(payment_id=f"{number:0128d}", recipient=recipient)
+        for number, recipient in enumerate(recipients[:32])
+    ]
+    payload = signed_payload(
+        Ed25519PrivateKey.generate(), orders, allowed_recipient_addresses=recipients
+    )
+    policy_bytes = canonical_json(payload).encode()
+    assert len(policy_bytes) > 16 * 1024
+    policy = private_file(credentials / "transfer-policy", policy_bytes)
     state_dir = tmp_path / "state"
     state_dir.mkdir(mode=0o700)
     state = Mock()
-    account, transport, engine, server = Mock(), Mock(), Mock(), Mock()
+    account, transport, engine, server = Mock(address=ADDRESS), Mock(), Mock(), Mock()
     before = {p.name: p.read_bytes() for p in credentials.iterdir()}
     with (
         patch("noyra.wallet.keystore.load_account", return_value=account) as load,
@@ -114,6 +132,8 @@ def test_signer_consumes_read_only_credentials_without_copying_or_trimming_passw
                 str(rpc),
                 "--bearer-token-credential",
                 str(token),
+                "--policy-credential",
+                str(policy),
             ]
         )
     load.assert_called_once_with(state_dir / "wallet.json", PASSWORD)

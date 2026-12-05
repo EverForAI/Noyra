@@ -830,6 +830,7 @@ class TargetRuntimeActivator:
                 "NOYRA_WALLET_MODE=local\n"
                 "NOYRA_WALLET_TESTNET_ENABLED=true\n"
                 "NOYRA_WALLET_SIGNER_TIMEOUT_SECONDS=\n"
+                "NOYRA_WALLET_SIGNER_TRANSFER_PROTOCOL=\n"
                 f'NOYRA_WALLET_KEYSTORE_PATH="{wallet_path}/wallet.json"\n'
                 f'NOYRA_WALLET_PASSWORD_FILE="{wallet_path}/password"\n'
                 f'NOYRA_WALLET_RPC_URLS_JSON="{rpc_text}"\n'

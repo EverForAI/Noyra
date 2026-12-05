@@ -43,14 +43,18 @@ def test_fresh_preview_has_no_external_economic_or_file_authority(
         if os.name == "nt":
             _windows_harden(tmp_path, entire_tree=True)
         example["NOYRA_PUBLIC_HASH_KEY_FILE"] = str(public_hash_key)
-    for key in (
+    disabled_flags = (
         "NOYRA_COGNITION_ENABLED",
         "NOYRA_WALLET_AUTOMATION_ENABLED",
         "NOYRA_WALLET_AUTOMATION_AUTO_PUBLISH",
-    ):
+        "NOYRA_WALLET_POLICY_REQUIRE_SEPARATE_TOKEN",
+        "NOYRA_CAPABILITY_GRANTS_REQUIRE_SEPARATE_TOKEN",
+        "NOYRA_UPGRADE_START_REQUIRE_SEPARATE_TOKEN",
+    )
+    for key in disabled_flags:
         assert example[key] == "false"
     for key, value in example.items():
-        if key.endswith(
+        if key not in disabled_flags and key.endswith(
             ("_API_KEY", "_TOKEN", "_SIGNER_ENDPOINT", "_SIGNER_ID", "_ENCRYPTION_KEY")
         ):
             assert not value, key

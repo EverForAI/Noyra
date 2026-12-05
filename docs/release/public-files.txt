@@ -867,7 +867,10 @@ src/noyra/resources/cloudflared-noyra.service
 src/noyra/service.py
 src/noyra/service_configuration.py
 src/noyra/service_contract.py
+src/noyra/signer_order_approval.py
+src/noyra/signer_policy.py
 src/noyra/signer_service.py
+src/noyra/signer_state_admin.py
 src/noyra/sleep/__init__.py
 src/noyra/sleep/engine.py
 src/noyra/sleep/errors.py
@@ -1295,9 +1298,13 @@ tests/test_semantic_memory_recovery.py
 tests/test_service.py
 tests/test_service_security_profile.py
 tests/test_service_wallet_modes.py
+tests/test_signer_approval_lifecycle.py
 tests/test_signer_credentials.py
 tests/test_signer_endpoint_boundaries.py
+tests/test_signer_order_approval.py
+tests/test_signer_policy_budget.py
 tests/test_signer_service.py
+tests/test_signer_state_admin.py
 tests/test_signer_systemd_credentials.py
 tests/test_sitemap_tokens.py
 tests/test_sleep.py

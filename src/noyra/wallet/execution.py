@@ -284,6 +284,7 @@ class HTTPSWalletSigner:
         client: httpx.Client | None = None,
         timeout_seconds: float = 15.0,
         bearer_token: str | None = None,
+        transfer_protocol: int = 1,
     ):
         parsed = urlparse(endpoint.rstrip("/"))
         if (
@@ -316,6 +317,9 @@ class HTTPSWalletSigner:
         else:
             self.address = None
         self.timeout_seconds = timeout_seconds
+        if type(transfer_protocol) is not int or transfer_protocol not in (1, 2):
+            raise ValueError("wallet signer transfer protocol is invalid")
+        self.transfer_protocol = transfer_protocol
         if bearer_token is not None and (
             not isinstance(bearer_token, str) or not 1 <= len(bearer_token.strip()) <= 4096
         ):
@@ -446,15 +450,28 @@ class HTTPSWalletSigner:
             raise WalletSignerError("wallet signer source address mismatch")
         if type(request_id) is not str or not 1 <= len(request_id) <= 256:
             raise WalletSignerError("wallet signer request identity is invalid")
+        path = "/v1/transfer"
+        payload: dict[str, Any] = {
+            "request_id": request_id,
+            "transfer": transfer.model_dump(mode="json"),
+        }
+        if self.transfer_protocol == 2:
+            payment_id, separator, _attempt = request_id.rpartition(":attempt:")
+            if not separator or not payment_id:
+                raise WalletSignerError("wallet signer payment identity is invalid")
+            path = "/v2/transfer"
+            payload.update(protocol_version=2, payment_id=payment_id)
         try:
-            status_code, response_body = self._request(
-                "/v1/transfer",
-                {"request_id": request_id, "transfer": transfer.model_dump(mode="json")},
-            )
+            status_code, response_body = self._request(path, payload)
             if 400 <= status_code < 500:
                 error_code = self._response_error_code(response_body)
-                if status_code == 409 and error_code == "broadcast_unknown":
-                    raise WalletBroadcastUnknownError()
+                if status_code == 409 and (
+                    error_code == "broadcast_unknown"
+                    or (self.transfer_protocol == 2 and error_code == "request_conflict")
+                ):
+                    candidate = strict_json_loads(response_body).get("tx_hash")
+                    tx_hash = _tx_hash(candidate) if isinstance(candidate, str) else None
+                    raise WalletBroadcastUnknownError(tx_hash=tx_hash)
                 if status_code == 409 and error_code == "nonce_conflict":
                     raise WalletSignerError(
                         "wallet signer nonce conflict", reason_code="nonce_conflict"
