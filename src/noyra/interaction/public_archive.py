@@ -835,7 +835,7 @@ class PublicArchive:
         ) as exc:
             raise ValueError("invalid sitemap partition") from exc
         with _bounded_read(self.database) as connection:
-            table, columns, where, id_col, time_col, _, _ = self._spec(kind)
+            table, columns, where, id_col, time_col, _, _, where_values = self._spec(kind)
             identifiers = connection.execute(
                 "SELECT item_id FROM public_sitemap_slots WHERE subject_id=? AND kind=? "
                 "AND slot BETWEEN ? AND ? ORDER BY slot",
@@ -849,7 +849,7 @@ class PublicArchive:
                 row = connection.execute(
                     f"SELECT {columns} FROM {table} WHERE subject_id=? AND {where} "
                     f"AND {id_col}=? AND {time_col}<=?",
-                    (subject_id, identifier[0], utc_now()),
+                    (subject_id, *where_values, identifier[0], utc_now()),
                 ).fetchone()
                 if row is None:
                     continue
@@ -1007,9 +1007,9 @@ class PublicArchive:
             # Internal verification fields never enter the allowlisted response.
             for category in sorted(TIMELINE_KINDS if kind == "all" else {kind}):
                 spec = self._spec(category)
-                table, columns, where, id_col, time_col, state_col, text_col = spec
+                table, columns, where, id_col, time_col, state_col, text_col, where_values = spec
                 clauses = ["subject_id=?", where, f"{time_col}<=?"]
-                values: list[Any] = [subject_id, anchor]
+                values: list[Any] = [subject_id, *where_values, anchor]
                 if since:
                     clauses.append(f"{time_col}>=?")
                     values.append(since)
@@ -1089,16 +1089,17 @@ class PublicArchive:
         }
 
     @staticmethod
-    def _spec(kind: str) -> tuple[str, str, str, str, str, str, str]:
+    def _spec(kind: str) -> tuple[str, str, str, str, str, str, str, tuple[str, ...]]:
         if kind in PUBLIC_KINDS:
             return (
                 "public_publications",
                 "*",
-                f"status='published' AND kind='{kind}'",
+                "status='published' AND kind=?",
                 "publication_id",
                 "published_at",
                 "COALESCE(json_extract(details_json,'$.status'),'published')",
                 "title || ' ' || summary || ' ' || body",
+                (kind,),
             )
         if kind == "diary":
             return (
@@ -1109,6 +1110,7 @@ class PublicArchive:
                 "created_at",
                 "'published'",
                 "title || ' ' || body",
+                (),
             )
         if kind == "post":
             return (
@@ -1119,6 +1121,7 @@ class PublicArchive:
                 "published_at",
                 "status",
                 "title || ' ' || content",
+                (),
             )
         if kind == "behavior":
             # Do not return prior revisions that may have been further redacted.
@@ -1133,6 +1136,7 @@ class PublicArchive:
                 "occurred_at",
                 "result_status",
                 "public_explanation",
+                (),
             )
         if kind == "interaction":
             return (
@@ -1143,17 +1147,21 @@ class PublicArchive:
                 "created_at",
                 "status",
                 "content",
+                (),
             )
-        return (
-            "events",
-            "*",
-            "event_type IN ('lifecycle_transition','lifecycle_recovery') "
-            "AND privacy_level='public_status'",
-            "event_id",
-            "occurred_at",
-            "'published'",
-            "'状态变化'",
-        )
+        if kind == "lifecycle":
+            return (
+                "events",
+                "*",
+                "event_type IN ('lifecycle_transition','lifecycle_recovery') "
+                "AND privacy_level='public_status'",
+                "event_id",
+                "occurred_at",
+                "'published'",
+                "'状态变化'",
+                (),
+            )
+        raise ValueError("invalid public category")
 
     @classmethod
     def _item(cls, kind: str, row: Any, *, connection: Any) -> dict[str, Any]:

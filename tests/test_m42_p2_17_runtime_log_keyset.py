@@ -4,6 +4,8 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.types import canonical_json, content_hash, new_id
 from noyra.interaction import PublicProjection
@@ -67,6 +69,20 @@ def test_runtime_log_queries_use_explicit_keyset_indexes_without_offset() -> Non
                     assert "USE TEMP B-TREE" not in plan
         finally:
             kernel.close()
+
+
+def test_runtime_log_query_rejects_unregistered_sql_source_selectors() -> None:
+    unsafe = (
+        "event",
+        'events"legacy',
+        "occurred_at",
+        "event_id",
+        "processing_status",
+        "event_type",
+        "idx_runtime_logs_events_keyset",
+    )
+    with pytest.raises(ValueError, match="invalid runtime log source selector"):
+        PublicProjection._runtime_log_query(unsafe, "subject", 1, 1, None)
 
 
 def test_cursor_high_water_prevents_concurrent_duplicates_and_gaps() -> None:

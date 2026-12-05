@@ -31,10 +31,43 @@ CALL_LIMIT = 100
 ATTEMPT_LIMIT = 500
 QUERY_SECONDS = 0.25
 CACHE_SECONDS = 2.0
+# Drive the join from the bounded call set so a subject with a long attempt history
+# only looks up attempts for the selected calls.
+_RECENT_MODEL_ATTEMPTS_QUERY = (
+    "WITH selected_calls AS ("
+    "SELECT call_id FROM model_calls WHERE subject_id=? "
+    "ORDER BY created_at DESC,call_id DESC LIMIT ?) "
+    "SELECT a.status,a.input_tokens,a.output_tokens,a.cost_microusd "
+    "FROM selected_calls c CROSS JOIN model_attempts a ON c.call_id=a.call_id "
+    "WHERE a.subject_id=? ORDER BY a.call_id,a.attempt_number LIMIT ?"
+)
+_UNKNOWN_EFFECT_QUERIES = (
+    (
+        "unknown_actions",
+        "SELECT 1 FROM actions WHERE subject_id=? AND status='unknown' LIMIT 51",
+    ),
+    (
+        "unknown_model_calls",
+        "SELECT 1 FROM model_calls WHERE subject_id=? AND status='unknown' LIMIT 51",
+    ),
+    (
+        "unknown_payments",
+        "SELECT 1 FROM wallet_payment_executions WHERE subject_id=? AND status='unknown' LIMIT 51",
+    ),
+)
 
 
 class ObservationBusy(RuntimeError):
     pass
+
+
+def _unknown_effect_attention(connection: Any, subject_id: str) -> dict[str, dict[str, Any]]:
+    """Read bounded unknown-effect counts through fixed, indexed SQL templates."""
+    attention: dict[str, dict[str, Any]] = {}
+    for name, query in _UNKNOWN_EFFECT_QUERIES:
+        found = connection.execute(query, (subject_id,)).fetchall()
+        attention[name] = {"count": min(50, len(found)), "more": len(found) > 50}
+    return attention
 
 
 def _timestamp(value: object) -> datetime | None:
@@ -533,28 +566,13 @@ class RuntimeObserver:
                 "WHERE subject_id=? ORDER BY created_at DESC,call_id DESC LIMIT ?",
                 (self.subject_id, CALL_LIMIT + 1),
             ).fetchall()
-            call_ids = [str(call["call_id"]) for call in calls[:CALL_LIMIT]]
             attempts = []
-            if call_ids:
-                marks = ",".join("?" for _ in call_ids)
+            if calls:
                 attempts = connection.execute(
-                    "SELECT status,input_tokens,output_tokens,cost_microusd FROM model_attempts "
-                    f"WHERE call_id IN ({marks}) AND subject_id=? ORDER BY call_id,attempt_number "
-                    "LIMIT ?",
-                    (*call_ids, self.subject_id, ATTEMPT_LIMIT + 1),
+                    _RECENT_MODEL_ATTEMPTS_QUERY,
+                    (self.subject_id, CALL_LIMIT, self.subject_id, ATTEMPT_LIMIT + 1),
                 ).fetchall()
-            attention: dict[str, Any] = {}
-            for name, table in (
-                ("unknown_actions", "actions"),
-                ("unknown_model_calls", "model_calls"),
-                ("unknown_payments", "wallet_payment_executions"),
-            ):
-                # Fixed table names, indexed subject/status lookup, bounded counts.
-                found = connection.execute(
-                    f"SELECT 1 FROM {table} WHERE subject_id=? AND status='unknown' LIMIT 51",
-                    (self.subject_id,),
-                ).fetchall()
-                attention[name] = {"count": min(50, len(found)), "more": len(found) > 50}
+            attention = _unknown_effect_attention(connection, self.subject_id)
             attention["unresolved_deliveries"] = delivery_attention_sample(
                 connection, self.subject_id
             )

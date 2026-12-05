@@ -15,7 +15,7 @@ from noyra.core.errors import IntegrityError, NotFoundError
 from noyra.core.event_archive import EventPayloadArchive
 from noyra.core.events import EventStore
 from noyra.core.types import content_hash, new_id
-from noyra.interaction.public_archive import PublicArchive, PublicationConflict
+from noyra.interaction.public_archive import PUBLIC_KINDS, PublicArchive, PublicationConflict
 
 
 @pytest.fixture
@@ -219,6 +219,21 @@ def test_schema_upgrade_preserves_reviewed_public_archive(
             ).fetchone()[0] == str(CURRENT_SCHEMA_VERSION)
     finally:
         current.close()
+
+
+def test_publication_kind_is_bound_as_data_not_interpolated_into_sql(
+    archive: tuple[PublicArchive, SubjectKernel],
+) -> None:
+    store, kernel = archive
+    for kind in sorted(PUBLIC_KINDS):
+        spec = store._spec(kind)
+        assert spec[2] == "status='published' AND kind=?"
+        assert spec[7] == (kind,)
+
+    with pytest.raises(ValueError, match="invalid public category"):
+        store._spec("goal'legacy")
+    with pytest.raises(ValueError, match="invalid public category"):
+        store.page(kernel.subject_id, kind="goal'legacy")
 
 
 def test_page_filters_keyset_and_withdrawal(archive: tuple[PublicArchive, SubjectKernel]) -> None:

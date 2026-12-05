@@ -337,6 +337,14 @@ class CloudArchiveCoordinator:
                     error_code=type(error).__name__,
                 )
                 continue
+            except IntegrityError as error:
+                self.replicas.transition(
+                    str(pending["replica_id"]),
+                    "present",
+                    reason="local archive retained because its segment metadata is invalid",
+                    error_code=type(error).__name__,
+                )
+                continue
             expected_ciphertext_hash = str(row["ciphertext_hash"])
             try:
                 local_stored = local_provider.get_stored(
@@ -345,8 +353,8 @@ class CloudArchiveCoordinator:
             except FileNotFoundError as error:
                 self.replicas.transition(
                     str(pending["replica_id"]),
-                    "missing",
-                    reason="local archive disappeared before garbage collection",
+                    "absent",
+                    reason="local archive was already absent before garbage collection",
                     error_code=type(error).__name__,
                 )
                 continue
@@ -464,19 +472,22 @@ class CloudArchiveCoordinator:
             )
 
     def _segment_provider(self, object_key: str) -> tuple[LocalArchiveProvider, str]:
-        assert self.local_archive_root is not None
-        assert self.keyring is not None
-        table = (
-            "event_payload_segments"
-            if object_key.startswith("events/")
-            else "observation_content_segments"
-        )
+        if self.local_archive_root is None or self.keyring is None:
+            raise IntegrityError("local archive storage is unavailable")
+        if object_key.startswith("events/"):
+            query = (
+                "SELECT compressed_hash, encryption_key_id, encryption_key_fingerprint "
+                "FROM event_payload_segments WHERE subject_id = ? AND object_key = ?"
+            )
+        elif object_key.startswith("observations/"):
+            query = (
+                "SELECT compressed_hash, encryption_key_id, encryption_key_fingerprint "
+                "FROM observation_content_segments WHERE subject_id = ? AND object_key = ?"
+            )
+        else:
+            raise IntegrityError("archive segment object kind is unsupported")
         with self.database.connection() as connection:
-            row = connection.execute(
-                f"SELECT compressed_hash, encryption_key_id, encryption_key_fingerprint "
-                f"FROM {table} WHERE subject_id = ? AND object_key = ?",
-                (self.subject_id, object_key),
-            ).fetchone()
+            row = connection.execute(query, (self.subject_id, object_key)).fetchone()
         if row is None:
             raise IntegrityError("archive segment metadata is missing")
         provider = self.keyring.provider(

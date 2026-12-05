@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -12,7 +13,9 @@ import pytest
 
 from noyra.core import SubjectKernel
 from noyra.core import integrity as contract
+from noyra.core.errors import IntegrityError
 from noyra.core.integrity import IntegrityRegistry
+from noyra.core.integrity_provenance import _audit_reference
 from noyra.core.types import canonical_json, new_id
 from noyra.core.upgrade import UpgradeError
 from noyra.interaction import InteractionStore
@@ -24,6 +27,14 @@ from test_audit_6a742e5_integrity import assert_clean_and_active
 from test_audit_6a742e5_integrity import kernel as base_kernel
 from test_participant_http import Client
 from test_participant_http import http as base_http
+
+
+def test_audit_reference_rejects_unregistered_sql_identifiers_before_querying() -> None:
+    context = cast(Any, SimpleNamespace(connection=object(), subject_id="Noyra-audit-selector"))
+    with pytest.raises(IntegrityError, match="audit reference selector is invalid"):
+        _audit_reference(
+            context, "model_calls'legacy", "call_id", "synthetic-call", "selector test"
+        )
 
 
 @pytest.fixture
@@ -111,8 +122,14 @@ def test_real_management_writers_remain_valid_after_later_changes(
         "revision": 1,
         "source": "saved",
         "updated_at": before[-1][5],
+        "backup": owner.retention.backup_policy_record(owner.kernel.subject_id),
     }
     owner.audit_admin_event("retention_policy_updated", "web-operator", legacy_policy)
+    legacy_policy_without_backup = dict(legacy_policy)
+    legacy_policy_without_backup.pop("backup")
+    owner.audit_admin_event(
+        "retention_policy_updated", "web-operator", legacy_policy_without_backup
+    )
     owner.audit_admin_event(
         "retention_batch_run",
         "web-operator",

@@ -102,6 +102,22 @@ _WALLET_AUDIT_REFERENCES = {
     "wallet_reward_incident_opened": ("wallet_reward_workflows", "workflow_id"),
     "wallet_reward_incident_resolved": ("wallet_reward_incidents", "incident_id"),
 }
+_AUDIT_REFERENCE_PAIRS = frozenset(
+    {
+        ("actions", "action_id"),
+        ("model_calls", "call_id"),
+        ("search_provider_configs", "config_id"),
+        ("public_posts", "post_id"),
+        ("interaction_inbound_events", "event_id"),
+        ("interactions", "interaction_id"),
+        ("participant_applications", "application_id"),
+        ("participant_entities", "entity_id"),
+        ("interaction_bindings", "binding_id"),
+        ("private_erasure_jobs", "job_id"),
+        ("private_conversations", "conversation_id"),
+    }
+    | frozenset(_WALLET_AUDIT_REFERENCES.values())
+)
 _OPERATOR_AUDIT_ACTIONS = frozenset(
     {
         "operator_pause",
@@ -253,6 +269,12 @@ def _provenance_keys(payload: Mapping[str, Any], expected: set[str], context: st
 def _audit_reference(
     context: IntegrityContext, table: str, key: str, identifier: object, label: str
 ) -> Any:
+    if (
+        not isinstance(table, str)
+        or not isinstance(key, str)
+        or (table, key) not in _AUDIT_REFERENCE_PAIRS
+    ):
+        raise IntegrityError("audit reference selector is invalid")
     value = _provenance_text(identifier, f"{label} {key}")
     row = context.connection.execute(f"SELECT * FROM {table} WHERE {key}=?", (value,)).fetchone()
     if row is None or row["subject_id"] != context.subject_id:
@@ -328,9 +350,17 @@ def _verify_operation_management_audit(
             BackupRetentionPolicy.from_payload(backup["settings"])
         except (ValueError, TypeError, KeyError) as error:
             raise IntegrityError(f"{label} retention policy is invalid") from error
-        for part, table, minimum in (
-            (payload, "retention_policies", 1),
-            (backup, "backup_retention_policies", 0),
+        for part, revision_query, minimum in (
+            (
+                payload,
+                "SELECT revision FROM retention_policies WHERE subject_id=?",
+                1,
+            ),
+            (
+                backup,
+                "SELECT revision FROM backup_retention_policies WHERE subject_id=?",
+                0,
+            ),
         ):
             revision = _provenance_int(part["revision"], f"{label} revision", minimum=minimum)
             source = "saved" if revision else "environment"
@@ -339,7 +369,7 @@ def _verify_operation_management_audit(
             if revision:
                 _provenance_time(part["updated_at"], f"{label} updated time")
                 current = context.connection.execute(
-                    f"SELECT revision FROM {table} WHERE subject_id=?", (context.subject_id,)
+                    revision_query, (context.subject_id,)
                 ).fetchone()
                 if current is None or revision > current[0]:
                     raise IntegrityError(f"{label} retention revision is unavailable")

@@ -849,15 +849,35 @@ def test_large_parent_history_exports_without_variable_sized_id_lists(tmp_path: 
     assert entry["expected_rows"] == entry["exported_rows"] == count
 
 
-def test_unregistered_schema_table_fails_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "table_name",
+    ("unregistered_history", 'unregistered"legacy'),
+    ids=("ordinary", "quoted"),
+)
+def test_unregistered_schema_table_fails_closed(tmp_path: Path, table_name: str) -> None:
     database = Database(tmp_path / "unregistered.sqlite3")
+    quoted_table = RuntimeLogExporter._identifier(table_name)
     with database.transaction() as connection:
         connection.execute(
-            "CREATE TABLE unregistered_history(subject_id TEXT NOT NULL, entry_id TEXT PRIMARY KEY)"
+            f"CREATE TABLE {quoted_table}(subject_id TEXT NOT NULL, entry_id TEXT PRIMARY KEY)"
+        )
+        assert (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+            ).fetchone()
+            is not None
         )
 
-    with pytest.raises(RuntimeError, match="does not cover schema tables: unregistered_history"):
+    with pytest.raises(RuntimeError, match="does not cover schema tables") as failure:
         RuntimeLogExporter(database).export("Noyra-unregistered", actor="test")
+    assert table_name in str(failure.value)
+    with database.connection() as connection:
+        assert (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+            ).fetchone()
+            is not None
+        )
 
 
 @pytest.mark.parametrize(

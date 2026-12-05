@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from .at_rest import AtRestError, _is_reparse_entry, validate_private_file, validate_private_root
@@ -11,13 +12,15 @@ from .database import Database
 from .errors import IntegrityError, InvalidTransitionError, NotFoundError
 from .types import new_id, utc_now
 
-_RESOURCE_SPECS: dict[str, tuple[str, str, str, str]] = {
-    # resource type: table, primary key, secret-reference column, revoked state
-    "transport": ("interaction_transports", "transport_id", "secret_reference", "revoked"),
-    "search": ("search_provider_configs", "config_id", "key_reference", "revoked"),
-    "cognitive": ("cognitive_resource_keys", "key_id", "key_reference", "revoked"),
-    "embedding": ("embedding_resources", "config_id", "__derived__", "revoked"),
-}
+_RESOURCE_SPECS: Mapping[str, tuple[str, str, str, str]] = MappingProxyType(
+    {
+        # resource type: table, primary key, secret-reference column, revoked state
+        "transport": ("interaction_transports", "transport_id", "secret_reference", "revoked"),
+        "search": ("search_provider_configs", "config_id", "key_reference", "revoked"),
+        "cognitive": ("cognitive_resource_keys", "key_id", "key_reference", "revoked"),
+        "embedding": ("embedding_resources", "config_id", "__derived__", "revoked"),
+    }
+)
 
 _SECRET_INTENT_STATES = frozenset(
     {"prepared", "file_ready", "committed", "pending", "failed", "removed"}
