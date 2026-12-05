@@ -474,8 +474,8 @@ def handler_type(
         def _wallet_automation_projection(self) -> dict[str, Any]:
             return wallet_automation.wallet_automation_projection(self, owner)
 
-        def _update_wallet_automation(self, payload: object | None = None) -> None:
-            return wallet_automation.update_wallet_automation(self, owner, payload)
+        def _update_wallet_automation(self) -> None:
+            return wallet_automation.update_wallet_automation(self, owner)
 
         def _set_wallet_automation_pause(self, paused: bool) -> None:
             return wallet_automation.set_wallet_automation_pause(self, owner, paused)
@@ -654,6 +654,8 @@ def handler_type(
                 "break_glass": (owner.settings.break_glass_token,),
                 "capability-approver": (owner.settings.capability_approver_token,),
                 "upgrade-approver": (owner.settings.upgrade_approver_token,),
+                "wallet_policy": (owner.settings.wallet_policy_token,),
+                "wallet_payment_approver": (owner.settings.wallet_payment_approver_token,),
             }
             if required_role not in allowed:
                 return False
@@ -690,6 +692,8 @@ def handler_type(
                 ("admin", owner.settings.admin_token),
                 ("operator", owner.settings.operator_token),
                 ("break_glass", owner.settings.break_glass_token),
+                ("wallet-policy", owner.settings.wallet_policy_token),
+                ("wallet-payment-approver", owner.settings.wallet_payment_approver_token),
             ):
                 if secret is not None and _ascii_token_equal(
                     supplied, f"Bearer {secret.get_secret_value()}"

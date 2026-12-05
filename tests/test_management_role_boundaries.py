@@ -586,3 +586,213 @@ def test_approval_roles_load_protected_files_and_systemd_credentials(
     assert settings.capability_approver_token == SecretStr(CAPABILITY_APPROVER_TOKEN)
     assert settings.upgrade_start_require_separate_token
     assert settings.upgrade_approver_token == SecretStr(UPGRADE_APPROVER_TOKEN)
+
+
+WALLET_POLICY_TOKEN = "synthetic-wallet-policy-" + "y" * 40
+
+
+WALLET_POLICY_BEARER = {"Authorization": f"Bearer {WALLET_POLICY_TOKEN}"}
+
+
+@pytest.fixture
+def separate_wallet_server(tmp_path: Path) -> Iterator[NoyraHTTPServer]:
+    settings = ServiceSettings(
+        data_dir=tmp_path,
+        subject_id="wallet-role-contract",
+        genesis_hash=content_hash("wallet-role-contract"),
+        port=0,
+        admin_token=SecretStr(TOKENS["admin"]),
+        operator_token=SecretStr(TOKENS["operator"]),
+        read_token=SecretStr(TOKENS["read"]),
+        export_token=SecretStr(TOKENS["export"]),
+        break_glass_token=SecretStr(TOKENS["break_glass"]),
+        wallet_policy_require_separate_token=True,
+        wallet_policy_token=SecretStr(WALLET_POLICY_TOKEN),
+    )
+    kernel = SubjectKernel(tmp_path / "noyra.sqlite3", settings.subject_id, settings.genesis_hash)
+    kernel.boot()
+    kernel.orient()
+    kernel.activate()
+    http = NoyraHTTPServer(kernel, settings)
+    http.start()
+    try:
+        yield http
+    finally:
+        http.close()
+        kernel.close()
+
+
+@pytest.mark.parametrize(
+    ("enabled", "token", "message"),
+    [
+        (True, None, "configured together"),
+        (False, WALLET_POLICY_TOKEN, "configured together"),
+        (True, TOKENS["operator"], "must be distinct"),
+        (True, "short", "at least 32"),
+        (True, "replace-with-at-least-32-random-characters", "non-placeholder"),
+    ],
+)
+def test_wallet_policy_configuration_rejects_incomplete_or_invalid_separation(
+    tmp_path: Path, enabled: bool, token: str | None, message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        ServiceSettings(
+            data_dir=tmp_path,
+            subject_id="wallet-role-contract",
+            genesis_hash=content_hash("wallet-role-contract"),
+            operator_token=SecretStr(TOKENS["operator"]),
+            wallet_policy_require_separate_token=enabled,
+            wallet_policy_token=SecretStr(token) if token is not None else None,
+        )
+
+
+def test_wallet_policy_configuration_loads_systemd_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_credentials import _private_file
+
+    _private_file(tmp_path / "wallet-policy-token", WALLET_POLICY_TOKEN + "\n")
+    monkeypatch.setenv("NOYRA_PROFILE", "development")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv("NOYRA_WALLET_POLICY_REQUIRE_SEPARATE_TOKEN", "true")
+    monkeypatch.setenv("NOYRA_WALLET_POLICY_TOKEN_CREDENTIAL", "wallet-policy-token")
+    monkeypatch.delenv("NOYRA_WALLET_POLICY_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("NOYRA_WALLET_POLICY_TOKEN", raising=False)
+    settings = ServiceSettings.from_env()
+    assert settings.wallet_policy_require_separate_token
+    assert settings.wallet_policy_token == SecretStr(WALLET_POLICY_TOKEN)
+
+
+def _policy_audits(server: NoyraHTTPServer) -> list[tuple[str, str, str]]:
+    with server.kernel.database.read_transaction() as connection:
+        rows = connection.execute(
+            "SELECT action,actor,payload_json FROM audit_records WHERE subject_id=? "
+            "AND action IN ('wallet_payment_policy_updated','wallet_automation_updated') "
+            "ORDER BY rowid",
+            (server.kernel.subject_id,),
+        ).fetchall()
+    return [(row["action"], row["actor"], row["payload_json"]) for row in rows]
+
+
+@pytest.mark.parametrize("prefix", ["/api/", "/api/v1/"])
+def test_separate_wallet_policy_role_limits_all_policy_writes_and_other_permissions(
+    separate_wallet_server: NoyraHTTPServer, prefix: str
+) -> None:
+    server = separate_wallet_server
+    policy_path = prefix + "admin/wallet-policy"
+    automation_path = prefix + "admin/wallet-automation"
+    version = {"expected_version": 1}
+    automation = {**version, "automation_enabled": True, "idempotency_key": "settings-update"}
+    gated: list[tuple[str, dict[str, Any]]] = [
+        (policy_path, version),
+        (automation_path, automation),
+        (automation_path + "/resume", version),
+    ]
+    for role in ("operator", "admin", "break_glass"):
+        headers = authorization(role)
+        assert call(server, policy_path, headers=headers)[0] == 200
+        assert call(server, automation_path, headers=headers)[0] == 200
+        for path, payload in gated:
+            assert call(server, path, payload=payload, headers=headers)[:2] == (
+                403,
+                {"error": "wallet_policy_role_required"},
+            )
+    for role in ("anonymous", "read", "export", "unknown"):
+        headers = authorization(role)
+        for path in (policy_path, automation_path):
+            assert call(server, path, headers=headers)[0] == 401
+        for path, payload in [*gated, (automation_path + "/pause", version)]:
+            assert call(server, path, payload=payload, headers=headers)[0] == 401
+    for route in ("admin/wallet-ledger", "admin/export-jobs", "state/details"):
+        assert call(server, prefix + route, headers=WALLET_POLICY_BEARER)[0] == 401
+    assert (
+        call(
+            server,
+            prefix + "admin/wallet-orders/missing/execute",
+            payload={},
+            headers=WALLET_POLICY_BEARER,
+        )[0]
+        == 401
+    )
+    assert call(server, "/admin/session", payload={"token": WALLET_POLICY_TOKEN})[0] == 401
+    assert _policy_audits(server) == []
+    assert call(server, automation_path, headers=WALLET_POLICY_BEARER)[0] == 200
+    assert call(server, policy_path, headers=WALLET_POLICY_BEARER)[1]["policy_version"] == 1
+    assert (
+        call(server, policy_path, payload=version, headers=WALLET_POLICY_BEARER)[1][
+            "policy_version"
+        ]
+        == 2
+    )
+    assert call(server, policy_path, payload=version, headers=WALLET_POLICY_BEARER)[0] == 409
+    automation["expected_version"] = 2
+    for _ in range(2):
+        status, body, _ = call(
+            server, automation_path, payload=automation, headers=WALLET_POLICY_BEARER
+        )
+        assert status == 200 and body["policy_version"] == 3
+    rows = _policy_audits(server)
+    assert [action for action, _, _ in rows] == [
+        "wallet_payment_policy_updated",
+        "wallet_payment_policy_updated",
+        "wallet_automation_updated",
+    ]
+    assert {actor for _, actor, _ in rows} == {"web-wallet-policy"}
+    assert all(WALLET_POLICY_TOKEN not in payload for _, _, payload in rows)
+
+
+def test_separate_policy_preserves_emergency_pause_and_attributes_issuing_credential(
+    separate_wallet_server: NoyraHTTPServer,
+) -> None:
+    server = separate_wallet_server
+    status, login, cookie = call(server, "/admin/session", payload={"token": TOKENS["admin"]})
+    assert status == 200
+    browser = {"Cookie": cookie.split(";", 1)[0], "X-CSRF-Token": login["csrf_token"]}
+    path = "/api/admin/wallet-automation"
+    version = {"expected_version": 1}
+    assert (
+        call(server, path + "/pause", payload=version, headers={"Cookie": browser["Cookie"]})[0]
+        == 401
+    )
+    for route in (path, path + "/resume", "/api/admin/wallet-policy"):
+        assert call(server, route, payload=version, headers=browser)[0] == 403
+    assert (
+        call(
+            server, path + "/pause", payload={**version, "emergency_paused": False}, headers=browser
+        )[0]
+        == 400
+    )
+    status, paused, _ = call(server, path + "/pause", payload=version, headers=browser)
+    assert status == 200 and paused["emergency_paused"] and paused["policy_version"] == 2
+    resume = {"expected_version": 2, "idempotency_key": "policy-resume"}
+    assert (
+        call(server, path + "/resume", payload=resume, headers=authorization("operator"))[0] == 403
+    )
+    status, resumed, _ = call(
+        server, path + "/resume", payload=resume, headers={**browser, **WALLET_POLICY_BEARER}
+    )
+    assert status == 200 and not resumed["emergency_paused"] and resumed["policy_version"] == 3
+    assert [
+        actor
+        for action, actor, _ in _policy_audits(server)
+        if action == "wallet_automation_updated"
+    ] == ["web-admin", "web-wallet-policy"]
+
+
+def test_wallet_policy_single_operator_compatibility_remains_available(
+    server: NoyraHTTPServer,
+) -> None:
+    path = "/api/v1/admin/wallet-automation"
+    headers = authorization("operator")
+    for expected_version, route in enumerate(("/pause", "/resume"), start=1):
+        status, body, _ = call(
+            server, path + route, payload={"expected_version": expected_version}, headers=headers
+        )
+        assert status == 200 and body["emergency_paused"] is (route == "/pause")
+    assert (
+        call(
+            server, "/api/v1/admin/wallet-policy", payload={"expected_version": 3}, headers=headers
+        )[0]
+        == 200
+    )
+    assert {actor for _, actor, _ in _policy_audits(server)} == {"web-operator"}

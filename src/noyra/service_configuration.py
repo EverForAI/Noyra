@@ -39,6 +39,10 @@ class ServiceSettings(BaseModel):
     capability_approver_token: SecretStr | None = None
     upgrade_start_require_separate_token: bool = False
     upgrade_approver_token: SecretStr | None = None
+    wallet_policy_require_separate_token: bool = False
+    wallet_policy_token: SecretStr | None = None
+    wallet_require_separate_payment_approval: bool = False
+    wallet_payment_approver_token: SecretStr | None = None
     allow_insecure_non_loopback: bool = False
     max_http_threads: int = Field(default=32, ge=4, le=512)
     request_rate_limit_per_minute: int = Field(default=120, ge=10, le=100_000)
@@ -223,6 +227,8 @@ class ServiceSettings(BaseModel):
         "break_glass_token",
         "capability_approver_token",
         "upgrade_approver_token",
+        "wallet_policy_token",
+        "wallet_payment_approver_token",
     )
     @classmethod
     def validate_admin_token(cls, value: SecretStr | None) -> SecretStr | None:
@@ -320,6 +326,16 @@ class ServiceSettings(BaseModel):
             raise ValueError(
                 "separate upgrade start mode and its token must be configured together"
             )
+        if self.wallet_policy_require_separate_token != (self.wallet_policy_token is not None):
+            raise ValueError(
+                "the separate wallet policy mode and its token must be configured together"
+            )
+        if self.wallet_require_separate_payment_approval != (
+            self.wallet_payment_approver_token is not None
+        ):
+            raise ValueError(
+                "separate wallet payment approval and its token must be configured together"
+            )
         tokens = {
             name: secret.get_secret_value().strip()
             for name, secret in (
@@ -330,6 +346,8 @@ class ServiceSettings(BaseModel):
                 ("break_glass_token", self.break_glass_token),
                 ("capability_approver_token", self.capability_approver_token),
                 ("upgrade_approver_token", self.upgrade_approver_token),
+                ("wallet_policy_token", self.wallet_policy_token),
+                ("wallet_payment_approver_token", self.wallet_payment_approver_token),
             )
             if secret is not None
         }
@@ -427,6 +445,20 @@ class ServiceSettings(BaseModel):
                 label="upgrade approver token",
                 allow_inline=profile != "production",
             )
+            wallet_policy_token = read_env_secret(
+                value_var="NOYRA_WALLET_POLICY_TOKEN",
+                file_var="NOYRA_WALLET_POLICY_TOKEN_FILE",
+                credential_var="NOYRA_WALLET_POLICY_TOKEN_CREDENTIAL",
+                label="wallet policy token",
+                allow_inline=profile != "production",
+            )
+            wallet_payment_approver_token = read_env_secret(
+                value_var="NOYRA_WALLET_PAYMENT_APPROVER_TOKEN",
+                file_var="NOYRA_WALLET_PAYMENT_APPROVER_TOKEN_FILE",
+                credential_var="NOYRA_WALLET_PAYMENT_APPROVER_TOKEN_CREDENTIAL",
+                label="wallet payment approver token",
+                allow_inline=profile != "production",
+            )
         except CredentialError as error:
             raise ValueError(str(error)) from error
         try:
@@ -473,6 +505,16 @@ class ServiceSettings(BaseModel):
             ),
             upgrade_approver_token=(
                 SecretStr(upgrade_approver_token) if upgrade_approver_token else None
+            ),
+            wallet_policy_require_separate_token=cls._environment_flag(
+                "NOYRA_WALLET_POLICY_REQUIRE_SEPARATE_TOKEN", "false"
+            ),
+            wallet_policy_token=SecretStr(wallet_policy_token) if wallet_policy_token else None,
+            wallet_require_separate_payment_approval=cls._environment_flag(
+                "NOYRA_WALLET_REQUIRE_SEPARATE_PAYMENT_APPROVAL", "false"
+            ),
+            wallet_payment_approver_token=(
+                SecretStr(wallet_payment_approver_token) if wallet_payment_approver_token else None
             ),
             allow_insecure_non_loopback=cls._environment_flag(
                 "NOYRA_ALLOW_INSECURE_NON_LOOPBACK", "false"

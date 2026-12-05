@@ -125,11 +125,13 @@ class WalletEconomyStore:
         production: bool | None = None,
         protected_signing: bool = False,
         testnet_signing: bool = False,
+        require_separate_payment_approval: bool = False,
     ):
         self.database = database
         self.production = production
         self.protected_signing = protected_signing
         self.testnet_signing = testnet_signing
+        self.require_separate_payment_approval = require_separate_payment_approval
         self.clock = clock
         self.wallets = WalletStore(database)
 
@@ -709,14 +711,19 @@ class WalletEconomyStore:
                 ).fetchone()
             )
 
-    def list_orders(self, subject_id: str, *, limit: int = 100) -> list[PaymentOrderRecord]:
+    def list_orders(
+        self, subject_id: str, *, limit: int = 100, awaiting_confirmation_only: bool = False
+    ) -> list[PaymentOrderRecord]:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("invalid order limit")
+        if type(awaiting_confirmation_only) is not bool:
+            raise ValueError("invalid order status filter")
+        query = "SELECT * FROM wallet_payment_orders WHERE subject_id=?"
+        if awaiting_confirmation_only:
+            query += " AND status='awaiting_confirmation'"
+        query += " ORDER BY created_at DESC,order_id DESC LIMIT ?"
         with self.database.connection() as c:
-            rows = c.execute(
-                "SELECT * FROM wallet_payment_orders WHERE subject_id=? ORDER BY created_at DESC,order_id DESC LIMIT ?",
-                (subject_id, limit),
-            ).fetchall()
+            rows = c.execute(query, (subject_id, limit)).fetchall()
         return [self._order_from_row(r) for r in rows]
 
     def list_audit_history(self, subject_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -768,6 +775,8 @@ class WalletEconomyStore:
 
     def confirm_order(self, order_id: str, subject_id: str, *, actor: str) -> PaymentOrderRecord:
         actor = self._operator(actor)
+        if self.require_separate_payment_approval and actor != "web-wallet-payment-approver":
+            raise PermissionError("separate wallet payment approval is required")
         with self.database.transaction() as c:
             row = self._order_row(c, order_id, subject_id)
             if row["status"] != "awaiting_confirmation":
@@ -1195,6 +1204,10 @@ class WalletEconomyStore:
             )
         elif not self._policy_allows(c, row, policy):
             self._transition_order(c, row, "rejected", "system", "payment policy denied")
+        elif self.require_separate_payment_approval:
+            self._transition_order(
+                c, row, "awaiting_confirmation", "system", "separate payment approval required"
+            )
         else:
             self._reserve_order(c, row, "system")
 
@@ -1261,7 +1274,6 @@ class WalletEconomyStore:
             allowed = strict_json_loads(policy["allowed_recipient_addresses_json"])
             if row["recipient_address"] not in allowed:
                 return False
-        enforce_period_counts = row["payment_mode"] != "automatic"
         now = _parse_time(self.clock())
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
@@ -1307,25 +1319,13 @@ class WalletEconomyStore:
             if period >= _parse_time(month_start):
                 month_count += 1
                 month_total += value
-        if (
-            enforce_period_counts
-            and int(policy["daily_order_limit"])
-            and day_count >= int(policy["daily_order_limit"])
-        ):
+        if int(policy["daily_order_limit"]) and day_count >= int(policy["daily_order_limit"]):
             return False
-        if (
-            enforce_period_counts
-            and int(policy["monthly_order_limit"])
-            and month_count >= int(policy["monthly_order_limit"])
-        ):
+        if int(policy["monthly_order_limit"]) and month_count >= int(policy["monthly_order_limit"]):
             return False
         if daily_limit and day_total + amount > daily_limit:
             return False
-        if (
-            row["payment_mode"] != "automatic"
-            and int(policy["monthly_limit"])
-            and month_total + amount > int(policy["monthly_limit"])
-        ):
+        if int(policy["monthly_limit"]) and month_total + amount > int(policy["monthly_limit"]):
             return False
         source = self._spending_address(c, row["subject_id"], row["network_id"])
         # Every reservable order must already have exactly one active spending
@@ -1341,8 +1341,7 @@ class WalletEconomyStore:
                 "ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1",
                 (row["subject_id"], row["network_id"], row["asset_id"], source["address_id"]),
             ).fetchone()
-        automatic = row["payment_mode"] == "automatic"
-        if not automatic and int(policy["anomaly_block"]):
+        if int(policy["anomaly_block"]):
             if source is None:
                 return False
             previous = c.execute(
@@ -1360,14 +1359,10 @@ class WalletEconomyStore:
             # public observation health projection classifies them as
             # attention; payment authorization must fail closed as well.
             return False
-        if (
-            not automatic
-            and policy["max_observation_age_seconds"] > 0
-            and (
-                latest_balance is None
-                or (now - _parse_time(latest_balance["observed_at"])).total_seconds()
-                > int(policy["max_observation_age_seconds"])
-            )
+        if policy["max_observation_age_seconds"] > 0 and (
+            latest_balance is None
+            or (now - _parse_time(latest_balance["observed_at"])).total_seconds()
+            > int(policy["max_observation_age_seconds"])
         ):
             return False
         # A fresh balance observation is authoritative for this spending
@@ -1390,10 +1385,10 @@ class WalletEconomyStore:
                     ),
                 )
             )
-            minimum_reserve = 0 if automatic else int(policy["min_balance"])
+            minimum_reserve = int(policy["min_balance"])
             if available < amount + minimum_reserve:
                 return False
-        elif not automatic and int(policy["min_balance"]) > 0:
+        elif int(policy["min_balance"]) > 0:
             # Without an observation, an explicit reserve requirement cannot
             # be proven.  Preserve the legacy read-only behavior only when no
             # minimum balance was requested.

@@ -579,6 +579,7 @@ class NoyraHTTPServer:
             production=settings.profile == "production",
             protected_signing=wallet_signer_requires_evidence(wallet_signer),
             testnet_signing=wallet_signer_is_testnet(wallet_signer),
+            require_separate_payment_approval=settings.wallet_require_separate_payment_approval,
         )
         self.wallet_acquisitions = WalletBalanceAcquisitionLedger(kernel.database)
         self.wallet_acquisition_runner = WalletBalanceAcquisitionRunner(self.wallet_acquisitions)

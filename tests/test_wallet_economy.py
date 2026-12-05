@@ -175,6 +175,7 @@ def test_automatic_policy_reserves_and_releases_once(tmp_path: Path) -> None:
             daily_limit="100",
             monthly_limit="200",
             automatic_max_amount="20",
+            anomaly_block=False,
         ),
         expected_version=1,
         actor="operator",
@@ -202,8 +203,101 @@ def test_automatic_policy_reserves_and_releases_once(tmp_path: Path) -> None:
     assert economy.verify_integrity(subject_id)["wallet_ledger_entries"] == 4
 
 
-def test_automatic_policy_uses_only_daily_and_per_order_amount_limits(
+@pytest.mark.parametrize(
+    ("policy", "snapshots", "expected_statuses"),
+    [
+        (
+            PaymentPolicyInput(
+                mode="automatic",
+                per_order_limit="20",
+                daily_limit="100",
+                monthly_limit="15",
+                anomaly_block=False,
+            ),
+            (),
+            ("rejected", "reserved"),
+        ),
+        (
+            PaymentPolicyInput(
+                mode="automatic",
+                per_order_limit="20",
+                daily_limit="100",
+                daily_order_limit=1,
+                anomaly_block=False,
+            ),
+            (),
+            ("rejected", "reserved"),
+        ),
+        (
+            PaymentPolicyInput(
+                mode="automatic",
+                per_order_limit="20",
+                daily_limit="100",
+                monthly_order_limit=1,
+                anomaly_block=False,
+            ),
+            (),
+            ("rejected", "reserved"),
+        ),
+        (
+            PaymentPolicyInput(
+                mode="automatic",
+                per_order_limit="20",
+                daily_limit="100",
+                min_balance="249",
+                anomaly_block=False,
+            ),
+            (("250", 0),),
+            ("rejected", "rejected"),
+        ),
+        (
+            PaymentPolicyInput(
+                mode="automatic",
+                per_order_limit="20",
+                daily_limit="100",
+                max_observation_age_seconds=1,
+                anomaly_block=False,
+            ),
+            (("250", 30),),
+            ("rejected", "rejected"),
+        ),
+        (
+            PaymentPolicyInput(
+                mode="automatic",
+                per_order_limit="20",
+                daily_limit="100",
+                max_observation_age_seconds=1,
+                anomaly_block=False,
+            ),
+            (),
+            ("rejected", "rejected"),
+        ),
+        (
+            PaymentPolicyInput(
+                mode="automatic",
+                per_order_limit="20",
+                daily_limit="100",
+                anomaly_block=True,
+            ),
+            (("100", 2), ("250", 0)),
+            ("rejected", "rejected"),
+        ),
+    ],
+    ids=(
+        "monthly-amount",
+        "daily-order-count",
+        "monthly-order-count",
+        "minimum-balance",
+        "stale-balance",
+        "missing-balance",
+        "balance-anomaly",
+    ),
+)
+def test_automatic_policy_enforces_configured_optional_controls(
     tmp_path: Path,
+    policy: PaymentPolicyInput,
+    snapshots: tuple[tuple[str, int], ...],
+    expected_statuses: tuple[str, str],
 ) -> None:
     database, subject_id, wallets, economy, network_id, asset_id = _fixture(tmp_path)
     address = wallets.register_address(
@@ -216,45 +310,21 @@ def test_automatic_policy_uses_only_daily_and_per_order_amount_limits(
         ),
         actor="operator",
     )
-    wallets.record_balance_snapshot(
-        subject_id,
-        WalletBalanceSnapshotInput(
-            asset_id=asset_id,
-            address_id=address.address_id,
-            balance="100",
-            observed_at=(datetime.now(UTC) - timedelta(seconds=40)).isoformat(),
-        ),
-        actor="operator",
-    )
-    wallets.record_balance_snapshot(
-        subject_id,
-        WalletBalanceSnapshotInput(
-            asset_id=asset_id,
-            address_id=address.address_id,
-            balance="250",
-            observed_at=(datetime.now(UTC) - timedelta(seconds=30)).isoformat(),
-        ),
-        actor="operator",
-    )
-    economy.update_policy(
-        subject_id,
-        PaymentPolicyInput(
-            mode="automatic",
-            per_order_limit="20",
-            daily_limit="100",
-            monthly_limit="20",
-            daily_order_limit=1,
-            monthly_order_limit=1,
-            min_balance="249",
-            max_observation_age_seconds=1,
-            anomaly_block=True,
-        ),
-        expected_version=1,
-        actor="operator",
-    )
+    for balance, age_seconds in snapshots:
+        wallets.record_balance_snapshot(
+            subject_id,
+            WalletBalanceSnapshotInput(
+                asset_id=asset_id,
+                address_id=address.address_id,
+                balance=balance,
+                observed_at=(datetime.now(UTC) - timedelta(seconds=age_seconds)).isoformat(),
+            ),
+            actor="operator",
+        )
+    economy.update_policy(subject_id, policy, expected_version=1, actor="operator")
     goal_id = _goal(database, subject_id)
     bounties = [
-        _bounty(economy, subject_id, network_id, asset_id, goal_id, key=f"daily-only-{index}")
+        _bounty(economy, subject_id, network_id, asset_id, goal_id, key=f"optional-cap-{index}")
         for index in (1, 2)
     ]
     for bounty in bounties:
@@ -267,7 +337,7 @@ def test_automatic_policy_uses_only_daily_and_per_order_amount_limits(
                 counterparty=f"human-{index}",
                 content="proof",
                 recipient_address=f"0x{index:040x}",
-                idempotency_key=f"daily-only-submission-{index}",
+                idempotency_key=f"optional-cap-submission-{index}",
                 consent_version=1,
             ),
         )
@@ -282,10 +352,7 @@ def test_automatic_policy_uses_only_daily_and_per_order_amount_limits(
             actor="operator",
         )
 
-    assert [order.status for order in economy.list_orders(subject_id)] == [
-        "reserved",
-        "reserved",
-    ]
+    assert tuple(order.status for order in economy.list_orders(subject_id)) == expected_statuses
 
 
 def test_automatic_payment_uses_explicit_caps_without_legacy_extra_cap(tmp_path: Path) -> None:
@@ -305,7 +372,7 @@ def test_automatic_payment_uses_explicit_caps_without_legacy_extra_cap(tmp_path:
         per_order_limit="20",
         daily_limit="100",
         automatic_max_amount="1",
-        min_balance="1000",
+        anomaly_block=False,
     )
     economy.update_policy(subject_id, policy, expected_version=1, actor="operator")
     bounty = _bounty(

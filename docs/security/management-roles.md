@@ -69,6 +69,29 @@ break-glass 只接受直接 Bearer 使用，不能交换成浏览器会话；拒
 运营者仍可查看能力清单和升级版本、状态。运营和 break-glass 的撤销入口继续可用，
 撤销请求需填写理由。专用凭据的权限仅包含表中的单项操作。旧 `/api/` 别名应用同一规则。
 
+## 付款策略分权
+
+现有配置默认保持原 operator/admin/break-glass 行为。启用
+`NOYRA_WALLET_POLICY_REQUIRE_SEPARATE_TOKEN=true` 时，必须同时配置
+`NOYRA_WALLET_POLICY_TOKEN_FILE` 或 `NOYRA_WALLET_POLICY_TOKEN_CREDENTIAL`。
+该 token 与其他角色 token 必须互异；生产从受保护文件或 systemd credential 加载。
+专用角色可读写付款策略和自动付款设置、解除紧急暂停；operator 仍可读取并紧急暂停，
+但不能修改策略或解除暂停。专用 token 不能创建管理会话、导出、查看一般运营数据或执行付款。
+策略更新审计按真实 bearer 角色记录 `web-wallet-policy`。
+
+## 奖励/悬赏逐笔付款批准
+
+启用 `NOYRA_WALLET_REQUIRE_SEPARATE_PAYMENT_APPROVAL=true` 时，必须配置独立的
+`NOYRA_WALLET_PAYMENT_APPROVER_TOKEN_FILE` 或
+`NOYRA_WALLET_PAYMENT_APPROVER_TOKEN_CREDENTIAL`。它只可读取待确认付款队列并逐笔确认，
+不能读取普通管理/账本/导出数据，不能接受奖励、执行订单或签名。业务审核仍由 operator 完成；
+单独批准只对通过当前付款策略的奖励/悬赏订单预留资金。确认事务会再次检查紧急暂停和当前
+付款限额，版本冲突或重复确认不会再次预留。审计记录 `web-wallet-payment-approver`，不包含 token。
+
+启用之前已预留的订单继续按原有付款状态及当前 signer/执行检查处理；配置开关不撤销交易，
+也不把未知回执当作失败。新启用后的自动奖励会进入 `awaiting_confirmation`，因此该模式
+不是无人值守自动付款；必须有人负责处理待确认队列。保持默认关闭即可维持原单人自动策略。
+
 ## 验证范围
 
 `tests/test_management_role_boundaries.py` 通过真实本机 HTTP 验证两个 API
