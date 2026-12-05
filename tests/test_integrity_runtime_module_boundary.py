@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import pickle
+from dataclasses import replace
+
+import pytest
 
 
 def test_integrity_runtime_controller_import_paths_preserve_class_identity() -> None:
@@ -122,3 +125,46 @@ def test_integrity_contract_types_remain_available_and_serializable() -> None:
     assert pickle.loads(pickle.dumps(facade_outcome())) == facade_outcome()
     assert integrity._IntegrityBudgetExceeded is integrity_contracts._IntegrityBudgetExceeded
     assert "IntegrityContext" in dir(integrity)
+
+
+def test_domain_check_legacy_import_and_pickle_paths() -> None:
+    from noyra.core import integrity, integrity_domain_checks
+
+    assert integrity._check_actions is integrity_domain_checks._check_actions
+    assert integrity._check_memory_embeddings is integrity_domain_checks._check_memory_embeddings
+    assert integrity._check_wallet is integrity_domain_checks._check_wallet
+    assert integrity._check_world is integrity_domain_checks._check_world
+    assert integrity._check_thought is integrity_domain_checks._check_thought
+    assert integrity._blank_subject_instance is integrity_domain_checks._blank_subject_instance
+
+    runner = integrity_domain_checks._check_thought
+    runner_pickle = pickle.dumps(runner, protocol=0)
+    legacy_pickle = runner_pickle.replace(
+        b"noyra.core.integrity_domain_checks\n", b"noyra.core.integrity\n"
+    )
+    assert legacy_pickle != runner_pickle
+    assert pickle.loads(legacy_pickle) is runner
+
+
+def test_inventory_binds_facade_runners_when_registry_is_constructed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from noyra.core import integrity, integrity_domain_checks, integrity_inventory
+    from noyra.core.integrity import IntegrityContext, IntegrityRegistry
+
+    assert integrity._default_checks is integrity_inventory._default_checks
+    assert integrity._DEEP_PROFILES is integrity_inventory._DEEP_PROFILES
+    assert integrity._STARTUP_PROFILES is integrity_inventory._STARTUP_PROFILES
+    baseline = IntegrityRegistry()
+    assert baseline.checks == integrity_inventory._default_checks()
+
+    def replacement(_context: IntegrityContext) -> object:
+        return None
+
+    monkeypatch.setattr(integrity, "_check_mind", replacement)
+    current = IntegrityRegistry()
+    original = next(spec for spec in baseline.checks if spec.check_id == "mind.state")
+    assert original.runner is integrity_domain_checks._check_mind
+    assert current.checks == tuple(
+        replace(spec, runner=replacement) if spec is original else spec for spec in baseline.checks
+    )

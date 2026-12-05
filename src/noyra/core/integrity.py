@@ -5,9 +5,11 @@ import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from . import integrity_archive as _integrity_archive
+from . import integrity_domain_checks as _integrity_domain_checks
+from . import integrity_inventory as _integrity_inventory
 from . import integrity_knowledge as _integrity_knowledge
 from . import integrity_provenance as _integrity_provenance
 from . import integrity_secrets as _integrity_secrets
@@ -99,7 +101,6 @@ from .types import (
     canonical_json,
     content_hash,
     strict_int,
-    utc_now,
 )
 
 _ADMIN_AUDIT_ACTIONS = _integrity_provenance._ADMIN_AUDIT_ACTIONS
@@ -144,6 +145,34 @@ _check_model_ledger = _integrity_model_checks._check_model_ledger
 _check_model_resources = _integrity_model_checks._check_model_resources
 _check_embedding_resources = _integrity_model_checks._check_embedding_resources
 _check_transport = _integrity_secrets._check_transport
+_check_actions = _integrity_domain_checks._check_actions
+_check_mind = _integrity_domain_checks._check_mind
+_check_memory_blocks = _integrity_domain_checks._check_memory_blocks
+_check_entities = _integrity_domain_checks._check_entities
+_check_memory_lifecycle = _integrity_domain_checks._check_memory_lifecycle
+_check_memory_embeddings = _integrity_domain_checks._check_memory_embeddings
+_check_sleep = _integrity_domain_checks._check_sleep
+_check_interaction = _integrity_domain_checks._check_interaction
+_check_capability = _integrity_domain_checks._check_capability
+_check_wallet = _integrity_domain_checks._check_wallet
+_check_world = _integrity_domain_checks._check_world
+_check_outcomes = _integrity_domain_checks._check_outcomes
+_blank_subject_instance = _integrity_domain_checks._blank_subject_instance
+_check_consciousness = _integrity_domain_checks._check_consciousness
+_check_action_deliberation = _integrity_domain_checks._check_action_deliberation
+_check_project_executions = _integrity_domain_checks._check_project_executions
+_check_goal_governance = _integrity_domain_checks._check_goal_governance
+_check_metacognition = _integrity_domain_checks._check_metacognition
+_check_motivation = _integrity_domain_checks._check_motivation
+_check_autonomous_projects = _integrity_domain_checks._check_autonomous_projects
+_check_research = _integrity_domain_checks._check_research
+_check_self_model = _integrity_domain_checks._check_self_model
+_check_self_modification = _integrity_domain_checks._check_self_modification
+_check_thought = _integrity_domain_checks._check_thought
+_STARTUP_PROFILES = _integrity_inventory._STARTUP_PROFILES
+_DEEP_PROFILES = _integrity_inventory._DEEP_PROFILES
+_default_checks = _integrity_inventory._default_checks
+
 if TYPE_CHECKING:
     from .integrity_registry import IntegrityRegistry as IntegrityRegistry
     from .integrity_runtime import IntegrityRuntimeController as IntegrityRuntimeController
@@ -247,168 +276,6 @@ def _report_status(results: Sequence[IntegrityCheckResult]) -> IntegrityStatus:
     return "ok"
 
 
-_STARTUP_PROFILES: frozenset[IntegrityProfile] = frozenset(
-    {"startup_light", "periodic_deep", "manual"}
-)
-_DEEP_PROFILES: frozenset[IntegrityProfile] = frozenset({"periodic_deep", "manual"})
-
-
-def _default_checks() -> tuple[IntegrityCheckSpec, ...]:
-    return (
-        IntegrityCheckSpec(
-            "core.schema_contract",
-            1,
-            "core",
-            _STARTUP_PROFILES,
-            _check_schema_contract,
-            "light",
-        ),
-        IntegrityCheckSpec(
-            "core.sqlite_quick_check", 1, "core", _STARTUP_PROFILES, _check_sqlite, "light"
-        ),
-        IntegrityCheckSpec(
-            "core.foreign_keys", 1, "core", _STARTUP_PROFILES, _check_foreign_keys, "light"
-        ),
-        IntegrityCheckSpec(
-            "core.identity_continuity",
-            2,
-            "core",
-            _STARTUP_PROFILES,
-            _check_identity_continuity,
-            "light",
-        ),
-        IntegrityCheckSpec(
-            "core.event_chain_tail",
-            1,
-            "core",
-            _STARTUP_PROFILES,
-            _check_event_chain_tail,
-            "light",
-        ),
-        IntegrityCheckSpec("core.event_payloads", 1, "core", _DEEP_PROFILES, _check_event_payloads),
-        IntegrityCheckSpec("core.event_chain", 1, "core", _DEEP_PROFILES, _check_event_chain),
-        IntegrityCheckSpec(
-            "core.snapshot_archives", 1, "core", _DEEP_PROFILES, _check_snapshot_archives
-        ),
-        IntegrityCheckSpec(
-            "core.archive_dead_letter", 2, "core", _DEEP_PROFILES, _check_archive_dead_letter
-        ),
-        IntegrityCheckSpec(
-            "core.event_causal_order", 1, "core", _DEEP_PROFILES, _check_causal_order
-        ),
-        IntegrityCheckSpec(
-            "core.storage_boundary", 1, "core", _DEEP_PROFILES, _check_storage_boundary
-        ),
-        IntegrityCheckSpec(
-            "core.evidence_counts", 1, "core", _DEEP_PROFILES, _check_evidence_counts
-        ),
-        IntegrityCheckSpec("core.actions", 1, "core", _DEEP_PROFILES, _check_actions),
-        IntegrityCheckSpec(
-            "operations.provider_health",
-            1,
-            "operations",
-            _DEEP_PROFILES,
-            _check_provider_health,
-        ),
-        IntegrityCheckSpec(
-            "operations.retention",
-            3,
-            "operations",
-            _DEEP_PROFILES,
-            _check_retention_runs,
-        ),
-        IntegrityCheckSpec("mind.state", 2, "mind", _DEEP_PROFILES, _check_mind),
-        IntegrityCheckSpec("mind.memory_blocks", 1, "mind", _DEEP_PROFILES, _check_memory_blocks),
-        IntegrityCheckSpec("mind.entities", 1, "mind", _DEEP_PROFILES, _check_entities),
-        IntegrityCheckSpec(
-            "mind.memory_lifecycle", 1, "mind", _DEEP_PROFILES, _check_memory_lifecycle
-        ),
-        IntegrityCheckSpec(
-            "mind.memory_embeddings", 1, "mind", _DEEP_PROFILES, _check_memory_embeddings
-        ),
-        IntegrityCheckSpec("sleep.state", 1, "sleep", _DEEP_PROFILES, _check_sleep),
-        IntegrityCheckSpec(
-            "interaction.state", 2, "interaction", _DEEP_PROFILES, _check_interaction
-        ),
-        IntegrityCheckSpec(
-            "interaction.transport", 1, "interaction", _DEEP_PROFILES, _check_transport
-        ),
-        IntegrityCheckSpec("capability.state", 1, "capability", _DEEP_PROFILES, _check_capability),
-        IntegrityCheckSpec("wallet.state", 1, "wallet", _DEEP_PROFILES, _check_wallet),
-        IntegrityCheckSpec("world.state", 2, "world", _DEEP_PROFILES, _check_world),
-        IntegrityCheckSpec("learning.outcomes", 1, "learning", _DEEP_PROFILES, _check_outcomes),
-        IntegrityCheckSpec(
-            "cognition.consciousness",
-            1,
-            "cognition",
-            _DEEP_PROFILES,
-            _check_consciousness,
-        ),
-        IntegrityCheckSpec(
-            "cognition.action_deliberation",
-            1,
-            "cognition",
-            _DEEP_PROFILES,
-            _check_action_deliberation,
-        ),
-        IntegrityCheckSpec(
-            "cognition.project_executions",
-            1,
-            "cognition",
-            _DEEP_PROFILES,
-            _check_project_executions,
-        ),
-        IntegrityCheckSpec(
-            "cognition.goal_governance",
-            1,
-            "cognition",
-            _DEEP_PROFILES,
-            _check_goal_governance,
-        ),
-        IntegrityCheckSpec(
-            "cognition.metacognition",
-            1,
-            "cognition",
-            _DEEP_PROFILES,
-            _check_metacognition,
-        ),
-        IntegrityCheckSpec(
-            "cognition.motivation", 1, "cognition", _DEEP_PROFILES, _check_motivation
-        ),
-        IntegrityCheckSpec(
-            "cognition.autonomous_projects",
-            1,
-            "cognition",
-            _DEEP_PROFILES,
-            _check_autonomous_projects,
-        ),
-        IntegrityCheckSpec("cognition.research", 1, "cognition", _DEEP_PROFILES, _check_research),
-        IntegrityCheckSpec(
-            "cognition.self_model", 1, "cognition", _DEEP_PROFILES, _check_self_model
-        ),
-        IntegrityCheckSpec(
-            "cognition.self_modification",
-            1,
-            "cognition",
-            _DEEP_PROFILES,
-            _check_self_modification,
-        ),
-        IntegrityCheckSpec("cognition.thought", 2, "cognition", _DEEP_PROFILES, _check_thought),
-        IntegrityCheckSpec("model.ledger", 1, "model", _DEEP_PROFILES, _check_model_ledger),
-        IntegrityCheckSpec("model.resources", 1, "model", _DEEP_PROFILES, _check_model_resources),
-        IntegrityCheckSpec(
-            "model.embedding_resources",
-            1,
-            "model",
-            _DEEP_PROFILES,
-            _check_embedding_resources,
-        ),
-        IntegrityCheckSpec(
-            "knowledge.common", 2, "knowledge", _DEEP_PROFILES, _check_common_knowledge
-        ),
-    )
-
-
 def _required_row(cursor: _BudgetedCursor) -> Any:
     row = cursor.fetchone()
     if row is None:
@@ -427,63 +294,6 @@ def _verify_core_provenance(context: IntegrityContext) -> Mapping[str, int]:
     # Keep this facade lookup dynamic: existing audit tests and integrations may
     # replace the action allowlist to prove unexpected records fail closed.
     return _verify_core_provenance_impl(context, core_audit_actions=_CORE_AUDIT_ACTIONS)
-
-
-def _check_actions(context: IntegrityContext) -> object:
-    from .actions import ActionLedger
-
-    details = ActionLedger(context.database).verify_integrity(context.subject_id)
-    return {**details, **_verify_core_provenance(context)}
-
-
-def _check_mind(context: IntegrityContext) -> object:
-    from noyra.mind.engine import MindEngine
-
-    return MindEngine(context.database).verify_integrity(context.subject_id)
-
-
-def _check_memory_blocks(context: IntegrityContext) -> object:
-    from noyra.mind.blocks import MemoryBlockStore
-
-    return MemoryBlockStore(context.database).verify_integrity(context.subject_id)
-
-
-def _check_entities(context: IntegrityContext) -> object:
-    from noyra.mind.entities import EntityStore
-
-    return EntityStore(context.database).verify_integrity(context.subject_id)
-
-
-def _check_memory_lifecycle(context: IntegrityContext) -> object:
-    from noyra.cognition.memory_rounds import MemoryIntegrationRounds
-    from noyra.mind.memory import MemoryStore
-
-    rounds = MemoryIntegrationRounds(context.database, context.subject_id)
-    with context.database.read_transaction() as connection:
-        rounds.verify_connection(connection)
-    return MemoryStore(context.database).verify_lifecycle_integrity(context.subject_id)
-
-
-def _check_memory_embeddings(context: IntegrityContext) -> object:
-    from noyra.mind.retrieval import MemoryEmbeddingIndex
-
-    index = object.__new__(MemoryEmbeddingIndex)
-    index.database = context.database
-    index.provider = cast(Any, None)
-    index.clock = utc_now
-    return index.verify_integrity(context.subject_id)
-
-
-def _check_sleep(context: IntegrityContext) -> object:
-    from noyra.sleep.integrity import SleepIntegrity
-
-    return SleepIntegrity(context.database).verify(context.subject_id)
-
-
-def _check_interaction(context: IntegrityContext) -> object:
-    from noyra.interaction.integrity import InteractionIntegrity
-
-    return InteractionIntegrity(context.database).verify(context.subject_id)
 
 
 def _read_bounded_file(
@@ -512,121 +322,6 @@ def _read_bounded_file(
         raise _IntegrityBudgetExceeded("value_byte_limit")
     context.budget.consume_bytes(len(raw))
     return raw
-
-
-def _check_capability(context: IntegrityContext) -> object:
-    from noyra.capability.integrity import CapabilityIntegrity
-
-    return CapabilityIntegrity(context.database).verify(context.subject_id)
-
-
-def _check_wallet(context: IntegrityContext) -> object:
-    from noyra.wallet import (
-        WalletEconomyStore,
-        WalletPaymentExecutionEngine,
-        WalletRewardWorkflow,
-        WalletStore,
-    )
-
-    details = WalletStore(context.database).verify_integrity(context.subject_id)
-    details.update(WalletEconomyStore(context.database).verify_integrity(context.subject_id))
-    details.update(
-        WalletPaymentExecutionEngine.verify_database_integrity(context.database, context.subject_id)
-    )
-    details.update(WalletRewardWorkflow(context.database).verify_integrity(context.subject_id))
-    return details
-
-
-def _check_world(context: IntegrityContext) -> object:
-    from noyra.world.integrity import WorldIntegrity
-
-    return WorldIntegrity(
-        context.database,
-        observation_archive_root=context.layout.subject / "cold",
-        archive_max_object_bytes=context.limits.max_value_bytes,
-        archive_max_total_bytes=context.limits.max_bytes_per_check,
-        archive_checkpoint=context.checkpoint,
-        archive_consume_bytes=context.budget.consume_bytes,
-    ).verify(context.subject_id)
-
-
-def _check_outcomes(context: IntegrityContext) -> object:
-    from noyra.learning.outcomes import OutcomeEvaluator
-
-    return OutcomeEvaluator(context.database, context.subject_id).verify_integrity()
-
-
-def _blank_subject_instance(cls: type[Any], context: IntegrityContext) -> Any:
-    instance = object.__new__(cls)
-    instance.database = context.database
-    instance.subject_id = context.subject_id
-    return instance
-
-
-def _check_consciousness(context: IntegrityContext) -> object:
-    from noyra.cognition.consciousness import ConsciousnessFrameStore
-
-    return ConsciousnessFrameStore(context.database, context.subject_id).verify_integrity()
-
-
-def _check_action_deliberation(context: IntegrityContext) -> object:
-    from noyra.cognition.deliberation import ActionDeliberation
-
-    return _blank_subject_instance(ActionDeliberation, context).verify_integrity()
-
-
-def _check_project_executions(context: IntegrityContext) -> object:
-    from noyra.cognition.execution import ProjectExecutionLedger
-
-    return ProjectExecutionLedger(context.database, context.subject_id).verify_integrity()
-
-
-def _check_goal_governance(context: IntegrityContext) -> object:
-    from noyra.cognition.governance import GoalGovernance
-
-    return _blank_subject_instance(GoalGovernance, context).verify_integrity()
-
-
-def _check_metacognition(context: IntegrityContext) -> object:
-    from noyra.cognition.metacognition import MetacognitiveControl
-
-    return _blank_subject_instance(MetacognitiveControl, context).verify_integrity()
-
-
-def _check_motivation(context: IntegrityContext) -> object:
-    from noyra.cognition.motivation import MotivationDevelopment
-
-    return _blank_subject_instance(MotivationDevelopment, context).verify_integrity()
-
-
-def _check_autonomous_projects(context: IntegrityContext) -> object:
-    from noyra.cognition.projects import AutonomousProjectManager
-
-    return _blank_subject_instance(AutonomousProjectManager, context).verify_integrity()
-
-
-def _check_research(context: IntegrityContext) -> object:
-    from noyra.cognition.research import AutonomousResearch
-
-    return _blank_subject_instance(AutonomousResearch, context).verify_integrity()
-
-
-def _check_self_model(context: IntegrityContext) -> object:
-    from noyra.cognition.self_model import OperationalSelfModel
-
-    return _blank_subject_instance(OperationalSelfModel, context).verify_integrity()
-
-
-def _check_self_modification(context: IntegrityContext) -> object:
-    from noyra.cognition.self_modification import ControlledSelfModification
-
-    return _blank_subject_instance(ControlledSelfModification, context).verify_integrity()
-
-
-def _check_thought(context: IntegrityContext) -> object:
-    from noyra.cognition.thought import IntrinsicThought
-
-    return _blank_subject_instance(IntrinsicThought, context).verify_integrity()
 
 
 _integrity_core_checks = importlib.import_module(".integrity_core_checks", __package__)
