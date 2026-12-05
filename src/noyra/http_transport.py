@@ -49,6 +49,7 @@ from noyra.http_routes.auth import _ascii_token_equal as _ascii_token_equal
 from noyra.http_routes.auth import (
     _verify_trusted_proxy_principal as _verify_trusted_proxy_principal,
 )
+from noyra.http_routes.auth import _verify_trusted_proxy_principal_request_bound
 from noyra.interaction import (
     ADAPTERS,
     REPLAY_WINDOW_SECONDS,
@@ -279,6 +280,7 @@ def handler_type(
             # Route admission and dispatch must never include a query
             # string. Keep original target for webhook query signatures.
             self._request_target = self.path
+            self._request_body_sha256: str | None = None
             request_path = urlsplit(self.path).path
             if request_path == "/admin/session":
                 self._create_admin_session()
@@ -733,9 +735,52 @@ def handler_type(
             return session.actor, binding, None
 
         def _trusted_reviewer_principal(self) -> str | None:
-            principal = self.headers.get("X-Noyra-Authenticated-Principal", "").strip()
+            if owner.settings.migration_require_request_bound_principal:
+                header_names = (
+                    "X-Noyra-Authenticated-Principal",
+                    "X-Noyra-Principal-Timestamp",
+                    "X-Noyra-Principal-Signature",
+                    "X-Noyra-Principal-Version",
+                    "X-Noyra-Principal-Nonce",
+                    "X-Noyra-Principal-Body-SHA256",
+                )
+                if any(len(self.headers.get_all(name, [])) != 1 for name in header_names):
+                    return None
+                principal, timestamp, signature, version, nonce, body_sha256 = (
+                    self.headers[name] for name in header_names
+                )
+                assertion = _verify_trusted_proxy_principal_request_bound(
+                    principal,
+                    timestamp,
+                    signature,
+                    self.client_address[0],
+                    protocol_version=version,
+                    nonce=nonce,
+                    body_sha256=body_sha256,
+                    trusted_proxy_cidrs=owner.settings.trusted_proxy_cidrs,
+                    hmac_key=owner.settings.migration_proxy_principal_hmac_key,
+                    method=self.command,
+                    # The HTTP parser can normalize a leading double slash in self.path.
+                    request_target=self.requestline.split(maxsplit=2)[1],
+                    actual_body_sha256=self._request_body_sha256,
+                )
+                if assertion is None:
+                    return None
+                from noyra.migration.approval_evidence import consume_proxy_principal_assertion
+
+                consume_proxy_principal_assertion(
+                    owner.kernel.database,
+                    owner.kernel.subject_id,
+                    nonce_digest=assertion.nonce_digest,
+                    principal_digest=hashlib.sha256(
+                        assertion.principal.encode("utf-8")
+                    ).hexdigest(),
+                    request_digest=assertion.request_digest,
+                    timestamp=assertion.timestamp,
+                )
+                return assertion.principal
             return _verify_trusted_proxy_principal(
-                principal,
+                self.headers.get("X-Noyra-Authenticated-Principal", "").strip(),
                 self.headers.get("X-Noyra-Principal-Timestamp", ""),
                 self.headers.get("X-Noyra-Principal-Signature", ""),
                 self.client_address[0],
@@ -889,7 +934,7 @@ def handler_type(
         def _cancel_export_job(self) -> None:
             return exports.cancel_export_job(self, owner)
 
-        def _request_json(self) -> dict[str, Any] | None:
+        def _request_json(self, *, bind_body_digest: bool = False) -> dict[str, Any] | None:
             raw_length = self.headers.get("Content-Length", "")
             if not raw_length.isascii() or not raw_length.isdigit():
                 self.close_connection = True
@@ -905,6 +950,8 @@ def handler_type(
                 if len(body) != length:
                     self.close_connection = True
                     raise ValueError("incomplete request body")
+                if bind_body_digest:
+                    self._request_body_sha256 = hashlib.sha256(body).hexdigest()
                 payload = strict_json_loads(body)
             except (UnicodeDecodeError, ValueError):
                 self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})

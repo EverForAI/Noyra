@@ -58,6 +58,9 @@ server {
         proxy_set_header X-Noyra-Authenticated-Principal "";
         proxy_set_header X-Noyra-Principal-Timestamp "";
         proxy_set_header X-Noyra-Principal-Signature "";
+        proxy_set_header X-Noyra-Principal-Version "";
+        proxy_set_header X-Noyra-Principal-Nonce "";
+        proxy_set_header X-Noyra-Principal-Body-SHA256 "";
         proxy_read_timeout 120s;
     }
 }

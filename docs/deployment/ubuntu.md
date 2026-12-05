@@ -165,6 +165,59 @@ middleware signed the assertion and that two approval subjects differ. It does
 not prove two natural persons if the identity provider lets one person create
 or control multiple accounts.
 
+Protocol v1 remains available for compatibility unless
+`NOYRA_MIGRATION_REQUIRE_REQUEST_BOUND_PRINCIPAL=true` is enabled. To upgrade
+without interrupting approvals, test the v2 proxy and runtime together in staging.
+Keep the production proxy on v1 while the flag is false. Pause approvals for the
+cutover and switch both the proxy to v2 and the runtime flag to true before
+resuming. When enabled, v2 is required for every HTTP approval, including manual
+approvals and retries that return an existing task. Existing verified independent
+reviews retain their original provenance and still count in dual review.
+
+The v2 proxy must discard incoming `X-Noyra-Authenticated-Principal` and
+`X-Noyra-Principal-*` headers before authenticating the user. Use a distinct HMAC
+key for each Noyra deployment. Forward the exact bounded request body, compute
+its lowercase SHA-256, and issue an unpredictable URL-safe nonce of at least
+128 bits for each approval attempt. On retry, retain the business idempotency
+key and obtain a fresh assertion, even after a business-level rejection.
+
+Add these headers to the authenticated approval request:
+
+```text
+X-Noyra-Principal-Version: 2
+X-Noyra-Authenticated-Principal: <principal>
+X-Noyra-Principal-Timestamp: <current-unix-seconds>
+X-Noyra-Principal-Nonce: <fresh-url-safe-random-value>
+X-Noyra-Principal-Body-SHA256: <lowercase-sha256-of-exact-body-bytes>
+X-Noyra-Principal-Signature: <lowercase-hex-hmac-sha256>
+```
+
+The v2 HMAC key signs this UTF-8 message, with fields separated by single newline
+bytes and no final newline:
+
+```text
+noyra-authenticated-principal/v2
+<principal>
+<timestamp>
+<METHOD>
+<exact-request-target-path-and-query>
+<body-sha256>
+<nonce>
+```
+
+The request target is the exact HTTP path and query received by Noyra before its
+`/api/v1` route alias normalization; the body digest is over the exact raw bytes
+forwarded to Noyra, not re-serialized JSON. The HMAC covers the authenticated
+principal, timestamp, method, target and body digest. Noyra accepts requests only
+from configured trusted proxy addresses and within 60 seconds, then durably
+consumes the nonce once. Replays receive a conflict and cannot add another review.
+Only digests of the nonce, principal and signed request are retained in the
+append-only migration audit; the raw nonce, account name and request body are not
+copied to that assertion-consumption record. V2 is an identity assertion, not a
+replacement for the existing operator Bearer/session authorization. The stock
+Nginx and Caddy examples only strip these headers; they do not implement identity
+verification or v2 signing.
+
 Public submissions always enter moderation first. The default limit is 10 posts per client bucket
 per hour, with independent CAPTCHA issuance, global issuance, pending-queue, content-byte, row-count,
 and free-disk backstops. Configure the exposed limits in `/admin` under Runtime Guardrails; the

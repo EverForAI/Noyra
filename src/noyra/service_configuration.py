@@ -120,6 +120,7 @@ class ServiceSettings(BaseModel):
         ),
     )
     migration_proxy_principal_hmac_key: SecretStr | None = None
+    migration_require_request_bound_principal: bool = False
 
     @field_validator("trusted_proxy_cidrs", mode="before")
     @classmethod
@@ -295,6 +296,13 @@ class ServiceSettings(BaseModel):
             )
         if self.integrity_max_value_bytes > self.integrity_max_bytes_per_check:
             raise ValueError("integrity max value bytes cannot exceed the per-check byte budget")
+        if (
+            self.migration_require_request_bound_principal
+            and not self.migration_require_independent_review
+        ):
+            raise ValueError(
+                "request-bound migration principal assertions require independent review mode"
+            )
         if self.migration_require_independent_review and (
             self.migration_proxy_principal_hmac_key is None
         ):
@@ -683,6 +691,9 @@ class ServiceSettings(BaseModel):
             ),
             migration_require_independent_review=cls._environment_flag(
                 "NOYRA_MIGRATION_REQUIRE_INDEPENDENT_REVIEW", "false"
+            ),
+            migration_require_request_bound_principal=cls._environment_flag(
+                "NOYRA_MIGRATION_REQUIRE_REQUEST_BOUND_PRINCIPAL", "false"
             ),
             migration_proxy_principal_hmac_key=(
                 SecretStr(migration_proxy_principal_hmac_key)

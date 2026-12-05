@@ -63,11 +63,16 @@ bearer 和该凭据创建的 cookie 会话共享同一绑定，多开浏览器�
 - `NOYRA_MIGRATION_PROXY_PRINCIPAL_HMAC_KEY_FILE` 或
   `NOYRA_MIGRATION_PROXY_PRINCIPAL_HMAC_KEY_CREDENTIAL`：私有签名密钥来源，至少 32 字节。
 - `NOYRA_MIGRATION_REQUIRE_INDEPENDENT_REVIEW=true`：启用服务器的独立账户模式。
+- `NOYRA_MIGRATION_REQUIRE_REQUEST_BOUND_PRINCIPAL=true`：可选协议 v2；要求启用上面的独立复核，并只接受绑定原始请求目标、方法、原始 body 摘要、时效和一次性 nonce 的 HMAC principal assertion。
 
 配置缺少密钥或可信代理时，服务启动会明确拒绝。配置通过只证明参数齐备；
 上线前仍应验证可信代理签名、同一账户多会话只计一次、两个账户能够分别完成复核。
-密钥、原始账户名和签名不在管理台策略响应中返回。单人自核验保留原有流程；
-不需要独立账户基础设施的部署保持该开关默认关闭即可。
+协议 v2 启用前，应先更新代理使其能签发 v2，再设置 `NOYRA_MIGRATION_REQUIRE_REQUEST_BOUND_PRINCIPAL=true`；
+该开关关闭时继续接受现有 v1 协议以支持分阶段升级。v2 每个有效签名 nonce 只能消费一次，
+重试保留业务幂等键，由代理签发新 nonce。服务将 nonce、principal 和请求摘要记录到
+追加式迁移审计，管理台策略响应中也不会返回密钥、原始账户名或签名。
+开启 v2 后，每次 HTTP 审批都要提供有效断言，包括单人自核验和已审批任务的重试。
+切换前已记录的独立复核保留原有来源和效力。保持开关默认关闭的部署沿用现有流程。
 
 ## 恢复执行环境
 
