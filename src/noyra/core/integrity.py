@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import importlib
-import sqlite3
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import integrity_archive as _integrity_archive
 from . import integrity_domain_checks as _integrity_domain_checks
+from . import integrity_execution as _integrity_execution
 from . import integrity_inventory as _integrity_inventory
 from . import integrity_knowledge as _integrity_knowledge
 from . import integrity_provenance as _integrity_provenance
@@ -96,12 +95,7 @@ from .integrity_contracts import (
 )
 from .integrity_evidence import atomic_json
 from .integrity_evidence import read_evidence as read_evidence
-from .storage import StorageLayout
-from .types import (
-    canonical_json,
-    content_hash,
-    strict_int,
-)
+from .types import strict_int
 
 _ADMIN_AUDIT_ACTIONS = _integrity_provenance._ADMIN_AUDIT_ACTIONS
 _CORE_AUDIT_ACTIONS = _integrity_provenance._CORE_AUDIT_ACTIONS
@@ -172,108 +166,15 @@ _check_thought = _integrity_domain_checks._check_thought
 _STARTUP_PROFILES = _integrity_inventory._STARTUP_PROFILES
 _DEEP_PROFILES = _integrity_inventory._DEEP_PROFILES
 _default_checks = _integrity_inventory._default_checks
+_run_isolated_registry_worker = _integrity_execution._run_isolated_registry_worker
+_sqlite_length_limit = _integrity_execution._sqlite_length_limit
+_mapping_detail = _integrity_execution._mapping_detail
+_bounded_details = _integrity_execution._bounded_details
+_report_status = _integrity_execution._report_status
 
 if TYPE_CHECKING:
     from .integrity_registry import IntegrityRegistry as IntegrityRegistry
     from .integrity_runtime import IntegrityRuntimeController as IntegrityRuntimeController
-
-
-def _run_isolated_registry_worker(
-    sender: Any,
-    database_path: str,
-    subject_id: str,
-    data_root: str,
-    profile: IntegrityProfile,
-    policy_mode: IntegrityPolicyMode,
-    deadline_seconds: float,
-    limits: IntegrityAuditLimits,
-    check_ids: tuple[str, ...] | None,
-    selection: Mapping[str, Any],
-) -> None:
-    try:
-        database = _ReadOnlyDatabase(database_path)
-        root = Path(data_root).resolve()
-        layout = StorageLayout(
-            root=root,
-            subject=root / "subject",
-            training_raw=root / "training_raw",
-            workspace=root / "workspace",
-            cache=root / "cache",
-            exports=root / "exports",
-        )
-
-        from .integrity_registry import IntegrityRegistry
-
-        def progress(kind: str, payload: object) -> None:
-            sender.send((kind, payload))
-
-        report = IntegrityRegistry().run(
-            database,
-            subject_id,
-            layout,
-            profile=profile,
-            policy_mode=policy_mode,
-            deadline_seconds=deadline_seconds,
-            limits=limits,
-            check_ids=check_ids,
-            selection=selection,
-            _progress=progress,
-        )
-        sender.send(("report", report))
-    except BaseException as error:
-        with suppress(OSError):
-            sender.send(("error", type(error).__name__))
-    finally:
-        sender.close()
-
-
-@contextmanager
-def _sqlite_length_limit(connection: sqlite3.Connection, maximum: int) -> Iterator[None]:
-    setlimit = getattr(connection, "setlimit", None)
-    if setlimit is None:
-        yield
-        return
-    previous = setlimit(sqlite3.SQLITE_LIMIT_LENGTH, maximum)
-    try:
-        yield
-    finally:
-        setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous)
-
-
-def _mapping_detail(value: object) -> Mapping[str, Any]:
-    if value is None:
-        return {}
-    if isinstance(value, Mapping):
-        return {str(key): item for key, item in value.items()}
-    if isinstance(value, (str, int, float, bool)):
-        return {"value": value}
-    if isinstance(value, (tuple, list)):
-        return {"items": list(value)}
-    return {"value_type": type(value).__name__}
-
-
-def _bounded_details(details: Mapping[str, Any], maximum: int) -> Mapping[str, Any]:
-    try:
-        payload = canonical_json(dict(details)).encode("utf-8")
-    except (TypeError, ValueError):
-        return {"detail_status": "unserializable"}
-    if len(payload) <= maximum:
-        return dict(details)
-    return {
-        "detail_status": "truncated",
-        "original_bytes": len(payload),
-        "detail_hash": content_hash(dict(details)),
-    }
-
-
-def _report_status(results: Sequence[IntegrityCheckResult]) -> IntegrityStatus:
-    if any(result.severity == "p0" for result in results):
-        return "corrupt"
-    if any(result.status == "incomplete" for result in results):
-        return "incomplete"
-    if any(result.severity == "p1" for result in results):
-        return "degraded"
-    return "ok"
 
 
 def _required_row(cursor: _BudgetedCursor) -> Any:

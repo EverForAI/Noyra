@@ -168,3 +168,18 @@ def test_inventory_binds_facade_runners_when_registry_is_constructed(
     assert current.checks == tuple(
         replace(spec, runner=replacement) if spec is original else spec for spec in baseline.checks
     )
+
+
+def test_integrity_worker_import_and_pickle_paths() -> None:
+    from noyra.core import integrity, integrity_execution
+
+    worker = integrity_execution._run_isolated_registry_worker
+    assert integrity._run_isolated_registry_worker is worker
+    assert integrity._sqlite_length_limit is integrity_execution._sqlite_length_limit
+    assert integrity._mapping_detail is integrity_execution._mapping_detail
+    assert integrity._bounded_details is integrity_execution._bounded_details
+    assert integrity._report_status is integrity_execution._report_status
+
+    assert pickle.loads(pickle.dumps(worker)) is worker
+    legacy_reference = b"cnoyra.core.integrity\n_run_isolated_registry_worker\n."
+    assert pickle.loads(legacy_reference) is worker

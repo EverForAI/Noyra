@@ -812,6 +812,34 @@ def test_checker_overrun_is_reclassified_after_the_runner_returns(tmp_path: Path
         kernel.close()
 
 
+def test_isolated_registry_spawn_returns_selected_report(tmp_path: Path) -> None:
+    subject_id = "Noyra-p102-process-success"
+    kernel = _active_kernel(tmp_path, subject_id)
+    try:
+        check_ids = ("core.sqlite_quick_check", "core.identity_continuity")
+        report = IntegrityRegistry().run_isolated(
+            kernel.database,
+            subject_id,
+            tmp_path,
+            profile="startup_light",
+            policy_mode="alert",
+            deadline_seconds=30,
+            check_ids=check_ids,
+            selection={"check_ids": list(check_ids), "trigger": "test"},
+        )
+
+        _assert_report_schema(report, subject_id=subject_id, profile="startup_light")
+        assert report.status == "ok"
+        assert report.selection == {"check_ids": list(check_ids), "trigger": "test"}
+        assert tuple(result.id for result in report.checks) == check_ids
+        assert all(result.status == "ok" for result in report.checks)
+        assert not any(
+            child.name == "noyra-integrity-audit" for child in multiprocessing.active_children()
+        )
+    finally:
+        kernel.close()
+
+
 def test_default_registry_hard_timeout_terminates_the_audit_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
