@@ -60,6 +60,7 @@ class ServiceSettings(BaseModel):
     integrity_retry_seconds: float = Field(default=60, ge=1, le=86_400)
     integrity_startup_deadline_seconds: float = Field(default=10, ge=0.1, le=300)
     integrity_periodic_deadline_seconds: float = Field(default=30, ge=0.1, le=3_600)
+    integrity_sqlite_quick_check_deadline_seconds: float = Field(default=180, ge=0.1, le=3_600)
     integrity_max_rows_per_check: int = Field(default=20_000, ge=100, le=1_000_000)
     integrity_max_bytes_per_check: int = Field(default=64_000_000, ge=1_000_000, le=1_000_000_000)
     integrity_max_value_bytes: int = Field(default=16_000_000, ge=100_000, le=256_000_000)
@@ -494,6 +495,9 @@ class ServiceSettings(BaseModel):
             ),
             integrity_periodic_deadline_seconds=float(
                 os.getenv("NOYRA_INTEGRITY_PERIODIC_DEADLINE_SECONDS", "30")
+            ),
+            integrity_sqlite_quick_check_deadline_seconds=float(
+                os.getenv("NOYRA_INTEGRITY_SQLITE_QUICK_CHECK_DEADLINE_SECONDS", "180")
             ),
             integrity_max_rows_per_check=int(
                 os.getenv("NOYRA_INTEGRITY_MAX_ROWS_PER_CHECK", "20000")

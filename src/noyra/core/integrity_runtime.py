@@ -64,6 +64,7 @@ class IntegrityRuntimeController:
         retry_seconds: float = 60,
         startup_deadline_seconds: float = 10,
         periodic_deadline_seconds: float = 30,
+        sqlite_quick_check_deadline_seconds: float = 180,
         limits: IntegrityAuditLimits | None = None,
         registry: IntegrityRegistry | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -75,7 +76,11 @@ class IntegrityRuntimeController:
             raise ValueError("integrity policy mode is invalid")
         if (
             min(
-                interval_seconds, retry_seconds, startup_deadline_seconds, periodic_deadline_seconds
+                interval_seconds,
+                retry_seconds,
+                startup_deadline_seconds,
+                periodic_deadline_seconds,
+                sqlite_quick_check_deadline_seconds,
             )
             <= 0
         ):
@@ -89,6 +94,7 @@ class IntegrityRuntimeController:
         self.retry_seconds = retry_seconds
         self.startup_deadline_seconds = startup_deadline_seconds
         self.periodic_deadline_seconds = periodic_deadline_seconds
+        self.sqlite_quick_check_deadline_seconds = sqlite_quick_check_deadline_seconds
         self.limits = limits or IntegrityAuditLimits()
         self._isolate_registry = registry is None
         self.registry = registry or IntegrityRegistry()
@@ -224,13 +230,19 @@ class IntegrityRuntimeController:
                 else "startup_light"
             )
             next_cursor = (cursor + 1) % len(checks)
+            deadline_seconds = self.periodic_deadline_seconds
+            if selected.check_id == "core.sqlite_quick_check":
+                # quick_check scans the whole SQLite database. Keep the check
+                # terminable, but allow a bounded extra window for
+                # larger production databases without lengthening other shards.
+                deadline_seconds = max(deadline_seconds, self.sqlite_quick_check_deadline_seconds)
             report = self._run_registry(
                 self.kernel.database,
                 self.kernel.subject_id,
                 self.layout.root,
                 profile=profile,
                 policy_mode=self.policy_mode,
-                deadline_seconds=self.periodic_deadline_seconds,
+                deadline_seconds=deadline_seconds,
                 limits=self.limits,
                 check_ids=(selected.check_id,),
                 selection={

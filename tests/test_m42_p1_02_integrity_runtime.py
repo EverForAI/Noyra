@@ -121,6 +121,7 @@ def _controller(
     interval_seconds: float = 60,
     startup_deadline_seconds: float = 30,
     periodic_deadline_seconds: float = 30,
+    sqlite_quick_check_deadline_seconds: float = 180,
     limits: IntegrityAuditLimits | None = None,
     registry: IntegrityRegistry | None = None,
     clock: Any = None,
@@ -131,6 +132,7 @@ def _controller(
         "interval_seconds": interval_seconds,
         "startup_deadline_seconds": startup_deadline_seconds,
         "periodic_deadline_seconds": periodic_deadline_seconds,
+        "sqlite_quick_check_deadline_seconds": sqlite_quick_check_deadline_seconds,
         "limits": limits or IntegrityAuditLimits(),
     }
     if registry is not None:
@@ -537,6 +539,66 @@ def test_periodic_execution_is_due_driven_and_runs_one_persisted_shard(
         assert second is not None
         assert len(second.checks) == 1
         assert second.checks[0].id != first.checks[0].id
+    finally:
+        kernel.close()
+
+
+@pytest.mark.parametrize(
+    ("periodic_deadline", "quick_check_deadline", "expected_quick_check_deadline"),
+    ((30, 180, 180), (240, 180, 240)),
+)
+def test_sqlite_quick_check_uses_a_dedicated_deadline_only_in_periodic_shards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    periodic_deadline: float,
+    quick_check_deadline: float,
+    expected_quick_check_deadline: float,
+) -> None:
+    subject_id = f"Noyra-p102-periodic-quick-check-deadline-{periodic_deadline}"
+    kernel = _active_kernel(tmp_path, subject_id)
+    checks = (
+        IntegrityCheckSpec(
+            "core.sqlite_quick_check",
+            1,
+            "core",
+            frozenset({"startup_light", "periodic_deep", "manual"}),
+            lambda _context: IntegrityCheckOutcome(),
+            "light",
+        ),
+        IntegrityCheckSpec(
+            "test.periodic_other",
+            1,
+            "test",
+            frozenset({"periodic_deep", "manual"}),
+            lambda _context: IntegrityCheckOutcome(),
+        ),
+    )
+    controller = _controller(
+        kernel,
+        tmp_path,
+        registry=IntegrityRegistry(checks),
+        startup_deadline_seconds=10,
+        periodic_deadline_seconds=periodic_deadline,
+        sqlite_quick_check_deadline_seconds=quick_check_deadline,
+    )
+    observed_deadlines: list[float] = []
+    run_registry = controller._run_registry
+
+    def capture_deadline(*args: Any, **kwargs: Any) -> Any:
+        observed_deadlines.append(float(kwargs["deadline_seconds"]))
+        return run_registry(*args, **kwargs)
+
+    monkeypatch.setattr(controller, "_run_registry", capture_deadline)
+    try:
+        startup = controller.run_startup()
+        first = controller.run_periodic_if_due(force=True)
+        second = controller.run_periodic_if_due(force=True)
+
+        assert first is not None and first.checks[0].id == "core.sqlite_quick_check"
+        assert second is not None and second.checks[0].id == "test.periodic_other"
+        assert startup is not None and startup.status == "ok"
+        assert observed_deadlines == [10, expected_quick_check_deadline, periodic_deadline]
+        assert first.status == second.status == "ok"
     finally:
         kernel.close()
 

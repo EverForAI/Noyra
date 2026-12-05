@@ -405,12 +405,20 @@ class Database:
 
     @staticmethod
     def _schema_fingerprint(connection: sqlite3.Connection, *, include_triggers: bool) -> str:
+        return content_hash(
+            Database._schema_definitions(connection, include_triggers=include_triggers)
+        )
+
+    @staticmethod
+    def _schema_definitions(
+        connection: sqlite3.Connection, *, include_triggers: bool
+    ) -> list[dict[str, str]]:
         shadow_tables = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_list").fetchall()
             if str(row["type"]) == "shadow"
         }
-        definitions = [
+        return [
             {
                 "type": str(row["type"]),
                 "name": str(row["name"]),
@@ -424,7 +432,6 @@ class Database:
             if str(row["name"]) not in shadow_tables
             and (include_triggers or str(row["type"]) != "trigger")
         ]
-        return content_hash(definitions)
 
     @staticmethod
     def _persistent_feature_ddl_fingerprint(
@@ -516,13 +523,17 @@ class Database:
             raise SchemaContractError(
                 f"schema contract mismatch: structural contract unavailable for schema {version}"
             )
-        structure_actual = self.schema_structure_fingerprint(connection)
+        # The structure contract uses the same canonical definitions, minus triggers.
+        definitions = self._schema_definitions(connection, include_triggers=True)
+        structure_actual = content_hash(
+            [entry for entry in definitions if entry["type"] != "trigger"]
+        )
         if structure_actual != structure_expected:
             raise SchemaContractError(
                 f"schema contract mismatch: structural mismatch for schema {version}: "
                 f"expected {structure_expected}, found {structure_actual}"
             )
-        actual = self.schema_ddl_fingerprint(connection)
+        actual = content_hash(definitions)
         if strict and actual != expected:
             raise SchemaContractError(
                 f"schema contract mismatch: DDL mismatch for schema {version}: "

@@ -2004,6 +2004,9 @@ class NoyraService:
             retry_seconds=settings.integrity_retry_seconds,
             startup_deadline_seconds=settings.integrity_startup_deadline_seconds,
             periodic_deadline_seconds=settings.integrity_periodic_deadline_seconds,
+            sqlite_quick_check_deadline_seconds=(
+                settings.integrity_sqlite_quick_check_deadline_seconds
+            ),
             limits=IntegrityAuditLimits(
                 max_rows_per_check=settings.integrity_max_rows_per_check,
                 max_bytes_per_check=settings.integrity_max_bytes_per_check,
