@@ -11,7 +11,11 @@ import pytest
 from pydantic import SecretStr
 
 from noyra.core.database import CURRENT_SCHEMA_VERSION
-from noyra.core.operator_controls import OperatorControlConflict, OperatorControlService
+from noyra.core.operator_controls import (
+    OperatorControlConflict,
+    OperatorControlNotFound,
+    OperatorControlService,
+)
 from noyra.core.runtime import SubjectKernel
 from noyra.core.types import content_hash
 from noyra.mind.memory import MemoryStore
@@ -263,6 +267,34 @@ def test_reset_fails_closed_until_prepared_work_is_cancelled_and_preserves_memor
             )
         assert identity_count == 1
         assert memory_count == 1
+    finally:
+        kernel.close()
+
+
+def test_reconcile_action_treats_identifier_as_data(tmp_path: Path) -> None:
+    kernel = _kernel(tmp_path, "Noyra-p306-reconcile-parameter")
+    controls = OperatorControlService(kernel)
+    action = kernel.action_ledger.prepare(
+        kernel.subject_id,
+        "external_effect",
+        "provider",
+        "private-provider-target",
+        {"payload": "private"},
+        side_effect=True,
+    )
+    try:
+        with pytest.raises(OperatorControlNotFound):
+            controls.reconcile_action(
+                "missing'action",
+                actor="web-operator",
+                reason="verify action identifiers remain bound values",
+                outcome="cancelled",
+                result={},
+            )
+
+        stored = kernel.action_ledger.recoverable(kernel.subject_id)
+        assert [record.action_id for record in stored] == [action.action_id]
+        assert stored[0].status == "prepared"
     finally:
         kernel.close()
 

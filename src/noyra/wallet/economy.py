@@ -718,10 +718,17 @@ class WalletEconomyStore:
             raise ValueError("invalid order limit")
         if type(awaiting_confirmation_only) is not bool:
             raise ValueError("invalid order status filter")
-        query = "SELECT * FROM wallet_payment_orders WHERE subject_id=?"
         if awaiting_confirmation_only:
-            query += " AND status='awaiting_confirmation'"
-        query += " ORDER BY created_at DESC,order_id DESC LIMIT ?"
+            query = (
+                "SELECT * FROM wallet_payment_orders WHERE subject_id=? "
+                "AND status='awaiting_confirmation' "
+                "ORDER BY created_at DESC,order_id DESC LIMIT ?"
+            )
+        else:
+            query = (
+                "SELECT * FROM wallet_payment_orders WHERE subject_id=? "
+                "ORDER BY created_at DESC,order_id DESC LIMIT ?"
+            )
         with self.database.connection() as c:
             rows = c.execute(query, (subject_id, limit)).fetchall()
         return [self._order_from_row(r) for r in rows]
@@ -852,17 +859,30 @@ class WalletEconomyStore:
             self.database.read_transaction() if _connection is None else nullcontext(_connection)
         ) as c:
             counts: dict[str, int] = {}
-            for table in (
-                "wallet_bounties",
-                "wallet_bounty_submissions",
-                "wallet_payment_orders",
-                "wallet_ledger_journals",
-                "wallet_ledger_entries",
+            for table, query in (
+                (
+                    "wallet_bounties",
+                    "SELECT count(*) AS n FROM wallet_bounties WHERE subject_id=?",
+                ),
+                (
+                    "wallet_bounty_submissions",
+                    "SELECT count(*) AS n FROM wallet_bounty_submissions WHERE subject_id=?",
+                ),
+                (
+                    "wallet_payment_orders",
+                    "SELECT count(*) AS n FROM wallet_payment_orders WHERE subject_id=?",
+                ),
+                (
+                    "wallet_ledger_journals",
+                    "SELECT count(*) AS n FROM wallet_ledger_journals WHERE subject_id=?",
+                ),
+                (
+                    "wallet_ledger_entries",
+                    "SELECT count(*) AS n FROM wallet_ledger_entries WHERE subject_id=?",
+                ),
             ):
                 try:
-                    row = c.execute(
-                        f"SELECT count(*) AS n FROM {table} WHERE subject_id=?", (subject_id,)
-                    ).fetchone()
+                    row = c.execute(query, (subject_id,)).fetchone()
                 except Exception as error:
                     raise IntegrityError("wallet economy table unavailable") from error
                 if row is None:
@@ -1278,33 +1298,36 @@ class WalletEconomyStore:
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
         active_status = ("reserved", "signing", "broadcast", "unknown", "confirmed")
-        placeholders = ",".join("?" for _ in active_status)
         # Aggregate in Python so valid per-order int64 values cannot overflow
-        # SQLite's signed integer SUM.  Authorization periods are anchored at
+        # SQLite's signed integer SUM. Authorization periods are anchored at
         # reservation time when the schema provides it, never at order creation.
         has_authorized_at = "authorized_at" in {
             str(item[1]) for item in c.execute("PRAGMA table_info(wallet_payment_orders)")
         }
-        query = (
-            "SELECT order_id,amount,created_at,updated_at"
-            + (",authorized_at " if has_authorized_at else " ")
-            + ""
-            f"FROM wallet_payment_orders WHERE subject_id=? AND network_id=? AND asset_id=? "
-            f"AND status IN ({placeholders})"
-        )
-        query_args: list[Any] = [
+        if has_authorized_at:
+            history_query = (
+                "SELECT order_id,amount,created_at,updated_at,authorized_at "
+                "FROM wallet_payment_orders WHERE subject_id=? AND network_id=? AND asset_id=? "
+                "AND status IN (?,?,?,?,?) AND (? IS NULL OR order_id<>?)"
+            )
+        else:
+            history_query = (
+                "SELECT order_id,amount,created_at,updated_at,NULL AS authorized_at "
+                "FROM wallet_payment_orders WHERE subject_id=? AND network_id=? AND asset_id=? "
+                "AND status IN (?,?,?,?,?) AND (? IS NULL OR order_id<>?)"
+            )
+        history_args: tuple[Any, ...] = (
             row["subject_id"],
             row["network_id"],
             row["asset_id"],
             *active_status,
-        ]
-        if exclude_order_id is not None:
-            query += " AND order_id<>?"
-            query_args.append(exclude_order_id)
+            exclude_order_id,
+            exclude_order_id,
+        )
         day_count = month_count = 0
         day_total = month_total = 0
-        for existing in c.execute(query, query_args):
-            period_value = existing["authorized_at"] if has_authorized_at else None
+        for existing in c.execute(history_query, history_args):
+            period_value = existing["authorized_at"]
             period_value = period_value or existing["updated_at"] or existing["created_at"]
             try:
                 value = int(existing["amount"])
@@ -1373,17 +1396,27 @@ class WalletEconomyStore:
         # already-reserved order during execution.
         if latest_balance is not None:
             available = int(latest_balance["balance"])
-            available -= sum(
-                int(item["amount"])
-                for item in c.execute(
+            reservation_args: tuple[Any, ...]
+            if exclude_order_id:
+                reservation_query = (
+                    "SELECT amount FROM wallet_payment_orders WHERE subject_id=? AND network_id=? "
+                    "AND asset_id=? AND status IN ('reserved','signing','broadcast','unknown') "
+                    "AND order_id<>?"
+                )
+                reservation_args = (
+                    row["subject_id"],
+                    row["network_id"],
+                    row["asset_id"],
+                    exclude_order_id,
+                )
+            else:
+                reservation_query = (
                     "SELECT amount FROM wallet_payment_orders WHERE subject_id=? AND network_id=? "
                     "AND asset_id=? AND status IN ('reserved','signing','broadcast','unknown')"
-                    + (" AND order_id<>?" if exclude_order_id else ""),
-                    (
-                        [row["subject_id"], row["network_id"], row["asset_id"]]
-                        + ([exclude_order_id] if exclude_order_id else [])
-                    ),
                 )
+                reservation_args = (row["subject_id"], row["network_id"], row["asset_id"])
+            available -= sum(
+                int(item["amount"]) for item in c.execute(reservation_query, reservation_args)
             )
             minimum_reserve = int(policy["min_balance"])
             if available < amount + minimum_reserve:

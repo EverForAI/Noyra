@@ -136,6 +136,45 @@ def test_accepted_submission_creates_one_disabled_order(tmp_path: Path) -> None:
         )
 
 
+def test_list_orders_can_select_only_approver_queue(tmp_path: Path) -> None:
+    database, subject_id, _wallets, economy, network_id, asset_id = _fixture(tmp_path)
+    economy.update_policy(
+        subject_id,
+        PaymentPolicyInput(mode="conditional_confirmation"),
+        expected_version=1,
+        actor="operator",
+    )
+    bounty = _bounty(economy, subject_id, network_id, asset_id, _goal(database, subject_id))
+    economy.publish_bounty(bounty.bounty_id, subject_id, actor="operator")
+    submission = economy.submit(
+        bounty.bounty_id,
+        subject_id,
+        SubmissionInput(
+            counterparty="human",
+            content="proof",
+            recipient_address="0xA111111111111111111111111111111111111111",
+            idempotency_key="conditional-confirmation",
+            consent_version=1,
+        ),
+    )
+    economy.decide_submission(
+        submission.submission_id,
+        subject_id,
+        accepted=True,
+        reason="verified",
+        actor="operator",
+    )
+
+    order = economy.order_for_submission(submission.submission_id, subject_id)
+    assert order is not None and order.status == "awaiting_confirmation"
+    assert economy.list_orders(subject_id) == [order]
+    assert economy.list_orders(subject_id, awaiting_confirmation_only=True) == [order]
+
+    economy.cancel_order(order.order_id, subject_id, actor="operator")
+    assert [record.status for record in economy.list_orders(subject_id)] == ["cancelled"]
+    assert economy.list_orders(subject_id, awaiting_confirmation_only=True) == []
+
+
 def test_automatic_policy_reserves_and_releases_once(tmp_path: Path) -> None:
     database, subject_id, wallets, economy, network_id, asset_id = _fixture(tmp_path)
     address = wallets.register_address(
@@ -200,7 +239,20 @@ def test_automatic_policy_reserves_and_releases_once(tmp_path: Path) -> None:
     assert order.status == "reserved"
     economy.cancel_order(order.order_id, subject_id, actor="operator")
     assert sum(int(balance.net) for balance in economy.ledger_balances(subject_id)) == 0
-    assert economy.verify_integrity(subject_id)["wallet_ledger_entries"] == 4
+    counts = economy.verify_integrity(subject_id)
+    assert set(counts) == {
+        "wallet_bounties",
+        "wallet_bounty_submissions",
+        "wallet_payment_orders",
+        "wallet_ledger_journals",
+        "wallet_ledger_entries",
+    }
+    assert counts["wallet_bounties"] == 1
+    assert counts["wallet_bounty_submissions"] == 1
+    assert counts["wallet_payment_orders"] == 1
+    assert counts["wallet_ledger_entries"] == 4
+    with pytest.raises(ValueError, match="subject_id must be"):
+        economy.verify_integrity("subject'unknown")
 
 
 @pytest.mark.parametrize(

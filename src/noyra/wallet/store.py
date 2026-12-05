@@ -58,11 +58,78 @@ _WALLET_OBSERVATION_SOURCE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _URLSAFE_CURSOR_ALPHABET = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 )
-_RESOURCE_META: dict[str, tuple[str, str, str]] = {
-    "network": ("wallet_networks", "wallet_network_revisions", "network_id"),
-    "asset": ("wallet_assets", "wallet_asset_revisions", "asset_id"),
-    "address": ("wallet_addresses", "wallet_address_revisions", "address_id"),
+
+
+@dataclass(frozen=True)
+class _WalletResourceSQL:
+    id_column: str
+    insert_revision_query: str
+    verify_revisions_query: str
+
+
+_RESOURCE_META: dict[str, _WalletResourceSQL] = {
+    "network": _WalletResourceSQL(
+        "network_id",
+        """INSERT INTO wallet_network_revisions(
+            revision_id, network_id, subject_id, revision_number, status,
+            reason, audit_id, state_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        """SELECT r.*, p.subject_id AS parent_subject_id
+           FROM wallet_network_revisions r
+           LEFT JOIN wallet_networks p ON p.network_id = r.network_id
+           WHERE r.subject_id = ? OR p.subject_id = ?
+           ORDER BY r.network_id, r.revision_number, r.revision_id""",
+    ),
+    "asset": _WalletResourceSQL(
+        "asset_id",
+        """INSERT INTO wallet_asset_revisions(
+            revision_id, asset_id, subject_id, revision_number, status,
+            reason, audit_id, state_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        """SELECT r.*, p.subject_id AS parent_subject_id
+           FROM wallet_asset_revisions r
+           LEFT JOIN wallet_assets p ON p.asset_id = r.asset_id
+           WHERE r.subject_id = ? OR p.subject_id = ?
+           ORDER BY r.asset_id, r.revision_number, r.revision_id""",
+    ),
+    "address": _WalletResourceSQL(
+        "address_id",
+        """INSERT INTO wallet_address_revisions(
+            revision_id, address_id, subject_id, revision_number, status,
+            reason, audit_id, state_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        """SELECT r.*, p.subject_id AS parent_subject_id
+           FROM wallet_address_revisions r
+           LEFT JOIN wallet_addresses p ON p.address_id = r.address_id
+           WHERE r.subject_id = ? OR p.subject_id = ?
+           ORDER BY r.address_id, r.revision_number, r.revision_id""",
+    ),
 }
+
+_STATUS_SUMMARY_QUERIES = (
+    (
+        "networks",
+        "SELECT status, COUNT(*) AS count FROM wallet_networks "
+        "WHERE subject_id = ? GROUP BY status ORDER BY status",
+    ),
+    (
+        "assets",
+        "SELECT status, COUNT(*) AS count FROM wallet_assets "
+        "WHERE subject_id = ? GROUP BY status ORDER BY status",
+    ),
+    (
+        "addresses",
+        "SELECT status, COUNT(*) AS count FROM wallet_addresses "
+        "WHERE subject_id = ? GROUP BY status ORDER BY status",
+    ),
+)
+
+
+def _resource_meta(resource_type: str) -> _WalletResourceSQL:
+    """Resolve fixed resource SQL; reject unknown selectors before execution."""
+    if not isinstance(resource_type, str) or resource_type not in _RESOURCE_META:
+        raise IntegrityError("wallet resource type is invalid")
+    return _RESOURCE_META[resource_type]
 
 
 @dataclass(frozen=True)
@@ -1486,17 +1553,9 @@ class WalletStore:
         reference = self._observation_reference(None)
         resource_counts: dict[str, dict[str, int]] = {}
         with self.database.read_transaction() as connection:
-            for key, table in (
-                ("networks", "wallet_networks"),
-                ("assets", "wallet_assets"),
-                ("addresses", "wallet_addresses"),
-            ):
+            for key, query in _STATUS_SUMMARY_QUERIES:
                 counts = {"active": 0, "revoked": 0}
-                for row in connection.execute(
-                    f"SELECT status, COUNT(*) AS count FROM {table} "
-                    "WHERE subject_id = ? GROUP BY status ORDER BY status",
-                    (subject_id,),
-                ):
+                for row in connection.execute(query, (subject_id,)):
                     status = row["status"]
                     if status not in counts:
                         raise IntegrityError(f"wallet {key} status is invalid: {status}")
@@ -2010,12 +2069,9 @@ class WalletStore:
         audit_id: str,
         created_at: str,
     ) -> None:
-        _table, revision_table, id_column = _RESOURCE_META[resource_type]
+        resource_sql = _resource_meta(resource_type)
         connection.execute(
-            f"""INSERT INTO {revision_table}(
-                revision_id, {id_column}, subject_id, revision_number, status,
-                reason, audit_id, state_hash, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            resource_sql.insert_revision_query,
             (
                 new_id(f"wallet{resource_type}rev"),
                 resource_id,
@@ -2523,7 +2579,7 @@ class WalletStore:
     def _verify_resource_audits(
         self, connection: Any, resource_type: str, row: Any, record: Any
     ) -> None:
-        id_field = _RESOURCE_META[resource_type][2]
+        id_field = _resource_meta(resource_type).id_column
         resource_id = getattr(record, id_field)
         self._verify_audit(
             connection,
@@ -2609,13 +2665,10 @@ class WalletStore:
         subject_id: str,
         resources: Mapping[str, _WalletResourceState],
     ) -> None:
-        table, revision_table, id_field = _RESOURCE_META[resource_type]
+        resource_sql = _resource_meta(resource_type)
+        id_field = resource_sql.id_column
         rows = connection.execute(
-            f"""SELECT r.*, p.subject_id AS parent_subject_id
-                FROM {revision_table} r
-                LEFT JOIN {table} p ON p.{id_field} = r.{id_field}
-                WHERE r.subject_id = ? OR p.subject_id = ?
-                ORDER BY r.{id_field}, r.revision_number, r.revision_id""",
+            resource_sql.verify_revisions_query,
             (subject_id, subject_id),
         )
         revision_counts: dict[str, int] = {}

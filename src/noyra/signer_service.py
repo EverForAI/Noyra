@@ -928,25 +928,23 @@ class SignerEngine:
         )
 
     def _check_budget(self, daily: str, monthly: str, exposure: int) -> None:
-        for column, period, count_limit, exposure_limit in (
+        for period, count_limit, exposure_limit, query in (
             (
-                "daily_period",
                 daily,
                 self.policy.max_daily_order_count,
                 self.policy.max_daily_exposure,
+                "SELECT exposure FROM signer_payment_authorizations "
+                "WHERE daily_period>=? OR status IN ('pending','unknown')",
             ),
             (
-                "monthly_period",
                 monthly,
                 self.policy.max_monthly_order_count,
                 self.policy.max_monthly_exposure,
+                "SELECT exposure FROM signer_payment_authorizations "
+                "WHERE monthly_period>=? OR status IN ('pending','unknown')",
             ),
         ):
-            rows = self.state.connection.execute(
-                "SELECT exposure FROM signer_payment_authorizations "
-                f"WHERE {column}>=? OR status IN ('pending','unknown')",
-                (period,),
-            )
+            rows = self.state.connection.execute(query, (period,))
             used = exposure
             for count, row in enumerate(rows, start=1):
                 used += int(row["exposure"])

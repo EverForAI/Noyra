@@ -339,7 +339,11 @@ class OperatorControlService:
         if not isinstance(result, dict):
             raise OperatorControlConflict("invalid_reconciliation_result")
         with self._lock:
-            row = self._subject_row("actions", "action_id", action_id)
+            with self.database.connection() as connection:
+                row = connection.execute(
+                    "SELECT * FROM actions WHERE action_id = ? AND subject_id = ?",
+                    (action_id, self.subject_id),
+                ).fetchone()
             if row is None:
                 raise OperatorControlNotFound("action not found")
             status = str(row["status"])
@@ -966,15 +970,22 @@ class OperatorControlService:
                         (self.subject_id, self.subject_id),
                     ).fetchone()[0]
                 )
-                for table in ("workflow_export_publications", "workflow_increment_publications"):
+                optional_publication_counts = (
+                    (
+                        "workflow_export_publications",
+                        "SELECT COUNT(*) FROM workflow_export_publications WHERE subject_id=?",
+                    ),
+                    (
+                        "workflow_increment_publications",
+                        "SELECT COUNT(*) FROM workflow_increment_publications WHERE subject_id=?",
+                    ),
+                )
+                for table, query in optional_publication_counts:
                     if connection.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
                     ).fetchone():
                         references += int(
-                            connection.execute(
-                                "SELECT COUNT(*) FROM " + table + " WHERE subject_id=?",
-                                (self.subject_id,),
-                            ).fetchone()[0]
+                            connection.execute(query, (self.subject_id,)).fetchone()[0]
                         )
             configured = ArchiveKeyring.configured()
             if not configured and references == 0:
@@ -1117,18 +1128,21 @@ class OperatorControlService:
             return {"state": "degraded", "enforced": True, "reason": "unavailable"}
 
     def _work_counts_connection(self, connection: Any) -> dict[str, Any]:
-        def count(table: str, statuses: tuple[str, ...]) -> int:
-            marks = ",".join("?" for _ in statuses)
-            return int(
-                connection.execute(
-                    f"SELECT COUNT(*) FROM {table} WHERE subject_id = ? AND status IN ({marks})",
-                    (self.subject_id, *statuses),
-                ).fetchone()[0]
-            )
+        def count(query: str, statuses: tuple[str, str, str]) -> int:
+            return int(connection.execute(query, (self.subject_id, *statuses)).fetchone()[0])
 
-        actions = count("actions", ("prepared", "executing", "unknown"))
-        calls = count("model_calls", ("prepared", "executing", "unknown"))
-        attempts = count("model_attempts", ("authorized", "executing", "unknown"))
+        actions = count(
+            "SELECT COUNT(*) FROM actions WHERE subject_id = ? AND status IN (?, ?, ?)",
+            ("prepared", "executing", "unknown"),
+        )
+        calls = count(
+            "SELECT COUNT(*) FROM model_calls WHERE subject_id = ? AND status IN (?, ?, ?)",
+            ("prepared", "executing", "unknown"),
+        )
+        attempts = count(
+            "SELECT COUNT(*) FROM model_attempts WHERE subject_id = ? AND status IN (?, ?, ?)",
+            ("authorized", "executing", "unknown"),
+        )
         delivery_counts = delivery_status_counts(connection, self.subject_id)
         deliveries = sum(
             delivery_counts.get(status, 0) for status in ("queued", "sending", "unknown")
@@ -1140,13 +1154,6 @@ class OperatorControlService:
             "deliveries": deliveries,
             "blocking": bool(actions or calls or attempts or deliveries),
         }
-
-    def _subject_row(self, table: str, key: str, value: str) -> Any | None:
-        with self.database.connection() as connection:
-            return connection.execute(
-                f"SELECT * FROM {table} WHERE {key} = ? AND subject_id = ?",
-                (value, self.subject_id),
-            ).fetchone()
 
     @staticmethod
     def _validate_actor_reason(actor: str, reason: str) -> tuple[str, str]:

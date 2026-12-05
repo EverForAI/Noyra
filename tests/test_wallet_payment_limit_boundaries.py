@@ -20,6 +20,7 @@ from noyra.wallet import (
     SubmissionInput,
     WalletAddressInput,
     WalletAssetInput,
+    WalletBalanceSnapshotInput,
     WalletEconomyStore,
     WalletNetworkInput,
     WalletPaymentExecutionEngine,
@@ -146,6 +147,48 @@ def payments(tmp_path: Path) -> Payments:
     )
     setup.policy(PaymentPolicyInput(mode="automatic", per_order_limit="5", daily_limit="100"))
     return setup
+
+
+@pytest.mark.parametrize("legacy_authorized_at", [False, True], ids=["current", "legacy"])
+def test_balance_revalidation_excludes_candidate_order(
+    payments: Payments, legacy_authorized_at: bool
+) -> None:
+    payments.policy(PaymentPolicyInput(mode="automatic", per_order_limit="5", daily_limit="100"))
+    with payments.database.read_transaction() as connection:
+        address = connection.execute(
+            "SELECT address_id FROM wallet_addresses "
+            "WHERE subject_id=? AND network_id=? AND purpose='spending' AND status='active'",
+            (payments.subject, payments.network_id),
+        ).fetchone()
+    assert address is not None
+    WalletStore(payments.database).record_balance_snapshot(
+        payments.subject,
+        WalletBalanceSnapshotInput(
+            asset_id=payments.asset_id,
+            address_id=str(address["address_id"]),
+            balance="5",
+            observed_at=payments.now,
+        ),
+        actor="operator",
+    )
+    order = payments.accept(payments.submit("exact-balance"))
+    assert order.status == "reserved"
+
+    if legacy_authorized_at:
+        with payments.database.transaction() as connection:
+            connection.execute("ALTER TABLE wallet_payment_orders DROP COLUMN authorized_at")
+    with payments.database.read_transaction() as connection:
+        candidate = connection.execute(
+            "SELECT * FROM wallet_payment_orders WHERE order_id=?", (order.order_id,)
+        ).fetchone()
+        policy = connection.execute(
+            "SELECT * FROM wallet_payment_policies WHERE subject_id=?", (payments.subject,)
+        ).fetchone()
+        assert candidate is not None and policy is not None
+        assert payments.economy._policy_allows(
+            connection, candidate, policy, exclude_order_id=order.order_id
+        )
+        assert not payments.economy._policy_allows(connection, candidate, policy)
 
 
 def test_automatic_enforces_explicit_period_caps_but_ignores_legacy_hidden_cap(

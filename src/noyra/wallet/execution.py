@@ -846,7 +846,8 @@ class EVMTransferAdapter:
                 asset_type="native",
                 contract_address=None,
             )
-        assert intent.contract_address is not None
+        if intent.contract_address is None:
+            raise ValueError("token transfer requires its registered contract")
         recipient_word = intent.recipient_address.removeprefix("0x").rjust(64, "0")
         amount_word = format(int(intent.amount), "064x")
         return WalletUnsignedTransfer(
