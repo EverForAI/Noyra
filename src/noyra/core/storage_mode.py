@@ -153,9 +153,16 @@ def _reject_reparse_path(path: Path) -> None:
 
 
 def _findmnt(path: Path) -> tuple[str | None, bool]:
-    """Return the mounted source and whether ``path`` is a mountpoint."""
+    """Return the source and whether the path mounts a separate filesystem."""
     if os.name != "posix":
         return None, os.path.ismount(path)
+    try:
+        resolved = path.resolve()
+        # ReadWritePaths in systemd can bind-mount an ordinary directory at
+        # the expected mountpoint even while the dedicated volume is offline.
+        separate_filesystem = resolved.stat().st_dev != resolved.parent.stat().st_dev
+    except OSError:
+        return None, False
     try:
         result = subprocess.run(
             ["findmnt", "-n", "-o", "SOURCE,TARGET", "--target", str(path)],
@@ -165,14 +172,14 @@ def _findmnt(path: Path) -> tuple[str | None, bool]:
             timeout=2,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return None, os.path.ismount(path)
+        return None, separate_filesystem
     if result.returncode != 0:
-        return None, os.path.ismount(path)
+        return None, separate_filesystem
     fields = result.stdout.strip().split(None, 1)
     if len(fields) != 2:
-        return None, os.path.ismount(path)
+        return None, separate_filesystem
     source, target = fields
-    return source, Path(target).resolve() == path.resolve()
+    return source, separate_filesystem and Path(target).resolve() == resolved
 
 
 def _read_marker(data_root: Path) -> dict[str, Any] | None:
