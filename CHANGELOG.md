@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Updated the development dependency lock from `filelock` 4.2.1 to 4.3.3 after the
+  development dependency audit reported known advisories; runtime dependency locks are unchanged.
+
 - Delivery read-side status derives from verified immutable receipts; settled outcomes
   no longer block lifecycle recovery, while ambiguous deliveries remain unretried and
   damaged receipts fail closed.
