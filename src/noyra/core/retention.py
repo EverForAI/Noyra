@@ -14,6 +14,7 @@ from copy import copy, deepcopy
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from .backup_retention import BackupRetentionPolicy, backup_gc_plan
@@ -23,6 +24,7 @@ from .evidence_capacity import evidence_capacity_status
 from .types import canonical_json, content_hash, new_id, strict_json_loads, utc_now
 
 LOGGER = logging.getLogger(__name__)
+_SQL_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 class RetentionPolicyConflict(ValueError):
@@ -114,6 +116,23 @@ class RetentionTableSpec:
     cutoff_kind: str = "time"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.table, str) or _SQL_IDENTIFIER.fullmatch(self.table) is None:
+            raise ValueError("retention table identifier is invalid")
+        if self.time_column is not None and (
+            not isinstance(self.time_column, str)
+            or _SQL_IDENTIFIER.fullmatch(self.time_column) is None
+        ):
+            raise ValueError("retention time column is invalid")
+        if (
+            not isinstance(self.id_columns, tuple)
+            or not self.id_columns
+            or any(
+                not isinstance(column, str) or _SQL_IDENTIFIER.fullmatch(column) is None
+                for column in self.id_columns
+            )
+            or len(set(self.id_columns)) != len(self.id_columns)
+        ):
+            raise ValueError("retention key columns are invalid")
         if self.retention_class not in {
             "core_evidence",
             "required_audit",
@@ -261,7 +280,10 @@ RETENTION_REGISTRY: tuple[RetentionTableSpec, ...] = (
     ),
 )
 
-_RETENTION_BY_TABLE = {item.table: item for item in RETENTION_REGISTRY}
+_RETENTION_BY_TABLE_DATA = {item.table: item for item in RETENTION_REGISTRY}
+if len(_RETENTION_BY_TABLE_DATA) != len(RETENTION_REGISTRY):
+    raise RuntimeError("retention registry contains duplicate table identifiers")
+_RETENTION_BY_TABLE = MappingProxyType(_RETENTION_BY_TABLE_DATA)
 _DELETE_SPECS = tuple(item for item in RETENTION_REGISTRY if item.retention_action == "delete")
 RETENTION_TABLES = tuple(item.table for item in _DELETE_SPECS)
 # Compaction preserves the immutable model ledger rows and hashes while
@@ -314,11 +336,21 @@ _CURSOR_META_KEY = "_meta"
 
 # Backwards-compatible view used by callers that need a time/id pair.  The
 # actual policy remains the dataclass registry above.
-DERIVED_RUNTIME_TABLES: dict[str, tuple[str, str]] = {
-    item.table: (item.time_column or "", item.id_columns[0])
-    for item in _DELETE_SPECS
-    if item.table not in {"provider_health_buckets", "search_provider_uses", "retention_runs"}
-}
+DERIVED_RUNTIME_TABLES: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        item.table: (item.time_column or "", item.id_columns[0])
+        for item in _DELETE_SPECS
+        if item.table not in {"provider_health_buckets", "search_provider_uses", "retention_runs"}
+    }
+)
+_SPECIAL_DELETE_TABLES = frozenset(
+    {"provider_health_buckets", "search_provider_uses", "retention_runs"}
+)
+_EXPECTED_TIME_DELETE_TABLES = {item.table for item in _DELETE_SPECS if item.cutoff_kind == "time"}
+if (
+    set(DERIVED_RUNTIME_TABLES) | (_EXPECTED_TIME_DELETE_TABLES & _SPECIAL_DELETE_TABLES)
+) != _EXPECTED_TIME_DELETE_TABLES:
+    raise RuntimeError("retention delete plans do not cover time-based tables")
 _LEGACY_RETENTION_TABLES = {"cognitive_route_attempts", "cognitive_route_outcomes"}
 _CURSOR_SORT_KEY_VERSION = "v1"
 
@@ -431,7 +463,10 @@ def _valid_cursor(cursor: Any, *, allow_legacy: bool = True) -> bool:
 
 def validate_retention_run_row(row: Mapping[str, Any]) -> None:
     """Validate a persisted retention row and its canonical provenance hash."""
+    _verified_retention_cursor(row)
 
+
+def _verified_retention_cursor(row: Mapping[str, Any]) -> dict[str, Any]:
     def field(name: str, default: Any = None) -> Any:
         try:
             return row[name]
@@ -456,7 +491,7 @@ def validate_retention_run_row(row: Mapping[str, Any]) -> None:
         for value in deleted.values()
     ):
         raise ValueError("retention deletion counts are invalid")
-    if cursor is None or not _valid_cursor(cursor):
+    if not isinstance(cursor, dict) or not _valid_cursor(cursor):
         raise ValueError("retention cursor is invalid")
     protected = field("protected_rows")
     if isinstance(protected, bool) or not isinstance(protected, int) or protected < 0:
@@ -487,6 +522,7 @@ def validate_retention_run_row(row: Mapping[str, Any]) -> None:
         }
     if field("state_hash") != content_hash(payload):
         raise ValueError("retention run state hash mismatch")
+    return cursor
 
 
 class RetentionManager:
@@ -902,24 +938,6 @@ class RetentionManager:
             "cutoffs": cutoffs,
             "sort_key_version": _CURSOR_SORT_KEY_VERSION,
         }
-        # Continue a prior bounded batch when its cutoff is still applicable.
-        # A malformed/legacy cursor is ignored and safely starts a fresh pass.
-        with self.database.connection() as connection:
-            previous = connection.execute(
-                "SELECT next_cursor FROM retention_runs WHERE subject_id=? "
-                "ORDER BY started_at DESC, rowid DESC LIMIT 1",
-                (subject_id,),
-            ).fetchone()
-        if previous is not None and previous["next_cursor"]:
-            try:
-                previous_cursor = strict_json_loads(previous["next_cursor"])
-            except (TypeError, ValueError):
-                previous_cursor = None
-            if _valid_cursor(previous_cursor) and self._cursor_compatible(previous_cursor, cursor):
-                for table in RETENTION_TABLES:
-                    entry = previous_cursor.get(table)
-                    if isinstance(entry, dict):
-                        cursor[table]["cursor"] = entry.get("cursor")
         pruned_run_history = 0
         failure_stage: str | None = None
         delete_stage = "transaction"
@@ -941,6 +959,9 @@ class RetentionManager:
                 failure_stage = "compaction"
                 LOGGER.warning("retention compaction deferred: %s", failed_reason)
             with self.database.transaction() as connection:
+                # Read the saved position in the same transaction as the deletes.
+                self._resume_cursors(connection, subject_id, cursor)
+                committed_cursor = deepcopy(cursor)
                 remaining = size
                 for spec in _DELETE_SPECS:
                     table = spec.table
@@ -1143,12 +1164,43 @@ class RetentionManager:
             return None
 
     @staticmethod
-    def _cursor_compatible(previous: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
-        previous_meta = previous.get(_CURSOR_META_KEY)
-        current_meta = current.get(_CURSOR_META_KEY)
-        if previous_meta is None or current_meta is None:
-            return previous_meta is None and current_meta is not None
-        return bool(previous_meta == current_meta)
+    def _resume_cursors(
+        connection: sqlite3.Connection, subject_id: str, cursor: dict[str, dict[str, Any]]
+    ) -> None:
+        previous = connection.execute(
+            "SELECT * FROM retention_runs WHERE subject_id=? "
+            "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            (subject_id,),
+        ).fetchone()
+        if previous is None:
+            return
+        try:
+            saved = _verified_retention_cursor(previous)
+        except (TypeError, ValueError):
+            LOGGER.warning("retention resumed from the start after rejecting saved progress")
+            return
+        metadata = saved.get(_CURSOR_META_KEY)
+        if metadata is not None and metadata != cursor[_CURSOR_META_KEY]:
+            return
+        for spec in _DELETE_SPECS:
+            time_column = spec.time_column
+            if spec.cutoff_kind != "time" or time_column is None:
+                continue
+            entry = saved.get(spec.table)
+            current = cursor[spec.table]
+            # Older records may lack metadata. Compare the per-table cutoff in
+            # both formats, and validate the key shape before binding SQL values.
+            if not isinstance(entry, dict) or entry["cutoff"] != current["cutoff"]:
+                continue
+            position = entry["cursor"]
+            if (
+                isinstance(position, dict)
+                and set(position) == {time_column, *spec.id_columns}
+                and all(isinstance(value, str) for value in position.values())
+                and _valid_iso(position[time_column])
+                and position[time_column] < current["cutoff"]
+            ):
+                current["cursor"] = position
 
     def _delete_table(
         self,
@@ -1160,6 +1212,15 @@ class RetentionManager:
         cursor: Any,
     ) -> tuple[int, Any]:
         """Delete one bounded table and return its real ordering cursor."""
+        spec = _RETENTION_BY_TABLE.get(table) if isinstance(table, str) else None
+        if (
+            spec is None
+            or spec.retention_action != "delete"
+            or spec.cutoff_kind != "time"
+            or spec.time_column is None
+            or not spec.id_columns
+        ):
+            raise ValueError("retention deletion table is not registered")
         if table == "provider_health_buckets":
             keyset = ""
             params: list[Any] = [subject_id, cutoff]
@@ -1253,27 +1314,7 @@ class RetentionManager:
                 if rows
                 else None
             )
-        keyset = ""
-        params = [subject_id, cutoff]
-        if isinstance(cursor, dict) and {"occurred_at", "attempt_key"} <= set(cursor):
-            keyset = " AND (occurred_at > ? OR (occurred_at = ? AND attempt_key > ?))"
-            params.extend([cursor["occurred_at"], cursor["occurred_at"], cursor["attempt_key"]])
-        params.append(limit)
-        rows = connection.execute(
-            f"""SELECT attempt_key, occurred_at FROM provider_health_attempts
-               WHERE subject_id=? AND occurred_at < ?{keyset}
-               ORDER BY occurred_at, attempt_key LIMIT ?""",
-            tuple(params),
-        ).fetchall()
-        for row in rows:
-            connection.execute(
-                "DELETE FROM provider_health_attempts WHERE attempt_key=?", (row["attempt_key"],)
-            )
-        return len(rows), (
-            {"occurred_at": rows[-1]["occurred_at"], "attempt_key": str(rows[-1]["attempt_key"])}
-            if rows
-            else None
-        )
+        raise ValueError("retention deletion table has no query plan")
 
     def latest(self, subject_id: str) -> dict[str, Any] | None:
         with self.database.connection() as connection:

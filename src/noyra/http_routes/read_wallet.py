@@ -204,14 +204,17 @@ def admin_wallet_submissions(self: RequestHandler, owner: NoyraHTTPServer, limit
 
 
 def admin_wallet_orders(self: RequestHandler, owner: NoyraHTTPServer, limit: int) -> bool:
-    if not self._authorized():
+    approver = self._authorized("wallet_payment_approver")
+    if not approver and not self._authorized():
         self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
         return True
     self._json(
         HTTPStatus.OK,
         [
             r.__dict__
-            for r in owner.wallet_economy.list_orders(owner.kernel.subject_id, limit=limit)
+            for r in owner.wallet_economy.list_orders(
+                owner.kernel.subject_id, limit=limit, awaiting_confirmation_only=approver
+            )
         ],
     )
     return False
@@ -342,7 +345,7 @@ def admin_wallet_executions_item(
 
 
 def admin_wallet_policy(self: RequestHandler, owner: NoyraHTTPServer) -> bool:
-    if not self._authorized():
+    if not (self._authorized("wallet_policy") or self._authorized("operator")):
         self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
         return True
     self._json(
@@ -353,7 +356,7 @@ def admin_wallet_policy(self: RequestHandler, owner: NoyraHTTPServer) -> bool:
 
 
 def admin_wallet_automation(self: RequestHandler, owner: NoyraHTTPServer) -> bool:
-    if not self._authorized():
+    if not (self._authorized("wallet_policy") or self._authorized("operator")):
         self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
         return True
     self._json(HTTPStatus.OK, self._wallet_automation_projection())

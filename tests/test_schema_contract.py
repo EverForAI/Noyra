@@ -98,6 +98,19 @@ def test_strict_runtime_rejects_ddl_drift_before_service_admission(tmp_path: Pat
     assert error.value.code == "schema_contract_mismatch"
 
 
+def test_strict_schema_validation_reads_fingerprint_inventory_once(tmp_path: Path) -> None:
+    database = Database(tmp_path / "noyra.sqlite3")
+
+    with database.read_transaction() as connection:
+        traced: list[str] = []
+        connection.set_trace_callback(traced.append)
+        database._validate_schema_contract_connection(connection, strict=True, persist_marker=False)
+        connection.set_trace_callback(None)
+
+    inventory_reads = [query for query in traced if "ORDER BY type, name" in query]
+    assert len(inventory_reads) == 1
+
+
 def test_schema_contract_rejects_modified_persistent_feature_ddl(tmp_path: Path) -> None:
     database = Database(tmp_path / "noyra.sqlite3")
 

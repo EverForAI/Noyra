@@ -10,6 +10,8 @@ from noyra.core.release_assurance import activation_status, wallet_automation_op
 from noyra.core.types import content_hash
 from noyra.wallet import PaymentPolicyInput
 
+from . import wallet_payments
+
 if TYPE_CHECKING:
     from noyra.service import NoyraHTTPServer
 
@@ -103,13 +105,17 @@ def wallet_automation_projection(self: RequestHandler, owner: NoyraHTTPServer) -
     }
 
 
-def update_wallet_automation(
-    self: RequestHandler, owner: NoyraHTTPServer, payload: object | None = None
-) -> None:
-    if payload is None:
-        payload = self._wallet_payload()
-    if payload is None:
+def update_wallet_automation(self: RequestHandler, owner: NoyraHTTPServer) -> None:
+    request = wallet_payments.wallet_policy_payload(self, owner)
+    if request is None:
         return
+    actor, payload = request
+    _apply_wallet_automation(self, owner, payload, actor)
+
+
+def _apply_wallet_automation(
+    self: RequestHandler, owner: NoyraHTTPServer, payload: dict[str, Any], actor: str
+) -> None:
     if not isinstance(payload, dict):
         self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_wallet_automation"})
         return
@@ -137,7 +143,7 @@ def update_wallet_automation(
                 raise ValueError(key)
         digest = content_hash(
             {
-                "actor": self._actor(),
+                "actor": actor,
                 "expected_version": expected,
                 "reason": reason,
                 **payload,
@@ -170,7 +176,7 @@ def update_wallet_automation(
             owner.kernel.subject_id,
             PaymentPolicyInput.model_validate(allowed),
             expected_version=expected,
-            actor=self._actor(),
+            actor=actor,
             automation_request={
                 "idempotency_key": idem,
                 "reason": reason,
@@ -195,9 +201,10 @@ def update_wallet_automation(
 
 
 def set_wallet_automation_pause(self: RequestHandler, owner: NoyraHTTPServer, paused: bool) -> None:
-    payload = self._wallet_payload()
-    if payload is None:
+    request = wallet_payments.wallet_policy_payload(self, owner, emergency_pause=paused)
+    if request is None:
         return
+    actor, payload = request
     if not isinstance(payload, dict):
         self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_wallet_automation"})
         return
@@ -207,4 +214,4 @@ def set_wallet_automation_pause(self: RequestHandler, owner: NoyraHTTPServer, pa
     payload["emergency_paused"] = paused
     payload.setdefault("idempotency_key", f"pause-{paused}-{time.time_ns()}")
     payload.setdefault("reason", "管理员紧急暂停" if paused else "管理员解除紧急暂停")
-    self._update_wallet_automation(payload)
+    _apply_wallet_automation(self, owner, payload, actor)

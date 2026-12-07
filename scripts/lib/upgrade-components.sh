@@ -198,6 +198,10 @@ noyra_migration_components_restore() {
   [[ $# -ge 3 ]] || return 2
   local -a paths=("$@")
   local index=0 path temporary
+  # Stop the watcher and its attached retry timer before replacing unit files.
+  if systemctl is-active --quiet noyra-target-activation.path; then
+    systemctl stop noyra-target-activation.path >/dev/null 2>&1 || return 1
+  fi
   if [[ "$MIGRATION_AGENT_WAS_ACTIVE" == true ]]; then
     systemctl stop noyra-migration-agent.service >/dev/null 2>&1 || return 1
   fi

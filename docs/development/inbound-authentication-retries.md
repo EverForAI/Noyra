@@ -23,6 +23,57 @@ being listed here. Protect their static secrets with HTTPS and trusted ingress;
 never log authentication headers or secret-bearing callback bodies. Possession of
 that secret is a different threat from repeating a previously authenticated event.
 
+
+## QQ AppSecret custody and rotation
+
+Noyra uses `credentials.app_secret` both when deriving the QQ callback
+verification key and when requesting outbound provider access tokens. The
+current verifier encodes the AppSecret as UTF-8, repeats/truncates those bytes
+to a 32-byte Ed25519 seed, and constructs the private key from that seed. Treat
+the AppSecret and the derived seed/private key as equivalent secrets. The
+platform derivation is part of the protocol contract; do not change it to a new
+KDF or domain prefix as an application-only security improvement.
+
+Provide the AppSecret only through the operator-authenticated transport
+configuration over HTTPS. Noyra stores credentials in a private per-transport
+secret file; the database keeps the secret reference, not the credential value.
+Do not put the AppSecret or derived key in Git, callback URLs,
+logs, proxy captures, screenshots, or support reports. Backups containing the
+transport secret store must receive the same protection as other secret-bearing
+backups.
+
+A QQ transport configuration creates a new `transport_id`; it is not an
+in-place credential edit. Rotation therefore changes the route identity used by
+callback URLs, inbound bindings, reply context, and delivery/retry records.
+Coordinate the provider-side credential reset and local configuration in a
+maintenance window. Do not assume QQ permits old and new AppSecrets to overlap,
+or assume a particular access-token invalidation window; verify the provider's
+current behavior for the application being rotated.
+
+1. Record non-secret application/transport identifiers and identify any
+   pending or uncertain deliveries. Do not copy old delivery state to a new
+   transport or blindly replay it.
+2. Use QQ's supported process to obtain/reset the replacement AppSecret, then
+   configure a replacement QQ transport with that secret. Update the provider's
+   callback URL to the replacement route and recreate only the intended
+   bindings and outbound route. Keep the secret out of command history and
+   diagnostic output.
+3. Verify the authenticated address-validation callback, a normal inbound
+   message, and an outbound test using the replacement transport. Real-provider
+   verification is a deployment acceptance step; synthetic signature tests do
+   not establish it.
+4. After the replacement path is verified, revoke the old local transport and
+   reconcile any outstanding deliveries using their original transport
+   identity. If validation fails, keep the affected path paused and use the
+   provider's supported recovery process; a revoked or compromised secret is
+   not a safe rollback credential.
+
+Disabling or revoking a Noyra transport does not revoke the provider-side
+AppSecret. Conversely, changing that provider secret does not clean up old local
+transport records. Track both actions explicitly. Do not use legacy HMAC as an
+automatic rotation fallback: it is accepted only when a separate
+`webhook_secret` is explicitly configured.
+
 ## WeChat configuration and compatibility
 
 Configure the platform's encrypted callback mode and supply the matching

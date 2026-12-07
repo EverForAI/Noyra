@@ -86,6 +86,37 @@ def test_action_diagnostic_projects_failure_sites_without_private_payload(tmp_pa
         assert status == 1
         assert report["status"] == "corrupt"
         assert secret not in json.dumps(report)
-        assert any(site["function"] == "_provenance_int" for site in report["sites"])
+        assert any(
+            site["file"] == "integrity_provenance.py" and site["function"] == "_provenance_int"
+            for site in report["sites"]
+        )
+        assert {site["audit_action"] for site in report["sites"] if "audit_action" in site} == {
+            "model_resource_discovery_succeeded"
+        }
+    finally:
+        kernel.close()
+
+
+def test_action_diagnostic_omits_unrecognized_audit_action_values(tmp_path: Path) -> None:
+    kernel = _active_kernel(tmp_path, "Noyra-unknown-action-diagnostic")
+    try:
+        private_value = "synthetic_private_action_value"
+        with kernel.database.transaction() as connection:
+            connection.execute(
+                "INSERT INTO audit_records VALUES(?,?,?,?,?,?)",
+                (
+                    "audit_unknown_action",
+                    kernel.subject_id,
+                    private_value,
+                    "web-operator",
+                    "{}",
+                    utc_now(),
+                ),
+            )
+        report, status = _diagnose(kernel.database.path)
+        assert status == 1
+        assert any(site["file"] == "integrity_provenance.py" for site in report["sites"])
+        assert all("audit_action" not in site for site in report["sites"])
+        assert private_value not in json.dumps(report)
     finally:
         kernel.close()

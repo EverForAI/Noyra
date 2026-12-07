@@ -26,7 +26,11 @@ def test_real_systemd_credentials_survive_restart_without_state_copies(tmp_path:
         pytest.skip("requires a root-run systemd test host")
     import pwd
 
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from noyra.core.types import canonical_json
     from noyra.wallet.keystore import create_keystore
+    from test_signer_order_approval import signed_payload
 
     account = pwd.getpwnam("nobody")
     root = Path(tempfile.mkdtemp(prefix="noyra-credential-test-", dir="/run"))
@@ -40,12 +44,19 @@ def test_real_systemd_credentials_survive_restart_without_state_copies(tmp_path:
         "wallet-password": "  synthetic mounted wallet password  ",
         "sepolia-rpc-url": "https://rpc.example/synthetic",
         "signer-token": "synthetic-systemd-bearer",
+        "transfer-policy": canonical_json(
+            signed_payload(Ed25519PrivateKey.generate(), [], enabled=False)
+        ),
     }
     probe = root / "probe.py"
     probe.write_text(
         r"""
+import io
+import json
 import os
+import tempfile
 import time
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 from noyra import __main__
@@ -59,7 +70,7 @@ password = read_password_credential(credential_root / 'wallet-password')
 assert password == '  synthetic mounted wallet password  '
 assert read_secret_file(credential_root / 'signer-token') == 'synthetic-systemd-bearer'
 assert read_secret_file(credential_root / 'sepolia-rpc-url') == 'https://rpc.example/synthetic'
-for name in ('wallet-password', 'sepolia-rpc-url', 'signer-token'):
+for name in ('wallet-password', 'sepolia-rpc-url', 'signer-token', 'transfer-policy'):
     path = credential_root / name
     assert path.stat().st_uid in {0, os.geteuid()}
     assert not path.stat().st_mode & 0o027
@@ -75,6 +86,21 @@ class Server:
     def __init__(self, engine, *, bearer_token, host, port):
         assert bearer_token == 'synthetic-systemd-bearer'
         assert host == '127.0.0.1' and port == 8780
+        with tempfile.TemporaryDirectory(dir=state) as directory:
+            snapshot = Path(directory) / 'snapshot.sqlite3'
+            engine.state.connection.execute('VACUUM INTO ?', (str(snapshot),))
+            original = snapshot.read_bytes()
+            output = io.StringIO()
+            with redirect_stdout(output):
+                __main__._signer_state_command([
+                    'preflight', '--snapshot', str(snapshot),
+                    '--policy-credential', str(credential_root / 'transfer-policy'),
+                ])
+            report = json.loads(output.getvalue())
+            assert report['request_count'] == 0
+            assert report['independent_order_approval_required']
+            assert not report['policy_enabled'] and not report['history_blocks_transfers']
+            assert snapshot.read_bytes() == original
         with (state / 'ready').open('a') as stream:
             stream.write(str(os.getpid()) + '\n')
     def serve_forever(self):
@@ -95,6 +121,7 @@ with (
         '--wallet-password-credential', str(credential_root / 'wallet-password'),
         '--rpc-url-credential', str(credential_root / 'sepolia-rpc-url'),
         '--bearer-token-credential', str(credential_root / 'signer-token'),
+        '--policy-credential', str(credential_root / 'transfer-policy'),
     ])
 """,
         encoding="utf-8",

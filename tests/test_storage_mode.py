@@ -3,10 +3,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from noyra.core import storage_mode
 from noyra.core.storage_mode import (
     BACKUP_STORAGE_IDENTITY_FORMAT,
     STORAGE_IDENTITY_FORMAT,
@@ -154,6 +157,47 @@ def test_reparse_check_walks_existing_ancestors(tmp_path: Path) -> None:
         pytest.skip("symbolic links are unavailable")
     with pytest.raises(StorageUnavailableError, match="storage_symlink_rejected"):
         detect_storage_layout(data)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux mount namespace contract")
+@pytest.mark.parametrize("mounted", [False, True], ids=["same-filesystem-bind", "separate-volume"])
+def test_storage_probe_requires_separate_filesystem_even_at_exact_mountpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mounted: bool
+) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    source = "/dev/mapper/test-volume" if mounted else "/dev/main-disk[/var/lib/test-data]"
+    original_stat = Path.stat
+
+    def path_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        real = original_stat(path, follow_symlinks=follow_symlinks)
+        if path == data and mounted:
+            fields = list(real)
+            fields[2] = original_stat(data.parent).st_dev + 1
+            return os.stat_result(fields)
+        return real
+
+    def findmnt(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        path = args[-1]
+        if "--fstab" in args:
+            return subprocess.CompletedProcess(args, 1, "", "")
+        if path == str(data):
+            return subprocess.CompletedProcess(args, 0, f"{source} {path}\n", "")
+        assert path == str(backups)
+        return subprocess.CompletedProcess(args, 0, f"/dev/main-disk {tmp_path}\n", "")
+
+    monkeypatch.setattr(Path, "stat", path_stat)
+    monkeypatch.setattr(storage_mode, "subprocess", SimpleNamespace(run=findmnt))
+    monkeypatch.setenv("NOYRA_EXPECTED_STORAGE_MODE", "dedicated_mount")
+
+    layout = detect_storage_layout(data, backups)
+
+    assert layout.data_device == source
+    assert layout.runtime_ready is mounted
+    assert layout.mode == (StorageMode.DEDICATED_MOUNT if mounted else StorageMode.UNAVAILABLE)
+    assert layout.reason_code == (None if mounted else "storage_mount_missing")
 
 
 def test_dedicated_marker_without_mount_fails_closed(

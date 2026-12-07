@@ -218,8 +218,10 @@ def _wallet_command(arguments: list[str]) -> None:
 
 def _signer_command(arguments: list[str]) -> None:
     from noyra.core.credentials import read_secret_file
-    from noyra.signer_service import CHAIN_ID, HTTPRPC, SignerEngine, SignerHTTPServer, SignerState
+    from noyra.signer_policy import CHAIN_ID, MAX_POLICY_CREDENTIAL_BYTES, SignerPolicy
+    from noyra.signer_service import HTTPRPC, SignerEngine, SignerHTTPServer, SignerState
     from noyra.wallet.keystore import load_account, read_password_credential
+    from noyra.wallet.types import canonical_evm_address
 
     parser = argparse.ArgumentParser(prog="python -m noyra signer")
     parser.add_argument("--keystore", type=Path, required=True)
@@ -227,6 +229,7 @@ def _signer_command(arguments: list[str]) -> None:
     parser.add_argument("--wallet-password-credential", type=Path, required=True)
     parser.add_argument("--rpc-url-credential", type=Path, required=True)
     parser.add_argument("--bearer-token-credential", type=Path, required=True)
+    parser.add_argument("--policy-credential", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8780)
     parser.add_argument("--chain-id", type=int, default=CHAIN_ID)
@@ -236,21 +239,106 @@ def _signer_command(arguments: list[str]) -> None:
     password = read_password_credential(options.wallet_password_credential)
     token = read_secret_file(options.bearer_token_credential, label="signer bearer credential")
     rpc_url = read_secret_file(options.rpc_url_credential, label="signer RPC credential")
-    account = load_account(options.keystore, password)
-    state = SignerState.open(options.state)
-    engine = SignerEngine(
-        account=account,
-        signer_id="staging-signer-01",
-        chain_id=options.chain_id,
-        rpc=HTTPRPC(rpc_url, options.chain_id),
-        state=state,
-    )
-    server = SignerHTTPServer(engine, bearer_token=token, host=options.host, port=options.port)
+    signer_id = "staging-signer-01"
     try:
-        server.serve_forever()
+        policy = SignerPolicy.from_json(
+            read_secret_file(
+                options.policy_credential,
+                label="signer policy credential",
+                max_bytes=MAX_POLICY_CREDENTIAL_BYTES,
+            ),
+            expected_signer_id=signer_id,
+        )
+    except ValueError:
+        raise SystemExit("signer policy configuration is invalid") from None
+    account = load_account(options.keystore, password)
+    if policy.source_address != canonical_evm_address(account.address):
+        raise SystemExit("signer policy does not match wallet")
+    rpc = HTTPRPC(rpc_url, options.chain_id)
+    try:
+        state = SignerState.open(options.state)
+        try:
+            engine = SignerEngine(
+                account=account,
+                signer_id=signer_id,
+                chain_id=options.chain_id,
+                rpc=rpc,
+                state=state,
+                policy=policy,
+            )
+            server = SignerHTTPServer(
+                engine, bearer_token=token, host=options.host, port=options.port
+            )
+            try:
+                server.serve_forever()
+            finally:
+                server.server_close()
+        finally:
+            state.close()
     finally:
-        server.server_close()
-        state.close()
+        rpc.close()
+
+
+def _signer_state_command(arguments: list[str]) -> None:
+    import sqlite3
+
+    from noyra.core.credentials import read_secret_file
+    from noyra.core.deadline import operation_deadline
+    from noyra.signer_policy import MAX_POLICY_CREDENTIAL_BYTES, SignerPolicy
+    from noyra.signer_service import HTTPRPC, SignerError
+    from noyra.signer_state_admin import preflight, reconcile
+
+    parser = argparse.ArgumentParser(prog="python -m noyra signer-state")
+    commands = parser.add_subparsers(dest="action", required=True)
+    inspect = commands.add_parser("preflight", help="inspect a standalone signer database snapshot")
+    inspect.add_argument("--snapshot", type=Path, required=True)
+    apply = commands.add_parser("reconcile", help="record finalized inclusion for a stored request")
+    apply.add_argument("--state", type=Path, required=True)
+    apply.add_argument("--request-id", required=True)
+    apply.add_argument("--tx-hash", required=True)
+    apply.add_argument("--review-reference", required=True)
+    apply.add_argument("--rpc-url-credential", type=Path, required=True)
+    for command in (inspect, apply):
+        command.add_argument("--policy-credential", type=Path, required=True)
+    options = parser.parse_args(arguments)
+    try:
+        policy = SignerPolicy.from_json(
+            read_secret_file(
+                options.policy_credential,
+                label="signer policy credential",
+                max_bytes=MAX_POLICY_CREDENTIAL_BYTES,
+            ),
+            expected_signer_id="staging-signer-01",
+        )
+        result: dict[str, object]
+        if options.action == "preflight":
+            result = dict(preflight(options.snapshot, policy))
+        else:
+            rpc = HTTPRPC(
+                read_secret_file(options.rpc_url_credential, label="signer RPC credential"),
+                policy.chain_id,
+            )
+            try:
+                with operation_deadline(30.0):
+                    result = reconcile(
+                        options.state,
+                        policy,
+                        rpc,
+                        request_id=options.request_id,
+                        tx_hash=options.tx_hash,
+                        review_reference=options.review_reference,
+                    )
+            finally:
+                rpc.close()
+    except SignerError as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(2) from None
+    except (OSError, sqlite3.Error, ValueError, TypeError, TimeoutError):
+        print("signer state operation failed", file=sys.stderr)
+        raise SystemExit(2) from None
+    print(json.dumps(result, sort_keys=True))
+    if options.action == "preflight" and result["history_blocks_transfers"]:
+        raise SystemExit(1)
 
 
 def main() -> None:
@@ -280,6 +368,9 @@ def main() -> None:
         return
     if len(sys.argv) > 1 and sys.argv[1] == "wallet":
         _wallet_command(sys.argv[2:])
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "signer-state":
+        _signer_state_command(sys.argv[2:])
         return
     if len(sys.argv) > 1 and sys.argv[1] == "signer":
         _signer_command(sys.argv[2:])

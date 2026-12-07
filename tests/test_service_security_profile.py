@@ -16,6 +16,7 @@ from pydantic import SecretStr, ValidationError
 
 from noyra.core.at_rest import _windows_harden
 from noyra.core.types import content_hash
+from noyra.http_routes.auth import _verify_trusted_proxy_principal_request_bound
 from noyra.service import (
     NoyraHTTPServer,
     ServiceSettings,
@@ -144,6 +145,79 @@ def test_trusted_proxy_principal_requires_fresh_request_bound_signature() -> Non
     assert verify(candidate_timestamp="1699999939") is None
     assert verify(candidate_method="GET") is None
     assert verify(candidate_path=path + "?task=another") is None
+
+
+def test_request_bound_proxy_principal_v2_binds_body_target_and_nonce() -> None:
+    principal = "alice@example.test"
+    timestamp = "1700000000"
+    method = "POST"
+    target = "/api/admin/migration/proposals/proposal-1/approve?source=operator"
+    body = b'{"idempotency_key":"review-1"}'
+    body_digest = hashlib.sha256(body).hexdigest()
+    nonce = "n" * 32
+    key = "proxy-signing-key-that-is-at-least-32-bytes"
+    message = "\n".join(
+        (
+            "noyra-authenticated-principal/v2",
+            principal,
+            timestamp,
+            method,
+            target,
+            body_digest,
+            nonce,
+        )
+    ).encode("ascii")
+    signature = hmac.new(key.encode(), message, hashlib.sha256).hexdigest()
+
+    def verify(
+        *,
+        candidate_principal: str = principal,
+        candidate_timestamp: str = timestamp,
+        candidate_peer: str = "127.0.0.1",
+        candidate_method: str = method,
+        candidate_target: str = target,
+        candidate_nonce: str = nonce,
+        candidate_body_digest: str = body_digest,
+        candidate_actual_body_digest: str = body_digest,
+        candidate_version: str = "2",
+        now: int = int(timestamp),
+    ) -> Any:
+        return _verify_trusted_proxy_principal_request_bound(
+            candidate_principal,
+            candidate_timestamp,
+            signature,
+            candidate_peer,
+            protocol_version=candidate_version,
+            nonce=candidate_nonce,
+            body_sha256=candidate_body_digest,
+            actual_body_sha256=candidate_actual_body_digest,
+            trusted_proxy_cidrs=("127.0.0.1/32",),
+            hmac_key=SecretStr(key),
+            method=candidate_method,
+            request_target=candidate_target,
+            now=now,
+        )
+
+    assertion = verify()
+    assert assertion is not None
+    assert assertion.principal == principal
+    assert assertion.nonce_digest == hashlib.sha256(nonce.encode("ascii")).hexdigest()
+    assert assertion.request_digest == hashlib.sha256(message).hexdigest()
+    assert (
+        verify(
+            candidate_actual_body_digest=hashlib.sha256(
+                b'{"idempotency_key":"changed"}'
+            ).hexdigest()
+        )
+        is None
+    )
+    assert verify(candidate_body_digest="0" * 64) is None
+    assert verify(candidate_target=target + "&proposal=other") is None
+    assert verify(candidate_nonce="m" * 32) is None
+    assert verify(candidate_version="1") is None
+    assert verify(candidate_method="GET") is None
+    assert verify(candidate_peer="192.0.2.12") is None
+    assert verify(now=int(timestamp) + 61) is None
 
 
 def test_production_profile_rejects_insecure_non_loopback_listener() -> None:

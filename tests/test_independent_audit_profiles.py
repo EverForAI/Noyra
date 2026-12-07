@@ -115,7 +115,7 @@ def test_bootstrap_online_probe_and_restart_preserve_newer_state(tmp_path: Path)
 def test_active_and_environment_identity_survive_management_page_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("noyra.model.resources.MAX_RESOURCE_PAGE_SIZE", 1)
+    monkeypatch.setattr("noyra.model.resource_store.MAX_RESOURCE_PAGE_SIZE", 1)
     subject, _, target = stores(tmp_path)
     resources = CognitiveResourceStore(target.database, tmp_path / "secrets")
     proposal = CognitiveResourceGroupInput(

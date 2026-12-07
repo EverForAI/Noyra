@@ -11,10 +11,15 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from noyra.core.errors import IntegrityError
 from noyra.core.redaction import redact_secret_text
+from noyra.core.types import content_hash
 
 POLICY_KEY = "_autonomous_recipient_policy_v1"
 MAX_RECIPIENTS = 32
 FIXED_RECIPIENT_KEYS = ("recipient", "chat_id", "target", "to")
+
+
+def expression_outbox_event_id(interaction_id: str) -> str:
+    return "evt_outbox_" + content_hash(interaction_id)
 
 
 class OutreachDenied(PermissionError):

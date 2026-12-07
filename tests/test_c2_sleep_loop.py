@@ -254,7 +254,6 @@ async def test_deep_pool_outage_does_not_pause_sleep_after_restart(
     provider = FakeProvider(
         [ProviderResponse('{"summary":"Model reflection"}', ModelUsage(10, 10))]
     )
-    monkeypatch.setattr("noyra.model.resources.utc_now", lambda: now.isoformat())
 
     # The router schedules the initial wait from its own datetime clock.
     class ModelClock(datetime):
@@ -262,7 +261,9 @@ async def test_deep_pool_outage_does_not_pause_sleep_after_restart(
         def now(cls, tz: tzinfo | None = None) -> ModelClock:
             return cls.fromtimestamp(now.timestamp(), tz)
 
-    monkeypatch.setattr("noyra.model.resources.datetime", ModelClock)
+    for module in ("noyra.model.resource_store", "noyra.model.routed_gateway"):
+        monkeypatch.setattr(f"{module}.datetime", ModelClock)
+        monkeypatch.setattr(f"{module}.utc_now", lambda: now.isoformat())
 
     def make_loop(owner: SubjectKernel) -> tuple[AutonomyLoop, RoutedModelGateway]:
         database, subject = owner.database, owner.subject_id

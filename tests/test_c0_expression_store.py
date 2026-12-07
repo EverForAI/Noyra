@@ -330,6 +330,194 @@ class ExpressionStoreTestCase(unittest.IsolatedAsyncioTestCase):
             await dispatcher.aclose()
         self.assertNotEqual(first.transport_id, second.transport_id)
 
+    async def test_disabled_expression_transport_waits_without_starving_active_route(self) -> None:
+        paused = self.transports.configure(
+            self.subject,
+            TransportInput(
+                channel="webhook", label="paused", endpoint="https://paused.example/send"
+            ),
+            actor="operator",
+        )
+        active = self.transports.configure(
+            self.subject,
+            TransportInput(
+                channel="webhook", label="active", endpoint="https://active.example/send"
+            ),
+            actor="operator",
+        )
+        self.store.ensure_grants(enabled=True, rate=20)
+
+        async def queue_message(transport: TransportRecord, recipient: str, body: str) -> str:
+            self.authorize_contact(transport, recipient)
+            proposal = ExpressionProposal(
+                operation="message",
+                body=body,
+                recipient=recipient,
+                transport_id=transport.transport_id,
+                reason="Synthetic queue fairness fixture",
+            )
+            action = self.prepare(proposal)
+            receipt = self.store.execute(action, proposal, review_call_id=await self.review(action))
+            return str(receipt["interaction_id"])
+
+        paused_interaction = await queue_message(paused, "paused-recipient", "Paused route")
+        active_interaction = await queue_message(active, "active-recipient", "Active route")
+        self.transports.disable(
+            paused.transport_id,
+            reason="pause queued route",
+            actor="operator",
+            subject_id=self.subject,
+        )
+        requests: list[str] = []
+
+        async def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(str(request.url))
+            return httpx.Response(200, json={"ok": True, "message_id": "fairness"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            dispatcher = DeliveryDispatcher(self.db, self.transports, client=client)
+            delivered = await dispatcher.deliver_pending(self.subject, limit=10)
+            self.assertEqual([item.interaction_id for item in delivered], [active_interaction])
+            self.assertEqual(requests, ["https://active.example/send"])
+            with self.db.read_transaction() as connection:
+                paused_delivery = connection.execute(
+                    "SELECT transport_id,status,attempts FROM interaction_deliveries "
+                    "WHERE interaction_id=?",
+                    (paused_interaction,),
+                ).fetchone()
+            self.assertEqual(paused_delivery["transport_id"], paused.transport_id)
+            self.assertEqual(paused_delivery["status"], "queued")
+            self.assertEqual(paused_delivery["attempts"], 0)
+
+            self.transports.enable(
+                paused.transport_id,
+                reason="resume queued route",
+                actor="operator",
+                subject_id=self.subject,
+            )
+            resumed = await dispatcher.deliver_pending(self.subject, limit=10)
+            self.assertEqual([item.interaction_id for item in resumed], [paused_interaction])
+            self.assertEqual(
+                requests,
+                ["https://active.example/send", "https://paused.example/send"],
+            )
+            await dispatcher.aclose()
+
+    async def test_revoked_expression_transport_cancels_pending_route_without_starvation(
+        self,
+    ) -> None:
+        revoked = self.transports.configure(
+            self.subject,
+            TransportInput(
+                channel="webhook", label="revoked", endpoint="https://revoked.example/send"
+            ),
+            actor="operator",
+        )
+        active = self.transports.configure(
+            self.subject,
+            TransportInput(
+                channel="webhook",
+                label="still-active",
+                endpoint="https://still-active.example/send",
+            ),
+            actor="operator",
+        )
+        self.store.ensure_grants(enabled=True, rate=20)
+
+        async def queue_message(transport: TransportRecord, recipient: str, body: str) -> str:
+            self.authorize_contact(transport, recipient)
+            proposal = ExpressionProposal(
+                operation="message",
+                body=body,
+                recipient=recipient,
+                transport_id=transport.transport_id,
+                reason="Synthetic revoked-route fixture",
+            )
+            action = self.prepare(proposal)
+            receipt = self.store.execute(action, proposal, review_call_id=await self.review(action))
+            return str(receipt["interaction_id"])
+
+        revoked_interaction = await queue_message(revoked, "revoked-recipient", "Revoked route")
+        active_interaction = await queue_message(active, "still-active-recipient", "Active route")
+        calls: list[str] = []
+
+        async def respond(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            return httpx.Response(200, json={"ok": True, "message_id": "active"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            dispatcher = DeliveryDispatcher(self.db, self.transports, client=client)
+            self.assertEqual(dispatcher.enqueue_pending(self.subject), 2)
+            self.transports.revoke(
+                revoked.transport_id,
+                reason="permanently revoke queued route",
+                actor="operator",
+                subject_id=self.subject,
+            )
+            with self.db.read_transaction() as connection:
+                cancelled = connection.execute(
+                    "SELECT status,last_error FROM interaction_deliveries WHERE interaction_id=?",
+                    (revoked_interaction,),
+                ).fetchone()
+            self.assertEqual(cancelled["status"], "cancelled")
+            self.assertEqual(cancelled["last_error"], "transport revoked")
+            # Before the new revocation transaction, old databases could
+            # retain a queue entry referring to a revoked transport.
+            with self.db.transaction() as connection:
+                connection.execute(
+                    "UPDATE interaction_deliveries SET status='queued',last_error=NULL "
+                    "WHERE interaction_id=?",
+                    (revoked_interaction,),
+                )
+            delivered = await dispatcher.deliver_pending(self.subject, limit=1)
+            with self.db.read_transaction() as connection:
+                reconciled = connection.execute(
+                    "SELECT status,attempts FROM interaction_deliveries WHERE interaction_id=?",
+                    (revoked_interaction,),
+                ).fetchone()
+            self.assertEqual(tuple(reconciled), ("cancelled", 0))
+            self.assertEqual([item.interaction_id for item in delivered], [active_interaction])
+            self.assertEqual(calls, ["https://still-active.example/send"])
+
+            # A route revoked before it has a delivery row is also terminalized
+            # when the outbox is next materialized; it cannot hold the head of
+            # the bounded interaction scan.
+            self.transports.disable(
+                active.transport_id,
+                reason="leave no alternative route for revoked-outbox check",
+                actor="operator",
+                subject_id=self.subject,
+            )
+            late_revoked = self.transports.configure(
+                self.subject,
+                TransportInput(
+                    channel="webhook",
+                    label="late-revoked",
+                    endpoint="https://late-revoked.example/send",
+                ),
+                actor="operator",
+            )
+            late_interaction = await queue_message(
+                late_revoked, "late-recipient", "Late revoked route"
+            )
+            self.transports.revoke(
+                late_revoked.transport_id,
+                reason="revoke before enqueue",
+                actor="operator",
+                subject_id=self.subject,
+            )
+            self.assertEqual(dispatcher.enqueue_pending(self.subject, limit=10), 1)
+            with self.db.read_transaction() as connection:
+                late_cancelled = connection.execute(
+                    "SELECT transport_id,status,last_error FROM interaction_deliveries "
+                    "WHERE interaction_id=?",
+                    (late_interaction,),
+                ).fetchone()
+            self.assertEqual(late_cancelled["transport_id"], late_revoked.transport_id)
+            self.assertEqual(late_cancelled["status"], "cancelled")
+            self.assertEqual(late_cancelled["last_error"], "transport revoked")
+            await dispatcher.aclose()
+
     async def test_fixed_route_message_really_delivers_once_and_unknown_is_not_retried(
         self,
     ) -> None:
@@ -382,9 +570,15 @@ class ExpressionStoreTestCase(unittest.IsolatedAsyncioTestCase):
             dispatcher = DeliveryDispatcher(self.db, self.transports, client=client)
             results = await dispatcher.deliver_pending(self.subject)
             self.assertEqual(results[0].status, "unknown")
+            unknown_id = results[0].delivery_id
             self.assertEqual(await dispatcher.deliver_pending(self.subject), [])
-            self.assertEqual(len(calls), 2)
             await dispatcher.aclose()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(unknown)) as client:
+            restarted = DeliveryDispatcher(Database(self.db.path), self.transports, client=client)
+            self.assertEqual(await restarted.deliver_pending(self.subject), [])
+            self.assertEqual(restarted.get_delivery(unknown_id).status, "unknown")
+            self.assertEqual(len(calls), 2)
+            await restarted.aclose()
 
     async def test_outreach_revocation_fences_draft_and_queue_after_reauthorization(self) -> None:
         transport = self.transports.configure(

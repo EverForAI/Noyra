@@ -500,7 +500,7 @@ async def test_route_lock_setup_failure_releases_all_owners(
 
     with monkeypatch.context() as patch:
         if failure == "digest":
-            patch.setattr("noyra.model.resources.content_hash", fail_digest)
+            patch.setattr("noyra.model.routed_gateway.content_hash", fail_digest)
             with pytest.raises(ValueError, match="synthetic digest"):
                 await complete(gateway, subject, "once")
         else:

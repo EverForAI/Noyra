@@ -18,6 +18,23 @@ RECOVERY_FORMAT = "project-execution-review-release/v1"
 EVENT_TYPE = "project_execution_review_released"
 LOCAL_OUTPUTS = frozenset({"research_note", "knowledge_collection", "software_prototype"})
 AMBIGUOUS = frozenset({"executing", "unknown"})
+_PENDING_EFFECT_QUERIES = (
+    (
+        "actions",
+        "SELECT EXISTS(SELECT 1 FROM actions WHERE subject_id=? AND status IN (?,?,?))",
+        ("prepared", "executing", "unknown"),
+    ),
+    (
+        "model_calls",
+        "SELECT EXISTS(SELECT 1 FROM model_calls WHERE subject_id=? AND status IN (?,?,?))",
+        ("prepared", "executing", "unknown"),
+    ),
+    (
+        "model_attempts",
+        "SELECT EXISTS(SELECT 1 FROM model_attempts WHERE subject_id=? AND status IN (?,?,?))",
+        ("authorized", "executing", "unknown"),
+    ),
+)
 
 
 def release_event_id(subject_id: str, execution_id: str) -> str:
@@ -111,18 +128,8 @@ def read_release(connection: Any, database: Database, execution: Any) -> dict[st
 
 def pending_effects(connection: Any, subject_id: str) -> dict[str, int]:
     result = {}
-    for table, statuses in (
-        ("actions", ("prepared", "executing", "unknown")),
-        ("model_calls", ("prepared", "executing", "unknown")),
-        ("model_attempts", ("authorized", "executing", "unknown")),
-    ):
-        marks = ",".join("?" for _ in statuses)
-        result[table] = int(
-            connection.execute(
-                f"SELECT EXISTS(SELECT 1 FROM {table} WHERE subject_id=? AND status IN ({marks}))",
-                (subject_id, *statuses),
-            ).fetchone()[0]
-        )
+    for table, query, statuses in _PENDING_EFFECT_QUERIES:
+        result[table] = int(connection.execute(query, (subject_id, *statuses)).fetchone()[0])
     counts = delivery_status_counts(connection, subject_id)
     result["deliveries"] = int(any(counts.get(s, 0) for s in ("queued", "sending", "unknown")))
     return result

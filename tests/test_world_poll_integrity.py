@@ -167,6 +167,22 @@ def test_timezone_offsets_are_compared_as_instants(
     WorldIntegrity(database).verify(SUBJECT)
 
 
+def test_read_and_upsert_cannot_adopt_another_subjects_source(
+    context: tuple[Database, SourceRecord],
+) -> None:
+    database, source = context
+    other = "other-poll-subject"
+    IdentityStore(database).ensure(other, content_hash(other))
+    ingest(database, source, "one")
+    polls = SourcePollStore(database)
+    assert polls.last_checked_at(other, source.source_id) is None
+    with pytest.raises(sqlite3.IntegrityError, match="world poll subject mismatch"):
+        polls.failed(other, source.source_id, T2)
+    assert polls.last_checked_at(SUBJECT, source.source_id) == T1
+    with database.read_transaction() as connection:
+        assert connection.execute("SELECT checks FROM world_poll_state").fetchone()[0] == 1
+
+
 def test_poll_hash_tampering_is_detected(context: tuple[Database, SourceRecord]) -> None:
     database, source = context
     ingest(database, source, "one")
@@ -200,6 +216,15 @@ def test_semantically_invalid_poll_with_recomputed_hash_is_detected(
     database, source = context
     ingest(database, source, "one")
     update_poll(database, **{column: value})
+    # A valid checksum is not enough to admit another poll or silently reset
+    # corrupt counters. Cache completeness checks still belong to the audit.
+    if column != "new_item_versions":
+        with database.read_transaction() as connection:
+            before = tuple(connection.execute("SELECT * FROM world_poll_state").fetchone())
+        with pytest.raises(IntegrityError, match="world poll state"):
+            SourcePollStore(database).failed(SUBJECT, source.source_id, T2)
+        with database.read_transaction() as connection:
+            assert tuple(connection.execute("SELECT * FROM world_poll_state").fetchone()) == before
     with pytest.raises(IntegrityError, match=r"world (poll state|feed seen)"):
         WorldIntegrity(database).verify(SUBJECT)
 

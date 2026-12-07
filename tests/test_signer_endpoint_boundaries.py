@@ -25,7 +25,7 @@ from eth_account import Account
 from noyra.signer_service import SignerEngine, SignerHTTPServer, SignerState
 from noyra.wallet.config import configured_wallet_signer_from_env
 from noyra.wallet.execution import HTTPSWalletSigner, WalletExecutionError
-from test_signer_service import ADDRESS, CHAIN_ID, TOKEN, FakeRPC, native_transfer
+from test_signer_service import ADDRESS, CHAIN_ID, TOKEN, FakeRPC, native_transfer, policy_for_tests
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +39,7 @@ def isolated_wallet_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "SIGNER_BEARER_TOKEN_FILE",
         "SIGNER_BEARER_TOKEN_CREDENTIAL",
         "SIGNER_TIMEOUT_SECONDS",
+        "SIGNER_TRANSFER_PROTOCOL",
         "KEYSTORE_PATH",
         "LOCAL_KEYSTORE_PATH",
         "PASSWORD_FILE",
@@ -109,6 +110,7 @@ def frontend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Fronte
         chain_id=CHAIN_ID,
         rpc=rpc,
         state=state,
+        policy=policy_for_tests(),
     )
     origin = SignerHTTPServer(engine, bearer_token=TOKEN, port=0)
     fixture = Frontend(origin, "", trust, rpc)
@@ -196,14 +198,17 @@ def test_https_frontend_can_use_the_loopback_origin_protocol_without_reconfiguri
             signer_id="staging-signer-01",
             wallet_address=ADDRESS,
             bearer_token=TOKEN,
+            transfer_protocol=2,
             client=client,
         ) as signer,
     ):
         assert len(signer.prove_migration_identity(proof_context())) == 64
         assert signer.get_pending_nonce(ADDRESS, chain_id=CHAIN_ID) == 0
         assert signer.get_fee_quote(native_transfer()) == (25200, "2000000000")
-        first = signer.sign_and_broadcast(native_transfer(), request_id="synthetic-once")
-        assert signer.sign_and_broadcast(native_transfer(), request_id="synthetic-once") == first
+        first = signer.sign_and_broadcast(native_transfer(), request_id="synthetic:attempt:1")
+        assert (
+            signer.sign_and_broadcast(native_transfer(), request_id="synthetic:attempt:1") == first
+        )
         assert signer.get_receipt(first.tx_hash, chain_id=CHAIN_ID) is None
     assert frontend.origin.server_address[0] == "127.0.0.1"
     assert frontend.origin.url.startswith("http://127.0.0.1:")
@@ -212,8 +217,8 @@ def test_https_frontend_can_use_the_loopback_origin_protocol_without_reconfiguri
         "/migration-identity",
         "/v1/nonce",
         "/v1/fee-quote",
-        "/v1/transfer",
-        "/v1/transfer",
+        "/v2/transfer",
+        "/v2/transfer",
         "/v1/receipt",
     ]
 
@@ -353,6 +358,7 @@ def test_environment_selects_https_frontend_and_never_uses_the_origin_url(
     monkeypatch.setenv("NOYRA_WALLET_SIGNER_ID", "staging-signer-01")
     monkeypatch.setenv("NOYRA_WALLET_SIGNER_ADDRESS", ADDRESS)
     monkeypatch.setenv("NOYRA_WALLET_SIGNER_BEARER_TOKEN", TOKEN)
+    monkeypatch.setenv("NOYRA_WALLET_SIGNER_TRANSFER_PROTOCOL", "2")
     with frontend.client() as client:
 
         def factory(endpoint: str, **kwargs: Any) -> HTTPSWalletSigner:
@@ -363,6 +369,7 @@ def test_environment_selects_https_frontend_and_never_uses_the_origin_url(
         signer = config.configured_wallet_signer_from_env()
         assert isinstance(signer, HTTPSWalletSigner)
         assert signer.endpoint == frontend.url and signer.endpoint != frontend.origin.url
+        assert signer.transfer_protocol == 2
         assert len(signer.prove_migration_identity(proof_context())) == 64
     assert frontend.paths == ["/migration-identity"]
     assert frontend.rpc.sent_raw_transactions == []

@@ -11,15 +11,17 @@ from noyra.core.actions import ActionLedger
 from noyra.core.backup_retention import BackupRetentionPolicy
 from noyra.core.provider_health import ProviderHealthStore
 from noyra.core.retention import (
+    DERIVED_RUNTIME_TABLES,
     RETENTION_REGISTRY,
     RetentionManager,
     RetentionPolicyConflict,
     RetentionSettings,
+    RetentionTableSpec,
     retention_registry_diagnostics,
     retention_retry_delay_seconds,
     validate_retention_run_row,
 )
-from noyra.core.types import content_hash
+from noyra.core.types import canonical_json, content_hash
 from noyra.model.ledger import ModelLedger
 from noyra.research.provider import SearchProviderStore
 from noyra.research.types import SearchProviderInput
@@ -49,6 +51,90 @@ def test_settings_defaults_and_bounds() -> None:
         RetentionSettings.from_env({"NOYRA_RETENTION_BATCH_SIZE": "501"})
     with pytest.raises(ValueError):
         RetentionSettings.from_env({"NOYRA_RETENTION_SEARCH_USE_HOURS": "1"})
+
+
+def test_retention_sql_specs_and_delete_dispatch_fail_closed(tmp_path: Any) -> None:
+    with pytest.raises(ValueError, match="retention table identifier is invalid"):
+        RetentionTableSpec(
+            "search_provider_uses'legacy",
+            "temporary_queue",
+            "delete",
+            "created_at",
+            ("use_id",),
+            "search_use_hours",
+        )
+    with pytest.raises(ValueError, match="retention key columns are invalid"):
+        RetentionTableSpec(
+            "search_provider_uses",
+            "temporary_queue",
+            "delete",
+            "created_at",
+            ("use_id'legacy",),
+            "search_use_hours",
+        )
+
+    database = Database(tmp_path / "retention-selector.sqlite3")
+    manager = RetentionManager(database)
+    for table in (
+        "search_provider_uses'legacy",
+        "model_calls",  # valid SQL identifier, but preserve-only
+        "retention_runs",  # registered, but count-retained rather than time-deleted
+    ):
+        with pytest.raises(ValueError, match="retention deletion table is not registered"):
+            manager._delete_table(
+                object(),
+                table,
+                "Noyra-retention-selector",
+                "2026-01-01T00:00:00+00:00",
+                1,
+                None,
+            )
+
+    assert len({spec.table for spec in RETENTION_REGISTRY}) == len(RETENTION_REGISTRY)
+    with pytest.raises(TypeError):
+        DERIVED_RUNTIME_TABLES["attacker_table"] = ("created_at", "id")  # type: ignore[index]
+    assert DERIVED_RUNTIME_TABLES["provider_health_attempts"] == ("occurred_at", "attempt_key")
+
+    class EmptyRows:
+        def fetchall(self) -> list[object]:
+            return []
+
+    class RecordingConnection:
+        statement: str | None = None
+        parameters: tuple[object, ...] | None = None
+
+        def execute(self, statement: str, parameters: tuple[object, ...]) -> EmptyRows:
+            self.statement = statement
+            self.parameters = parameters
+            return EmptyRows()
+
+    recording = RecordingConnection()
+    cursor = {
+        "occurred_at": "2020-01-01'legacy",
+        "attempt_key": "attempt'legacy",
+    }
+    assert manager._delete_table(
+        recording,
+        "provider_health_attempts",
+        "Noyra-retention-selector",
+        "2026-01-01T00:00:00+00:00",
+        3,
+        cursor,
+    ) == (0, None)
+    assert recording.statement == (
+        "SELECT attempt_key, occurred_at FROM provider_health_attempts "
+        "WHERE subject_id=? AND occurred_at < ? "
+        "AND (occurred_at > ? OR (occurred_at = ? AND attempt_key > ?)) "
+        "ORDER BY occurred_at, attempt_key LIMIT ?"
+    )
+    assert recording.parameters == (
+        "Noyra-retention-selector",
+        "2026-01-01T00:00:00+00:00",
+        cursor["occurred_at"],
+        cursor["occurred_at"],
+        cursor["attempt_key"],
+        3,
+    )
 
 
 def test_saved_policy_survives_restart_and_rejects_conflicts_and_corruption(tmp_path: Any) -> None:
@@ -511,8 +597,20 @@ def test_retention_failure_is_persisted_for_diagnostics(tmp_path: Any) -> None:
     IdentityStore(db).ensure(subject, content_hash({"subject": subject}))
     manager = RetentionManager(db)
     now = datetime.now(UTC).replace(microsecond=0)
+    with patch(
+        "noyra.core.provider_health.utc_now", return_value=(now - timedelta(days=60)).isoformat()
+    ):
+        ProviderHealthStore(db).record_attempt(subject, "model", "a", "attempt-a", True, 1, None)
+    original = manager._delete_table
 
-    with patch.object(manager, "_delete_table", side_effect=RuntimeError("locked")):
+    def interrupt_after_buckets(
+        connection: Any, table: str, subject_id: str, cutoff: str, limit: int, cursor: Any
+    ) -> tuple[int, Any]:
+        if table == "search_provider_uses":
+            raise RuntimeError("interrupted after deleting earlier candidates")
+        return original(connection, table, subject_id, cutoff, limit, cursor)
+
+    with patch.object(manager, "_delete_table", side_effect=interrupt_after_buckets):
         result = manager.run_batch(subject, now=now, allow_compaction=False)
         repeated = manager.run_batch(subject, now=now, allow_compaction=False)
 
@@ -527,6 +625,14 @@ def test_retention_failure_is_persisted_for_diagnostics(tmp_path: Any) -> None:
     assert latest["failed_reason"] == "RuntimeError"
     assert latest["failure_stage"] == "delete"
     assert latest["retry_at"] == repeated["retry_at"]
+    assert latest["next_cursor"]["provider_health_buckets"]["cursor"] is None
+    assert result["deleted_by_table"]["provider_health_buckets"] == 0
+    assert repeated["deleted_by_table"]["provider_health_buckets"] == 0
+    assert manager.estimate(subject, now=now)["provider_health_buckets"] == 1
+    restarted = RetentionManager(Database(db.path))
+    retry = restarted.run_batch(subject, now=now, allow_compaction=False)
+    assert retry["failed_reason"] is None
+    assert retry["deleted_by_table"]["provider_health_buckets"] == 1
 
 
 def test_retention_resumes_from_previous_keyset_cursor(tmp_path: Any) -> Any:
@@ -561,6 +667,84 @@ def test_retention_resumes_from_previous_keyset_cursor(tmp_path: Any) -> Any:
     assert observed[0] is None
     assert isinstance(observed[1], dict)
     assert observed[1]["bucket_start"] == old
+
+
+@pytest.mark.parametrize(
+    "history", ["checksum-mismatch", "invalid-position", "legacy-cutoff", "legacy-compatible"]
+)
+def test_retention_recovers_from_unusable_saved_position(tmp_path: Any, history: str) -> None:
+    db = Database(tmp_path / "noyra.sqlite3")
+    subject = "Noyra-retention-position"
+    other = "Noyra-retention-other"
+    for owner in (subject, other):
+        IdentityStore(db).ensure(owner, content_hash({"subject": owner}))
+    now = datetime(2026, 10, 18, 12, tzinfo=UTC)
+    old = (now - timedelta(days=60)).isoformat()
+    health = ProviderHealthStore(db)
+    with patch("noyra.core.provider_health.utc_now", return_value=old):
+        for owner, provider in ((subject, "a"), (subject, "b"), (other, "b")):
+            health.record_attempt(owner, "model", provider, f"attempt-{provider}", True, 1, None)
+
+    manager = RetentionManager(db, RetentionSettings(batch_size=1))
+    first = manager.run_batch(subject, now=now, allow_compaction=False)
+    table = "provider_health_buckets"
+    assert first["failed_reason"] is None
+    assert first["deleted_by_table"][table] == 1
+    saved = first["next_cursor"]
+    assert saved[table]["cursor"]["provider_id"] == "a"
+
+    if history == "invalid-position":
+        saved[table]["cursor"]["provider_id"] = ["malformed saved identifier"]
+    elif history != "legacy-compatible":
+        saved[table]["cursor"]["provider_id"] = "b"
+    if history in {"legacy-cutoff", "legacy-compatible"}:
+        del saved["_meta"]
+    if history == "legacy-cutoff":
+        saved[table]["cutoff"] = (now - timedelta(days=20)).isoformat()
+    with db.transaction() as connection:
+        if history == "checksum-mismatch":
+            connection.execute(
+                "UPDATE retention_runs SET next_cursor=? WHERE run_id=?",
+                (canonical_json(saved), first["run_id"]),
+            )
+        else:
+            state_hash = content_hash(
+                {
+                    "run_id": first["run_id"],
+                    "subject_id": subject,
+                    "deleted": first["deleted_by_table"],
+                    "protected": first["protected_rows"],
+                    "cursor": saved,
+                }
+            )
+            connection.execute(
+                "UPDATE retention_runs SET next_cursor=?, state_hash=? WHERE run_id=?",
+                (canonical_json(saved), state_hash, first["run_id"]),
+            )
+
+    restarted = RetentionManager(Database(db.path), RetentionSettings(batch_size=1))
+    candidate_cursors = []
+    original = restarted._delete_table
+
+    def observe_cursor(
+        connection: Any, table_name: str, owner: str, cutoff: str, limit: int, cursor: Any
+    ) -> tuple[int, Any]:
+        if table_name == table:
+            candidate_cursors.append(cursor)
+        return original(connection, table_name, owner, cutoff, limit, cursor)
+
+    with patch.object(restarted, "_delete_table", side_effect=observe_cursor):
+        resumed = restarted.run_batch(subject, now=now, allow_compaction=False)
+    assert candidate_cursors == [saved[table]["cursor"] if history == "legacy-compatible" else None]
+    assert resumed["failed_reason"] is None
+    assert resumed["deleted_by_table"][table] == 1
+    assert manager.estimate(subject, now=now)[table] == 0
+    assert manager.estimate(other, now=now)[table] == 1
+    with db.connection() as connection:
+        repaired = connection.execute(
+            "SELECT * FROM retention_runs WHERE run_id=?", (resumed["run_id"],)
+        ).fetchone()
+    validate_retention_run_row(repaired)
 
 
 def test_retention_resets_cursor_when_cutoff_advances_and_new_old_row_precedes_cursor(

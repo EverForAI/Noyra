@@ -579,6 +579,7 @@ class NoyraHTTPServer:
             production=settings.profile == "production",
             protected_signing=wallet_signer_requires_evidence(wallet_signer),
             testnet_signing=wallet_signer_is_testnet(wallet_signer),
+            require_separate_payment_approval=settings.wallet_require_separate_payment_approval,
         )
         self.wallet_acquisitions = WalletBalanceAcquisitionLedger(kernel.database)
         self.wallet_acquisition_runner = WalletBalanceAcquisitionRunner(self.wallet_acquisitions)
@@ -2004,6 +2005,9 @@ class NoyraService:
             retry_seconds=settings.integrity_retry_seconds,
             startup_deadline_seconds=settings.integrity_startup_deadline_seconds,
             periodic_deadline_seconds=settings.integrity_periodic_deadline_seconds,
+            sqlite_quick_check_deadline_seconds=(
+                settings.integrity_sqlite_quick_check_deadline_seconds
+            ),
             limits=IntegrityAuditLimits(
                 max_rows_per_check=settings.integrity_max_rows_per_check,
                 max_bytes_per_check=settings.integrity_max_bytes_per_check,

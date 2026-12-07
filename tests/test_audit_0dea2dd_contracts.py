@@ -3,16 +3,21 @@ from __future__ import annotations
 import ast
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from noyra.core import SubjectKernel
 from noyra.core import integrity as contract
-from noyra.core.integrity import IntegrityRegistry
+from noyra.core.errors import IntegrityError
+from noyra.core.integrity import IntegrityAuditLimits, IntegrityContext, IntegrityRegistry
+from noyra.core.integrity_archive import _verify_archive_staging_manifests
+from noyra.core.integrity_provenance import _audit_reference
+from noyra.core.integrity_secrets import _check_secret_file_intents
 from noyra.core.types import canonical_json, new_id
 from noyra.core.upgrade import UpgradeError
 from noyra.interaction import InteractionStore
@@ -24,6 +29,67 @@ from test_audit_6a742e5_integrity import assert_clean_and_active
 from test_audit_6a742e5_integrity import kernel as base_kernel
 from test_participant_http import Client
 from test_participant_http import http as base_http
+
+
+def test_audit_reference_rejects_unregistered_sql_identifiers_before_querying() -> None:
+    context = cast(Any, SimpleNamespace(connection=object(), subject_id="Noyra-audit-selector"))
+    with pytest.raises(IntegrityError, match="audit reference selector is invalid"):
+        _audit_reference(
+            context, "model_calls'legacy", "call_id", "synthetic-call", "selector test"
+        )
+
+
+@pytest.mark.parametrize(
+    ("check", "id_column", "selector_column", "error", "ledger"),
+    [
+        (
+            _verify_archive_staging_manifests,
+            "manifest_id",
+            "archive_kind",
+            "archive staging kind is invalid",
+            "archive_staging_manifests",
+        ),
+        (
+            _check_secret_file_intents,
+            "intent_id",
+            "resource_type",
+            "secret intent resource type is invalid",
+            "secret_file_intents",
+        ),
+    ],
+)
+def test_integrity_queries_reject_unknown_ledger_selector_before_lookup(
+    check: Callable[[IntegrityContext], Mapping[str, Any]],
+    id_column: str,
+    selector_column: str,
+    error: str,
+    ledger: str,
+) -> None:
+    subject_id = "Noyra-audit-selector"
+    connection = Mock()
+    connection.execute.return_value = [
+        {
+            id_column: "synthetic-record",
+            "subject_id": subject_id,
+            "owner_subject_id": subject_id,
+            selector_column: "unsupported_kind",
+        }
+    ]
+    context = cast(
+        IntegrityContext,
+        SimpleNamespace(
+            connection=connection,
+            subject_id=subject_id,
+            checkpoint=lambda: None,
+            budget=SimpleNamespace(rows=1, bytes=0),
+            limits=IntegrityAuditLimits(),
+        ),
+    )
+
+    with pytest.raises(IntegrityError, match=error):
+        check(context)
+    assert connection.execute.call_count == 1
+    assert f"FROM {ledger}" in connection.execute.call_args.args[0]
 
 
 @pytest.fixture
@@ -111,8 +177,14 @@ def test_real_management_writers_remain_valid_after_later_changes(
         "revision": 1,
         "source": "saved",
         "updated_at": before[-1][5],
+        "backup": owner.retention.backup_policy_record(owner.kernel.subject_id),
     }
     owner.audit_admin_event("retention_policy_updated", "web-operator", legacy_policy)
+    legacy_policy_without_backup = dict(legacy_policy)
+    legacy_policy_without_backup.pop("backup")
+    owner.audit_admin_event(
+        "retention_policy_updated", "web-operator", legacy_policy_without_backup
+    )
     owner.audit_admin_event(
         "retention_batch_run",
         "web-operator",
@@ -192,6 +264,11 @@ def test_legacy_privacy_recovery_audit_remains_valid(kernel: SubjectKernel) -> N
             {"task_id": "../target", "target_short_sha": "b" * 12, "reason": "audit"},
             "web-operator",
         ),
+        (
+            "retention_batch_run",
+            {"reason": "audit", "deleted_by_table": {"goals": 1}, "protected_rows": 0},
+            "web-upgrade-approver",
+        ),
         ("admin_upgrade_rejected", {"error_code": "arbitrary_secret"}, "web-operator"),
         ("private_erasure_requested", {"job_id": "missing"}, "operator"),
         ("unknown_management_event", {}, "web-operator"),
@@ -220,6 +297,43 @@ def test_new_audit_contracts_reject_invalid_evidence(
         check_ids=("core.actions",),
     )
     assert report.status == "corrupt"
+
+
+def test_separate_upgrade_approver_audit_is_valid_integrity_evidence(
+    kernel: SubjectKernel,
+) -> None:
+    from noyra.core.types import utc_now
+
+    with kernel.database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO audit_records VALUES(?,?,?,?,?,?)",
+            (
+                new_id("audit"),
+                kernel.subject_id,
+                "admin_upgrade_started",
+                "web-upgrade-approver",
+                canonical_json(
+                    {
+                        "task_id": "a" * 32,
+                        "target_short_sha": "b" * 12,
+                        "reason": "dedicated upgrade approval",
+                    }
+                ),
+                utc_now(),
+            ),
+        )
+        connection.execute(
+            "INSERT INTO audit_records VALUES(?,?,?,?,?,?)",
+            (
+                new_id("audit"),
+                kernel.subject_id,
+                "admin_upgrade_rejected",
+                "web-upgrade-approver",
+                canonical_json({"error_code": "upgrade_unavailable"}),
+                utc_now(),
+            ),
+        )
+    assert_clean_and_active(kernel)
 
 
 def test_all_literal_service_audit_writers_have_registered_contracts() -> None:

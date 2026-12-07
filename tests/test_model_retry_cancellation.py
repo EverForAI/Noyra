@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -12,7 +13,7 @@ from pydantic import BaseModel, SecretStr
 
 from noyra.core import Database, IdentityStore
 from noyra.core.admission import OperationInvalidated, RuntimeAdmissionGate, bind_lease
-from noyra.core.types import content_hash
+from noyra.core.types import canonical_json, content_hash, strict_json_loads
 from noyra.model import (
     BudgetLimits,
     CognitiveResourceGroupInput,
@@ -28,7 +29,7 @@ from noyra.model import (
     RoutedModelGateway,
 )
 from noyra.model.capabilities import StoredCapability
-from noyra.model.errors import ModelCallStateError, ProviderCallError
+from noyra.model.errors import ModelCallStateError, ProviderCallError, StructuredOutputError
 
 
 class Output(BaseModel):
@@ -580,40 +581,38 @@ async def test_routed_cancellation_does_not_rotate_key_or_group_and_releases_log
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["known_failure", "invalid_output"])
-async def test_cancelled_operator_retry_does_not_discard_old_unknown_or_grant_more_sends(
+async def test_cancelled_operator_retry_remains_quarantined_without_reusing_grant(
     model: ModelFixture,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    kind: str,
 ) -> None:
-    waiting = asyncio.Event()
+    entered_retry = asyncio.Event()
+
+    class Provider(FakeProvider):
+        async def complete(self, request: Any) -> ProviderResponse:
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                raise ProviderCallError(
+                    "provider_outcome_unknown", retryable=False, outcome_unknown=True
+                )
+            entered_retry.set()
+            await asyncio.Future[ProviderResponse]()
+            raise AssertionError("cancelled provider fixture must not return")
+
+    primary = Provider([])
+    backup = FakeProvider([ProviderResponse('{"ok":true}', ModelUsage(1, 1))])
 
     async def backoff(_delay: float) -> None:
-        waiting.set()
-        await asyncio.Future[None]()
+        pytest.fail("one-shot retry must not enter automatic retry backoff")
 
-    primary = FakeProvider(
-        [
-            ProviderCallError("provider_outcome_unknown", retryable=False, outcome_unknown=True),
-            _outcome(kind),
-            ProviderResponse('{"ok":true}', ModelUsage(1, 1)),
-        ]
-    )
-    backup = FakeProvider([ProviderResponse('{"ok":true}', ModelUsage(1, 1))])
     router, store, _constructed = _router(model, tmp_path, primary, backup, backoff, monkeypatch)
     purpose, logical_key = "f03:operator-retry", "operator-authorized-round"
     with pytest.raises(ProviderCallError):
         await router.complete_structured(
-            model.subject,
-            purpose,
-            MESSAGES,
-            Output,
-            idempotency_key=logical_key,
+            model.subject, purpose, MESSAGES, Output, idempotency_key=logical_key
         )
     call_id = model.calls()[0]["call_id"]
     original_attempt = model.attempts()[0]
-    assert original_attempt["status"] == "unknown"
     router.ledger.prepare_unknown_retry(
         call_id, actor="operator", reason="synthetic reviewed retry"
     )
@@ -626,25 +625,21 @@ async def test_cancelled_operator_retry_does_not_discard_old_unknown_or_grant_mo
         ]
     task = asyncio.create_task(
         router.complete_structured(
-            model.subject,
-            purpose,
-            MESSAGES,
-            Output,
-            idempotency_key=logical_key,
+            model.subject, purpose, MESSAGES, Output, idempotency_key=logical_key
         )
     )
     try:
-        await asyncio.wait_for(waiting.wait(), 5)
+        await asyncio.wait_for(entered_retry.wait(), 5)
         attempts = model.attempts()
         assert len(attempts) == 2 and attempts[0] == original_attempt
+        assert attempts[1]["status"] == "executing"
         budget = model.ledger.budget_status(model.subject, model.limits)
-        assert budget.cost_microusd >= original_attempt["reserved_cost_microusd"]
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert model.calls()[0]["status"] == "failed"
-        assert model.calls()[0]["error_code"] == "model_retry_cancelled"
-        assert model.attempts() == attempts
+        assert model.calls()[0]["status"] == "unknown"
+        attempts = model.attempts()
+        assert len(attempts) == 2 and attempts[1]["status"] == "unknown"
         assert model.ledger.budget_status(model.subject, model.limits) == budget
         assert len(primary.requests) == 2 and backup.requests == []
         with model.database.connection() as connection:
@@ -656,14 +651,9 @@ async def test_cancelled_operator_retry_does_not_discard_old_unknown_or_grant_mo
             ] == audit_before
         state = router._logical_route_state(purpose, "deep", logical_key)
         assert state is not None and state.disposition == "quarantine"
-        # The old operator grant is not unlimited permission after cancellation.
         with pytest.raises(ProviderCallError) as blocked:
             await router.complete_structured(
-                model.subject,
-                purpose,
-                MESSAGES,
-                Output,
-                idempotency_key=logical_key,
+                model.subject, purpose, MESSAGES, Output, idempotency_key=logical_key
             )
         assert blocked.value.outcome_unknown and not blocked.value.retryable
         assert len(primary.requests) == 2 and backup.requests == []
@@ -674,6 +664,248 @@ async def test_cancelled_operator_retry_does_not_discard_old_unknown_or_grant_mo
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["known_failure", "invalid_output"])
+@pytest.mark.parametrize("route", ["direct", "routed"])
+async def test_one_shot_retry_cannot_inherit_automatic_retries_or_failover(
+    model: ModelFixture,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    route: str,
+) -> None:
+    async def backoff(_delay: float) -> None:
+        pytest.fail("an explicit one-shot retry must never schedule another attempt")
+
+    primary = FakeProvider(
+        [
+            ProviderCallError("provider_outcome_unknown", retryable=False, outcome_unknown=True),
+            _outcome(kind),
+            ProviderResponse('{"ok":true}', ModelUsage(1, 1)),
+        ]
+    )
+    backup = FakeProvider([ProviderResponse('{"ok":true}', ModelUsage(1, 1))])
+    purpose, logical_key = "f03:operator-retry", "operator-authorized-round"
+    store: CognitiveResourceStore | None = None
+    gateway: ModelGateway
+    if route == "routed":
+        gateway, store, _constructed = _router(
+            model, tmp_path, primary, backup, backoff, monkeypatch
+        )
+    else:
+        gateway = model.gateway(primary, backoff)
+
+    async def complete(current: ModelGateway) -> None:
+        await current.complete_structured(
+            model.subject, purpose, MESSAGES, Output, idempotency_key=logical_key
+        )
+
+    with pytest.raises(ProviderCallError, match="provider_outcome_unknown"):
+        await complete(gateway)
+    call_id = model.calls()[0]["call_id"]
+    original_attempt = model.attempts()[0]
+    assert original_attempt["status"] == "unknown"
+    gateway.ledger.prepare_unknown_retry(
+        call_id, actor="operator", reason="synthetic reviewed retry"
+    )
+    restarted_ledger = ModelLedger(Database(model.database.path))
+    assert restarted_ledger.recover_interrupted(model.subject) == []
+    assert restarted_ledger.get_call(call_id).status == "prepared"
+    assert restarted_ledger.prepared_unknown_retry_authorized(call_id) is True
+    restarted: ModelGateway
+    if store is not None:
+        restarted = RoutedModelGateway(
+            restarted_ledger.database,
+            model.subject,
+            store,
+            provider_factory=lambda settings: primary if settings.model == "primary" else backup,
+        )
+    else:
+        restarted = model.gateway(primary, backoff)
+        restarted.ledger = restarted_ledger
+
+    expected_error = ProviderCallError if kind == "known_failure" else StructuredOutputError
+    with pytest.raises(expected_error):
+        await complete(restarted)
+    attempts = model.attempts()
+    assert len(attempts) == 2 and attempts[0] == original_attempt
+    assert model.calls()[0]["status"] == "failed"
+    budget = model.ledger.budget_status(model.subject, model.limits)
+    assert budget.cost_microusd >= original_attempt["reserved_cost_microusd"]
+    if store is not None:
+        with pytest.raises(ProviderCallError, match="routed_model_call_quarantined"):
+            await complete(restarted)
+        store.verify_routing_integrity(model.subject)
+    else:
+        with pytest.raises(ModelCallStateError):
+            await complete(restarted)
+    assert len(primary.requests) == 2 and backup.requests == []
+    assert model.attempts() == attempts
+    assert model.ledger.budget_status(model.subject, model.limits) == budget
+
+
+@pytest.mark.parametrize("interruption", ["before-send", "in-flight"])
+def test_competing_ledgers_consume_one_retry_reservation_across_restart(
+    model: ModelFixture,
+    interruption: str,
+) -> None:
+    def reserve(ledger: ModelLedger, *, continuation: bool = False) -> int:
+        attempt = ledger.authorize_attempt(
+            call.call_id,
+            model.limits,
+            reserved_input_tokens=5,
+            reserved_output_tokens=7,
+            reserved_cost_microusd=19,
+            continuation=continuation,
+        )
+        return attempt.attempt_number
+
+    call, _ = model.ledger.prepare_call(
+        model.subject,
+        "synthetic",
+        "f03-model",
+        "test",
+        content_hash("request"),
+        "retry-race",
+    )
+    assert reserve(model.ledger) == 1
+    first = model.ledger.attempts(call.call_id)[0]
+    model.ledger.start_attempt(first.attempt_id)
+    model.ledger.finish_attempt(first.attempt_id, "unknown", usage=None, cost_microusd=None)
+    model.ledger.finish_call(call.call_id, "unknown")
+    original = model.attempts()[0]
+    baseline = model.ledger.budget_status(model.subject, model.limits)
+    model.ledger.prepare_unknown_retry(call.call_id, actor="operator", reason="synthetic retry")
+    restarted = ModelLedger(Database(model.database.path))
+    assert restarted.recover_interrupted(model.subject) == []
+
+    def compete(ledger: ModelLedger) -> int | None:
+        try:
+            return reserve(ledger)
+        except ModelCallStateError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert set(workers.map(compete, (model.ledger, restarted))) == {None, 2}
+    retry = restarted.attempts(call.call_id)[1]
+    if interruption == "in-flight":
+        restarted.start_attempt(retry.attempt_id)
+    recovered = ModelLedger(Database(model.database.path))
+    assert [item.status for item in recovered.recover_interrupted(model.subject)] == ["unknown"]
+    assert recovered.recover_interrupted(model.subject) == []
+    assert model.attempts()[0] == original
+    assert model.attempts()[1]["status"] == (
+        "unknown" if interruption == "in-flight" else "cancelled"
+    )
+    assert recovered.budget_status(model.subject, model.limits).cost_microusd == (
+        baseline.cost_microusd + (19 if interruption == "in-flight" else 0)
+    )
+    with pytest.raises(ModelCallStateError):
+        reserve(recovered)
+    # A new operator decision can cover the next attempt, independently of
+    # the old grant whose reservation was already consumed.
+    recovered.prepare_unknown_retry(call.call_id, actor="operator", reason="reviewed again")
+    assert reserve(recovered) == 3
+    recovered.start_attempt(recovered.attempts(call.call_id)[2].attempt_id)
+    recovered.finish_attempt(
+        recovered.attempts(call.call_id)[2].attempt_id,
+        "failed",
+        usage=None,
+        cost_microusd=None,
+    )
+    with pytest.raises(ModelCallStateError, match="operator retry cannot authorize continuation"):
+        reserve(recovered, continuation=True)
+    with model.database.connection() as connection:
+        grants = [
+            strict_json_loads(row[0])
+            for row in connection.execute(
+                "SELECT payload_json FROM audit_records "
+                "WHERE action='model_unknown_retry_authorized' ORDER BY rowid"
+            )
+        ]
+    assert [grant["retry_attempt_number"] for grant in grants] == [2, 3]
+
+
+@pytest.mark.parametrize("grant", ["missing", "legacy", "wrong-attempt"])
+def test_recovery_isolates_unproven_prepared_retries_without_interrupting_other_calls(
+    model: ModelFixture,
+    grant: str,
+) -> None:
+    def start(key: str) -> tuple[str, str]:
+        call, _ = model.ledger.prepare_call(
+            model.subject,
+            "synthetic",
+            "f03-model",
+            "test",
+            content_hash(key),
+            key,
+        )
+        attempt = model.ledger.authorize_attempt(
+            call.call_id,
+            model.limits,
+            reserved_input_tokens=5,
+            reserved_output_tokens=7,
+            reserved_cost_microusd=19,
+        )
+        model.ledger.start_attempt(attempt.attempt_id)
+        return call.call_id, attempt.attempt_id
+
+    old, attempt_id = start("prepared-retry")
+    model.ledger.finish_attempt(attempt_id, "unknown", usage=None, cost_microusd=None)
+    model.ledger.finish_call(old, "unknown")
+    completed_at = model.ledger.attempts(old)[0].completed_at
+    other, other_attempt = start("unrelated-in-flight")
+    with model.database.transaction() as connection:
+        # Model a persisted legacy grant or an inconsistent prepared row.
+        connection.execute(
+            "UPDATE model_calls SET status='prepared',completed_at=NULL WHERE call_id=?", (old,)
+        )
+        if grant != "missing":
+            payload: dict[str, Any] = {"call_id": old, "reason": "reviewed retry"}
+            if grant == "wrong-attempt":
+                payload["retry_attempt_number"] = 3
+            connection.execute(
+                "INSERT INTO audit_records VALUES(?,?,?,?,?,?)",
+                (
+                    "fixture-retry-grant",
+                    model.subject,
+                    "model_unknown_retry_authorized",
+                    "operator",
+                    canonical_json(payload),
+                    completed_at,
+                ),
+            )
+    reopened = ModelLedger(Database(model.database.path))
+    if grant != "legacy":
+        with pytest.raises(ModelCallStateError):
+            reopened.authorize_attempt(
+                old,
+                model.limits,
+                reserved_input_tokens=5,
+                reserved_output_tokens=7,
+                reserved_cost_microusd=19,
+            )
+    before = model.ledger.budget_status(model.subject, model.limits)
+    reopened.recover_interrupted(model.subject)
+    assert reopened.get_call(old).status == ("prepared" if grant == "legacy" else "unknown")
+    assert reopened.get_call(other).status == "unknown"
+    assert model.attempts()[1]["attempt_id"] == other_attempt
+    assert model.attempts()[1]["status"] == "unknown"
+    assert reopened.budget_status(model.subject, model.limits) == before
+    if grant == "legacy":
+        assert reopened.prepared_unknown_retry_authorized(old)
+        assert (
+            reopened.authorize_attempt(
+                old,
+                model.limits,
+                reserved_input_tokens=5,
+                reserved_output_tokens=7,
+                reserved_cost_microusd=19,
+            ).attempt_number
+            == 2
+        )
 
 
 @pytest.mark.asyncio

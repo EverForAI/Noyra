@@ -525,7 +525,7 @@ class PublicProjection:
         summary_only: bool = False,
     ) -> dict[str, Any]:
         bounded = max(1, min(limit, 1_000))
-        if category is not None and category not in {s[0] for s in self.RUNTIME_LOG_SOURCES}:
+        if category is not None and category not in {s[0] for s in _RUNTIME_LOG_SOURCE_CATALOG}:
             raise ValueError("invalid runtime log category")
         if status is not None and not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", status):
             raise ValueError("invalid runtime log status")
@@ -542,12 +542,12 @@ class PublicProjection:
                             f'SELECT COALESCE(MAX(rowid), 0) FROM "{table}"'
                         ).fetchone()[0]
                     )
-                    for category, table, *_ in self.RUNTIME_LOG_SOURCES
+                    for category, table, *_ in _RUNTIME_LOG_SOURCE_CATALOG
                 }
             else:
                 cursor_key, anchors = self._decode_runtime_log_cursor(cursor)
             merged: list[dict[str, Any]] = []
-            for source in self.RUNTIME_LOG_SOURCES:
+            for source in _RUNTIME_LOG_SOURCE_CATALOG:
                 source_category = source[0]
                 if category is not None and source_category != category:
                     continue
@@ -693,6 +693,8 @@ class PublicProjection:
         since: str | None = None,
         until: str | None = None,
     ) -> tuple[str, tuple[Any, ...]]:
+        if not isinstance(source, tuple) or source not in _RUNTIME_LOG_SOURCE_CATALOG:
+            raise ValueError("invalid runtime log source selector")
         category, table, time_column, id_column, status_expression, summary, index = source
         predicate = ""
         parameters: list[Any] = [category, subject_id, anchor]
@@ -936,3 +938,8 @@ class PublicProjection:
             }
             for post in PublicPostStore(self.database).public(subject_id, limit=limit)
         ]
+
+
+# The public class attribute remains a compatibility view. Query construction
+# uses this private immutable tuple so later reassignment cannot alter SQL shape.
+_RUNTIME_LOG_SOURCE_CATALOG = PublicProjection.RUNTIME_LOG_SOURCES

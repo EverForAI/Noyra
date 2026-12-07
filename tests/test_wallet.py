@@ -641,6 +641,39 @@ def test_wallet_balance_history_page_binds_filters_and_high_water_cursor(
             store.balance_history_page(subject_id, limit=invalid_limit)
 
 
+def test_wallet_list_and_history_filters_treat_quoted_identifiers_as_data(
+    wallet_store: WalletFixture,
+) -> None:
+    _database, subject_id, store = wallet_store
+    network, asset, address = _register_graph(store, subject_id)
+    store.record_balance_snapshot(
+        subject_id,
+        WalletBalanceSnapshotInput(
+            asset_id=asset.asset_id,
+            address_id=address.address_id,
+            balance="7",
+            observed_at="2026-08-30T00:00:00Z",
+        ),
+        actor="operator",
+    )
+    bad_network = f"{network.network_id}'retired"
+    bad_asset = f"{asset.asset_id}'retired"
+    bad_address = f"{address.address_id}'retired"
+
+    assert store.list_assets(subject_id, network_id=bad_network) == []
+    assert store.list_addresses(subject_id, network_id=bad_network) == []
+    assert store.list_balance_snapshots(subject_id, network_id=bad_network) == []
+    assert store.list_balance_snapshots(subject_id, asset_id=bad_asset) == []
+    assert store.list_balance_snapshots(subject_id, address_id=bad_address) == []
+    assert store.latest_balances(subject_id, network_id=bad_network) == []
+    assert store.latest_balances(subject_id, asset_id=bad_asset) == []
+    assert store.latest_balances(subject_id, address_id=bad_address) == []
+    assert store.balance_history_page(subject_id, network_id=bad_network).items == ()
+    assert store.balance_history_page(subject_id, asset_id=bad_asset).items == ()
+    assert store.balance_history_page(subject_id, address_id=bad_address).items == ()
+    assert store.list_balance_snapshots(subject_id) != []
+
+
 def test_wallet_balance_history_http_route_is_bounded_and_operator_only(
     wallet_http: tuple[NoyraHTTPServer, str, str],
 ) -> None:
@@ -850,6 +883,28 @@ def test_wallet_revocation_audits_revisions_and_history_are_append_only(
             )
     assert store.list_networks(subject_id, include_revoked=False) == []
     assert store.verify_integrity(subject_id)["wallet_balance_snapshots"] == 1
+
+
+def test_wallet_revision_sql_helpers_reject_unknown_resource_types_before_execution(
+    wallet_store: WalletFixture,
+) -> None:
+    _database, subject_id, store = wallet_store
+    untrusted_type = "network'retired"
+
+    with pytest.raises(IntegrityError, match="wallet resource type is invalid"):
+        store._insert_revision(
+            object(),
+            untrusted_type,
+            "synthetic-resource",
+            subject_id,
+            1,
+            "active",
+            "synthetic reason",
+            "synthetic-audit",
+            utc_now(),
+        )
+    with pytest.raises(IntegrityError, match="wallet resource type is invalid"):
+        store._verify_revisions(object(), untrusted_type, subject_id, {})
 
 
 def test_wallet_can_re_register_revoked_address_with_new_purpose(

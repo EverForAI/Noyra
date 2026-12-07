@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from urllib.error import HTTPError
@@ -120,6 +121,43 @@ def test_pages_exclude_concurrent_insert_and_bind_filters(tmp_path: Path) -> Non
         ):
             with pytest.raises(ValueError):
                 projection.page(kernel.subject_id, "networks", **kwargs)
+    finally:
+        kernel.close()
+
+
+def test_wallet_projection_binds_untrusted_cursor_values_and_rejects_unknown_kind(
+    tmp_path: Path,
+) -> None:
+    kernel = SubjectKernel(
+        tmp_path / "wallet-cursor-boundary.sqlite3",
+        "wallet-cursor-boundary",
+        content_hash("wallet-cursor-boundary"),
+    )
+    try:
+        store = WalletStore(kernel.database)
+        for index in range(3):
+            store.register_network(
+                kernel.subject_id,
+                WalletNetworkInput(
+                    label=f"Network {index}", chain_id=index + 1, native_symbol="ETH"
+                ),
+                actor="operator",
+            )
+        projection = WalletAdminProjection(kernel.database)
+        first = projection.page(kernel.subject_id, "networks", limit=1, status="active")
+        decoded = WalletAdminProjection._decode(first["next_cursor"])
+        decoded["time"] = "'legacy-cursor"
+        decoded["key"] = "network'archived"
+        cursor = base64.urlsafe_b64encode(canonical_json(decoded).encode()).decode().rstrip("=")
+
+        forged = projection.page(
+            kernel.subject_id, "networks", limit=1, status="active", cursor=cursor
+        )
+        assert forged["total"] == 3
+        assert forged["items"] == []
+        assert forged["has_more"] is False
+        with pytest.raises(ValueError, match="invalid wallet list query"):
+            projection.page(kernel.subject_id, "networks'archived")
     finally:
         kernel.close()
 

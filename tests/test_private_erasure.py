@@ -4,10 +4,12 @@ import json
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
+import noyra.interaction.conversations as conversations_module
+import noyra.interaction.erasure as erasure_module
 from noyra.core import Database, EventStore, IdentityStore
 from noyra.core import database as database_module
 from noyra.core.at_rest import BackupKeyring, EncryptedBackupManager
@@ -65,6 +67,1141 @@ class ConversationErasure(RecoveryErasure):
         self._write_marker(subject_id, conversation_id, new_id("erase"))
         return self._resume_recorded_intent(
             subject_id, conversation_id, expected_revision=expected_revision
+        )
+
+
+@pytest.mark.parametrize("remove_prior_receipt", [False, True])
+def test_sequential_erasure_skips_only_verified_prior_memory_tombstones(
+    tmp_path: Path, remove_prior_receipt: bool
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    IdentityStore(db).ensure("owner", content_hash("owner"))
+
+    later_window = ConversationStore(db).create("owner", "later private window")
+    later_message = InteractionStore(db).receive(
+        "owner",
+        "web",
+        "web-user",
+        "later private input",
+        conversation_id=later_window["conversation_id"],
+    )
+    with db.connection() as connection:
+        later_event = connection.execute(
+            "SELECT event_id FROM events WHERE subject_id='owner' "
+            "AND event_type='interaction_received' "
+            "AND json_extract(payload_json,'$.interaction_id')=?",
+            (later_message.interaction_id,),
+        ).fetchone()[0]
+
+    independent_event = EventStore(db).append("owner", "independent", "fixture", {}).event_id
+    memories = MemoryStore(db)
+    memory = memories.create(
+        "owner",
+        "episodic",
+        "independent fact recorded between the two private windows",
+        salience=0.6,
+        confidence=0.7,
+        source_event_ids=(independent_event,),
+    )
+
+    earlier_window = ConversationStore(db).create("owner", "earlier private window")
+    earlier_message = InteractionStore(db).receive(
+        "owner",
+        "web",
+        "web-user",
+        "earlier private input",
+        conversation_id=earlier_window["conversation_id"],
+    )
+    with db.connection() as connection:
+        earlier_event = connection.execute(
+            "SELECT event_id FROM events WHERE subject_id='owner' "
+            "AND event_type='interaction_received' "
+            "AND json_extract(payload_json,'$.interaction_id')=?",
+            (earlier_message.interaction_id,),
+        ).fetchone()[0]
+    memories.revise(
+        memory.memory_id,
+        content="mixed context from both private windows",
+        salience=0.6,
+        confidence=0.7,
+        status="active",
+        reason="later mixed capture",
+        source_event_ids=(independent_event, earlier_event, later_event),
+    )
+
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", earlier_window["conversation_id"], expected_revision=1, confirmed=True)
+    first_job = erasure.run("owner", earlier_window["conversation_id"])
+    assert first_job["status"] == "completed"
+    assert memories.get(memory.memory_id).content == ERASED
+    reconstructed = memories.search("owner", query="independent fact")
+    assert len(reconstructed) == 1
+    assert reconstructed[0].content == "independent fact recorded between the two private windows"
+
+    if remove_prior_receipt:
+        with db.transaction() as connection:
+            trigger = connection.execute(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' "
+                "AND name='prevent_private_erasure_receipt_delete'"
+            ).fetchone()[0]
+            connection.execute("DROP TRIGGER prevent_private_erasure_receipt_delete")
+            connection.execute(
+                "DELETE FROM private_erasure_receipts WHERE job_id=? "
+                "AND record_table='memories' AND record_id=?",
+                (first_job["job_id"], memory.memory_id),
+            )
+            connection.execute(trigger)
+        with pytest.raises(ErasureReviewRequired, match="multi_source_memory_review_required"):
+            erasure.request(
+                "owner", later_window["conversation_id"], expected_revision=1, confirmed=True
+            )
+        assert erasure.get("owner", later_window["conversation_id"]) is None
+        assert (
+            InteractionStore(db).get(later_message.interaction_id).content == "later private input"
+        )
+        with db.read_transaction() as connection:
+            assert (
+                connection.execute(
+                    "SELECT COUNT(*) FROM private_erasure_jobs WHERE subject_id='owner'"
+                ).fetchone()[0]
+                == 1
+            )
+        return
+
+    before_later_erasure = tmp_path / "before-later-erasure.noyra-backup"
+    manager.create(before_later_erasure)
+    erasure.request("owner", later_window["conversation_id"], expected_revision=1, confirmed=True)
+    second_job = erasure.run("owner", later_window["conversation_id"])
+    assert second_job["status"] == "completed", second_job
+    assert memories.get(memory.memory_id).content == ERASED
+    assert InteractionStore(db).get(later_message.interaction_id).content == ERASED
+
+    target = tmp_path / "restored"
+    manager.restore(before_later_erasure, target)
+    restored = Database(target / "noyra.sqlite3")
+    restored_memories = MemoryStore(restored)
+    assert restored_memories.get(memory.memory_id).content == ERASED
+    remaining = restored_memories.search("owner", query="independent fact")
+    assert [record.content for record in remaining] == [
+        "independent fact recorded between the two private windows"
+    ]
+    assert InteractionStore(restored).get(later_message.interaction_id).content == ERASED
+    with restored.read_transaction() as connection:
+        jobs = connection.execute(
+            "SELECT status,stage FROM private_erasure_jobs WHERE subject_id='owner' "
+            "ORDER BY created_at,job_id"
+        ).fetchall()
+        assert len(jobs) == 2
+        assert all((row["status"], row["stage"]) == ("completed", "verified") for row in jobs)
+
+
+def test_sequential_erasure_replays_prior_shared_integration_receipts(
+    tmp_path: Path,
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    first_window, _, first_event = _private_message(db)
+    second_window = ConversationStore(db).create("owner", "second private window")
+    second_message = InteractionStore(db).receive(
+        "owner",
+        "web",
+        "web-user",
+        "second private input",
+        conversation_id=second_window["conversation_id"],
+    )
+    with db.connection() as connection:
+        second_event = connection.execute(
+            "SELECT event_id FROM events WHERE subject_id='owner' "
+            "AND event_type='interaction_received' "
+            "AND json_extract(payload_json,'$.interaction_id')=?",
+            (second_message.interaction_id,),
+        ).fetchone()[0]
+    memories = MemoryStore(db)
+    first_memory = memories.create(
+        "owner",
+        "semantic",
+        "First private integration source.",
+        salience=0.8,
+        confidence=0.9,
+        source_event_ids=(first_event,),
+    )
+    second_memory = memories.create(
+        "owner",
+        "semantic",
+        "Second private integration source.",
+        salience=0.7,
+        confidence=0.8,
+        source_event_ids=(second_event,),
+    )
+    integration = MemoryIntegrationSupervisor(db, "owner").integrate(
+        "contradict",
+        (first_memory.memory_id, second_memory.memory_id),
+        synthesis="Synthesis shared by both private windows.",
+        confidence=0.7,
+        evidence_event_ids=(first_event, second_event),
+        reason="shared private integration rationale",
+    )
+    output_memory_id = integration.output_memory_id
+    assert output_memory_id is not None
+
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", first_window["conversation_id"], expected_revision=1, confirmed=True)
+    first_job = erasure.run("owner", first_window["conversation_id"])
+    assert first_job["status"] == "completed"
+    assert memories.get(first_memory.memory_id).content == ERASED
+    assert memories.get(second_memory.memory_id).content == second_memory.content
+    assert memories.get(output_memory_id).content == ERASED
+
+    before_second_erasure = tmp_path / "before-second-shared-erasure.noyra-backup"
+    manager.create(before_second_erasure)
+    erasure.request("owner", second_window["conversation_id"], expected_revision=1, confirmed=True)
+    second_job = erasure.run("owner", second_window["conversation_id"])
+    assert second_job["status"] == "completed", second_job
+    assert memories.get(second_memory.memory_id).content == ERASED
+    assert memories.get(output_memory_id).content == ERASED
+
+    target = tmp_path / "restored"
+    manager.restore(before_second_erasure, target)
+    restored = Database(target / "noyra.sqlite3")
+    restored_memories = MemoryStore(restored)
+    assert restored_memories.get(first_memory.memory_id).content == ERASED
+    assert restored_memories.get(second_memory.memory_id).content == ERASED
+    assert restored_memories.get(output_memory_id).content == ERASED
+    assert restored_memories.verify_lifecycle_integrity("owner")["memory_integrations"] == 1
+    assert ConversationStore(restored).list("owner")["items"] == []
+    with restored.read_transaction() as connection:
+        integration_receipt = connection.execute(
+            "SELECT job_id,erased_hash FROM private_erasure_receipts "
+            "WHERE record_table='memory_integrations' AND record_id=?",
+            (integration.integration_id,),
+        ).fetchone()
+        assert integration_receipt is not None
+        assert integration_receipt["job_id"] == first_job["job_id"]
+        assert (
+            len(
+                connection.execute(
+                    "SELECT job_id FROM private_erasure_jobs WHERE status='completed' "
+                    "AND stage='verified'"
+                ).fetchall()
+            )
+            == 2
+        )
+
+
+def test_sequential_erasure_replays_prior_memory_block_revision_receipts(
+    tmp_path: Path,
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    first_window, _, first_event = _private_message(db)
+    blocks = MemoryBlockStore(db)
+    block = blocks.create(
+        "owner",
+        "working_context",
+        "sequential private context",
+        "Context from the first private window.",
+        reason="first private capture",
+        source_memory_ids=(),
+        source_event_ids=(first_event,),
+    )
+    second_window = ConversationStore(db).create("owner", "second private window")
+    second_message = InteractionStore(db).receive(
+        "owner",
+        "web",
+        "web-user",
+        "second private input",
+        conversation_id=second_window["conversation_id"],
+    )
+    with db.connection() as connection:
+        second_event = connection.execute(
+            "SELECT event_id FROM events WHERE subject_id='owner' "
+            "AND event_type='interaction_received' "
+            "AND json_extract(payload_json,'$.interaction_id')=?",
+            (second_message.interaction_id,),
+        ).fetchone()[0]
+    current_block = blocks.revise(
+        block.block_id,
+        "Independent context from the second private window.",
+        reason="second private capture",
+        expected_version=1,
+        source_memory_ids=(),
+        source_event_ids=(second_event,),
+    )
+
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", first_window["conversation_id"], expected_revision=1, confirmed=True)
+    first_job = erasure.run("owner", first_window["conversation_id"])
+    assert first_job["status"] == "completed"
+    assert blocks.get(block.block_id) == current_block
+    with db.read_transaction() as connection:
+        history = connection.execute(
+            "SELECT version,content,reason FROM memory_block_revisions "
+            "WHERE block_id=? ORDER BY version",
+            (block.block_id,),
+        ).fetchall()
+        assert [(row["version"], row["content"], row["reason"]) for row in history] == [
+            (1, ERASED, "privacy erasure"),
+            (2, current_block.content, "second private capture"),
+        ]
+
+    before_second_erasure = tmp_path / "before-second-block-erasure.noyra-backup"
+    manager.create(before_second_erasure)
+    erasure.request("owner", second_window["conversation_id"], expected_revision=1, confirmed=True)
+    second_job = erasure.run("owner", second_window["conversation_id"])
+    assert second_job["status"] == "completed", second_job
+    assert blocks.get(block.block_id).content == ERASED
+    assert blocks.get(block.block_id).status == "archived"
+    assert blocks.verify_integrity("owner")["memory_block_revisions"] == 2
+
+    target = tmp_path / "restored"
+    manager.restore(before_second_erasure, target)
+    restored = Database(target / "noyra.sqlite3")
+    restored_blocks = MemoryBlockStore(restored)
+    assert restored_blocks.get(block.block_id).content == ERASED
+    assert restored_blocks.get(block.block_id).status == "archived"
+    assert restored_blocks.verify_integrity("owner")["memory_block_revisions"] == 2
+    assert [item.version for item in restored_blocks.lineage_history(block.block_id)] == [1, 2]
+    with restored.read_transaction() as connection:
+        revision_receipts = connection.execute(
+            "SELECT r.record_id,r.job_id FROM private_erasure_receipts r "
+            "WHERE r.record_table='memory_block_revisions' ORDER BY r.record_id"
+        ).fetchall()
+        assert len(revision_receipts) == 2
+        assert {row["job_id"] for row in revision_receipts} == {
+            first_job["job_id"],
+            second_job["job_id"],
+        }
+
+
+@pytest.mark.parametrize("corruption", ["restored_revision", "missing_receipt"])
+def test_sequential_erasure_fails_closed_on_corrupt_prior_memory_block_tombstone(
+    tmp_path: Path, corruption: str
+) -> None:
+    db = Database(tmp_path / "noyra.sqlite3")
+    first_window, _, first_event = _private_message(db)
+    blocks = MemoryBlockStore(db)
+    block = blocks.create(
+        "owner",
+        "working_context",
+        "corrupt prior tombstone",
+        "Context from the first private window.",
+        reason="first private capture",
+        source_memory_ids=(),
+        source_event_ids=(first_event,),
+    )
+    second_window = ConversationStore(db).create("owner", "second private window")
+    second_message = InteractionStore(db).receive(
+        "owner",
+        "web",
+        "web-user",
+        "second private input",
+        conversation_id=second_window["conversation_id"],
+    )
+    with db.connection() as connection:
+        second_event = connection.execute(
+            "SELECT event_id FROM events WHERE subject_id='owner' "
+            "AND event_type='interaction_received' "
+            "AND json_extract(payload_json,'$.interaction_id')=?",
+            (second_message.interaction_id,),
+        ).fetchone()[0]
+    blocks.revise(
+        block.block_id,
+        "Second private context.",
+        reason="second private capture",
+        expected_version=1,
+        source_memory_ids=(),
+        source_event_ids=(second_event,),
+    )
+    erasure = ConversationErasure(db)
+    erasure.request("owner", first_window["conversation_id"], expected_revision=1, confirmed=True)
+    first_job = erasure.run("owner", first_window["conversation_id"])
+    assert first_job["status"] == "completed"
+
+    with db.transaction() as connection:
+        if corruption == "restored_revision":
+            restored_text = "Old first-window private context was restored."
+            connection.execute("DROP TRIGGER prevent_memory_block_revision_update")
+            connection.execute(
+                "UPDATE memory_block_revisions SET content=?,content_hash=? "
+                "WHERE block_id=? AND version=1",
+                (restored_text, content_hash(restored_text), block.block_id),
+            )
+            expected_error = "memory block revision residual"
+        else:
+            connection.execute("DROP TRIGGER prevent_private_erasure_receipt_delete")
+            connection.execute(
+                "DELETE FROM private_erasure_receipts WHERE job_id=? "
+                "AND record_table='memory_block_revisions' "
+                "AND record_id=(SELECT revision_id FROM memory_block_revisions "
+                "WHERE block_id=? AND version=1)",
+                (first_job["job_id"], block.block_id),
+            )
+            connection.execute(
+                "CREATE TRIGGER prevent_private_erasure_receipt_delete "
+                "BEFORE DELETE ON private_erasure_receipts BEGIN "
+                "SELECT RAISE(ABORT,'privacy erasure receipts cannot be deleted'); END"
+            )
+            expected_error = "redacted memory block revision has no verified receipt"
+    with pytest.raises(IntegrityError, match=expected_error):
+        erasure.request(
+            "owner", second_window["conversation_id"], expected_revision=1, confirmed=True
+        )
+    assert erasure.get("owner", second_window["conversation_id"]) is None
+    assert InteractionStore(db).get(second_message.interaction_id).content == "second private input"
+    with db.read_transaction() as connection:
+        assert (
+            connection.execute(
+                "SELECT 1 FROM private_erasure_receipts WHERE job_id!=? LIMIT 1",
+                (first_job["job_id"],),
+            ).fetchone()
+            is None
+        )
+
+
+def test_sequential_erasure_replays_prior_entity_graph_receipts(tmp_path: Path) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    first_window, _, first_event = _private_message(db)
+    entities = EntityStore(db)
+    first = entities.upsert(
+        "owner",
+        "person",
+        "sequential-first",
+        "First private person",
+        creation_event_ids=(first_event,),
+    )
+    first_link = entities.link_evidence(
+        "owner",
+        first.entity_id,
+        "event",
+        first_event,
+        role="first private mention",
+        confidence=0.9,
+    )
+    second_window = ConversationStore(db).create("owner", "second private window")
+    second_message = InteractionStore(db).receive(
+        "owner",
+        "web",
+        "web-user",
+        "second private input",
+        conversation_id=second_window["conversation_id"],
+    )
+    with db.connection() as connection:
+        second_event = connection.execute(
+            "SELECT event_id FROM events WHERE subject_id='owner' "
+            "AND event_type='interaction_received' "
+            "AND json_extract(payload_json,'$.interaction_id')=?",
+            (second_message.interaction_id,),
+        ).fetchone()[0]
+    second = entities.upsert(
+        "owner",
+        "person",
+        "sequential-second",
+        "Second private person",
+        creation_event_ids=(second_event,),
+    )
+    second_link = entities.link_evidence(
+        "owner",
+        second.entity_id,
+        "event",
+        second_event,
+        role="second private mention",
+        confidence=0.8,
+    )
+
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", first_window["conversation_id"], expected_revision=1, confirmed=True)
+    first_job = erasure.run("owner", first_window["conversation_id"])
+    assert first_job["status"] == "completed"
+    first_erased = entities.find("owner", ERASED, f"[erased]:{content_hash(first.entity_id)}")
+    assert entities.evidence_links("owner", first_erased.entity_id)[0].source_id == (
+        f"[erased]:{content_hash(first_link.link_id)}"
+    )
+
+    before_second_erasure = tmp_path / "before-second-entity-erasure.noyra-backup"
+    manager.create(before_second_erasure)
+    erasure.request("owner", second_window["conversation_id"], expected_revision=1, confirmed=True)
+    second_job = erasure.run("owner", second_window["conversation_id"])
+    assert second_job["status"] == "completed", second_job
+    assert entities.find(
+        "owner", ERASED, f"[erased]:{content_hash(first.entity_id)}"
+    ).entity_id == (first_erased.entity_id)
+    second_erased = entities.find("owner", ERASED, f"[erased]:{content_hash(second.entity_id)}")
+    assert entities.evidence_links("owner", second_erased.entity_id)[0].source_id == (
+        f"[erased]:{content_hash(second_link.link_id)}"
+    )
+
+    target = tmp_path / "restored"
+    manager.restore(before_second_erasure, target)
+    restored = Database(target / "noyra.sqlite3")
+    restored_entities = EntityStore(restored)
+    assert restored_entities.find("owner", ERASED, f"[erased]:{content_hash(first.entity_id)}")
+    assert restored_entities.find("owner", ERASED, f"[erased]:{content_hash(second.entity_id)}")
+    with restored.read_transaction() as connection:
+        jobs = connection.execute(
+            "SELECT job_id FROM private_erasure_jobs WHERE status='completed' AND stage='verified'"
+        ).fetchall()
+        assert {row["job_id"] for row in jobs} == {first_job["job_id"], second_job["job_id"]}
+
+
+def _sequential_cross_domain_fixture(root: Path) -> dict[str, Any]:
+    db = Database(root / "noyra.sqlite3")
+    first_window, first_message, first_event = _private_message(db)
+    second_window = ConversationStore(db).create("owner", "second private window")
+    second_message = InteractionStore(db).receive(
+        "owner",
+        "web",
+        "web-user",
+        "second private original",
+        conversation_id=second_window["conversation_id"],
+    )
+    with db.connection() as connection:
+        second_event = connection.execute(
+            "SELECT event_id FROM events WHERE subject_id='owner' "
+            "AND event_type='interaction_received' "
+            "AND json_extract(payload_json,'$.interaction_id')=?",
+            (second_message.interaction_id,),
+        ).fetchone()[0]
+
+    memories = MemoryStore(db)
+    first_memory = memories.create(
+        "owner",
+        "semantic",
+        "First-window integration source.",
+        salience=0.8,
+        confidence=0.9,
+        source_event_ids=(first_event,),
+    )
+    second_memory = memories.create(
+        "owner",
+        "semantic",
+        "Second-window integration source.",
+        salience=0.7,
+        confidence=0.8,
+        source_event_ids=(second_event,),
+    )
+    integration = MemoryIntegrationSupervisor(db, "owner").integrate(
+        "contradict",
+        (first_memory.memory_id, second_memory.memory_id),
+        synthesis="Synthesis shared by both private windows.",
+        confidence=0.7,
+        evidence_event_ids=(first_event, second_event),
+        reason="shared cross-domain private rationale",
+    )
+    assert integration.output_memory_id is not None
+
+    blocks = MemoryBlockStore(db)
+    block = blocks.create(
+        "owner",
+        "working_context",
+        "cross-domain sequential block",
+        "First-window block revision.",
+        reason="first-window block capture",
+        source_memory_ids=(),
+        source_event_ids=(first_event,),
+    )
+    blocks.revise(
+        block.block_id,
+        "Second-window block revision.",
+        reason="second-window block capture",
+        expected_version=1,
+        source_memory_ids=(),
+        source_event_ids=(second_event,),
+    )
+
+    entities = EntityStore(db)
+    graph: dict[str, dict[str, Any]] = {}
+    for label, event_id in (("first", first_event), ("second", second_event)):
+        source = entities.upsert(
+            "owner",
+            "person",
+            f"cross-domain-{label}-source",
+            f"{label.title()} private person",
+            creation_event_ids=(event_id,),
+        )
+        target = entities.upsert(
+            "owner",
+            "place",
+            f"cross-domain-{label}-target",
+            f"{label.title()} private place",
+            creation_event_ids=(event_id,),
+        )
+        source_link = entities.link_evidence(
+            "owner",
+            source.entity_id,
+            "event",
+            event_id,
+            role=f"{label} source mention",
+            confidence=0.9,
+        )
+        target_link = entities.link_evidence(
+            "owner",
+            target.entity_id,
+            "event",
+            event_id,
+            role=f"{label} target mention",
+            confidence=0.8,
+        )
+        relation = entities.relation(
+            "owner",
+            source.entity_id,
+            "private_association",
+            target.entity_id,
+            source_event_ids=(event_id,),
+            confidence=0.7,
+        )
+        graph[label] = {
+            "source": source,
+            "target": target,
+            "source_link": source_link,
+            "target_link": target_link,
+            "relation": relation,
+        }
+
+    return {
+        "database": db,
+        "first_window": first_window,
+        "second_window": second_window,
+        "first_message": first_message,
+        "second_message": second_message.interaction_id,
+        "memories": memories,
+        "first_memory": first_memory,
+        "second_memory": second_memory,
+        "integration": integration,
+        "blocks": blocks,
+        "block": block,
+        "entities": entities,
+        "graph": graph,
+    }
+
+
+@pytest.mark.parametrize("first_erased", ["first", "second"])
+def test_sequential_cross_domain_erasure_orders_replay_backup(
+    tmp_path: Path, first_erased: str
+) -> None:
+    state = _sequential_cross_domain_fixture(tmp_path / "current")
+    db = state["database"]
+    memories: MemoryStore = state["memories"]
+    blocks: MemoryBlockStore = state["blocks"]
+    entities: EntityStore = state["entities"]
+    windows = {"first": state["first_window"], "second": state["second_window"]}
+    erased_window = windows[first_erased]
+    remaining_window = windows["second" if first_erased == "first" else "first"]
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(tmp_path / "current", keyring)
+    erasure = ConversationErasure(db)
+
+    erasure.request("owner", erased_window["conversation_id"], expected_revision=1, confirmed=True)
+    first_job = erasure.run("owner", erased_window["conversation_id"])
+    assert first_job["status"] == "completed", first_job
+    assert memories.get(state["integration"].output_memory_id).content == ERASED
+    first_entity = state["graph"][first_erased]["source"]
+    assert entities.find("owner", ERASED, f"[erased]:{content_hash(first_entity.entity_id)}")
+
+    before_second = tmp_path / "before-second-cross-domain.noyra-backup"
+    manager.create(before_second)
+    erasure.request(
+        "owner", remaining_window["conversation_id"], expected_revision=1, confirmed=True
+    )
+    second_job = erasure.run("owner", remaining_window["conversation_id"])
+    assert second_job["status"] == "completed", second_job
+    assert memories.get(state["first_memory"].memory_id).content == ERASED
+    assert memories.get(state["second_memory"].memory_id).content == ERASED
+    assert memories.get(state["integration"].output_memory_id).content == ERASED
+    assert memories.verify_lifecycle_integrity("owner")["memory_integrations"] == 1
+    assert blocks.get(state["block"].block_id).content == ERASED
+    assert blocks.get(state["block"].block_id).status == "archived"
+    assert blocks.verify_integrity("owner")["memory_block_revisions"] == 2
+    for label in ("first", "second"):
+        for entity_key in ("source", "target"):
+            entity = state["graph"][label][entity_key]
+            assert entities.find("owner", ERASED, f"[erased]:{content_hash(entity.entity_id)}")
+    assert InteractionStore(db).get(state["first_message"]).content == ERASED
+    assert InteractionStore(db).get(state["second_message"]).content == ERASED
+
+    target = tmp_path / "restored"
+    manager.restore(before_second, target)
+    restored = Database(target / "noyra.sqlite3")
+    restored_memories = MemoryStore(restored)
+    restored_blocks = MemoryBlockStore(restored)
+    restored_entities = EntityStore(restored)
+    assert restored_memories.get(state["first_memory"].memory_id).content == ERASED
+    assert restored_memories.get(state["second_memory"].memory_id).content == ERASED
+    assert restored_memories.get(state["integration"].output_memory_id).content == ERASED
+    assert restored_memories.verify_lifecycle_integrity("owner")["memory_integrations"] == 1
+    assert restored_blocks.get(state["block"].block_id).content == ERASED
+    assert restored_blocks.verify_integrity("owner")["memory_block_revisions"] == 2
+    for label in ("first", "second"):
+        for entity_key in ("source", "target"):
+            entity = state["graph"][label][entity_key]
+            assert restored_entities.find(
+                "owner", ERASED, f"[erased]:{content_hash(entity.entity_id)}"
+            )
+    assert ConversationStore(restored).list("owner")["items"] == []
+    with restored.read_transaction() as connection:
+        jobs = connection.execute(
+            "SELECT job_id FROM private_erasure_jobs WHERE status='completed' AND stage='verified'"
+        ).fetchall()
+        assert {row["job_id"] for row in jobs} == {first_job["job_id"], second_job["job_id"]}
+
+
+def test_resume_orders_multiple_marker_only_cross_domain_intents_stably(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "current"
+    window_ids = iter(
+        (
+            "conversation_00000000000000000000000000000002",
+            "conversation_00000000000000000000000000000001",
+        )
+    )
+    real_new_id = cast(Any, conversations_module).new_id
+
+    def reverse_window_id(prefix: str) -> str:
+        return next(window_ids) if prefix == "conversation" else real_new_id(prefix)
+
+    with monkeypatch.context() as setup:
+        setup.setattr(conversations_module, "new_id", reverse_window_id)
+        state = _sequential_cross_domain_fixture(root)
+
+    erasure = ConversationErasure(state["database"])
+    windows = (state["first_window"], state["second_window"])
+    marker_jobs = {
+        window["conversation_id"]: erasure._write_marker(
+            "owner", window["conversation_id"], new_id("erase")
+        )
+        for window in windows
+    }
+    real_journal_markers = erasure_module._journal_markers
+    observed_order: list[str] = []
+
+    def reversed_journal(path: Path) -> dict[tuple[str, str], dict[str, str]]:
+        found = real_journal_markers(path)
+        if len(found) > 1:
+            items = list(found.items())
+            items.reverse()
+            observed_order.extend(key[1] for key, _marker in items)
+            return dict(items)
+        return found
+
+    with monkeypatch.context() as recovery:
+        recovery.setattr(erasure_module, "_journal_markers", reversed_journal)
+        results = erasure.resume("owner")
+    assert len(observed_order) == 2
+    assert len(results) == 2
+    assert [result["conversation_id"] for result in results] == sorted(marker_jobs)
+    assert {result["conversation_id"]: result["job_id"] for result in results} == marker_jobs
+    assert all(result["status"] == "completed" for result in results)
+    assert ConversationStore(state["database"]).list("owner")["items"] == []
+    assert (
+        MemoryStore(state["database"]).verify_lifecycle_integrity("owner")["memory_integrations"]
+        == 1
+    )
+    assert (
+        MemoryBlockStore(state["database"]).verify_integrity("owner")["memory_block_revisions"] == 2
+    )
+
+
+def test_restore_orders_multiple_cross_domain_markers_deterministically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_root = tmp_path / "base" / "current"
+    conversation_ids = iter(
+        (
+            "conversation_00000000000000000000000000000001",
+            "conversation_00000000000000000000000000000002",
+        )
+    )
+    real_new_id = cast(Any, conversations_module).new_id
+
+    def fixed_window_id(prefix: str) -> str:
+        return next(conversation_ids) if prefix == "conversation" else real_new_id(prefix)
+
+    with monkeypatch.context() as setup:
+        setup.setattr(conversations_module, "new_id", fixed_window_id)
+        state = _sequential_cross_domain_fixture(base_root)
+
+    windows = {"first": state["first_window"], "second": state["second_window"]}
+    keyring = tmp_path / "base" / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    base_manager = EncryptedBackupManager(base_root, keyring)
+    baseline = tmp_path / "cross-domain-baseline.noyra-backup"
+    base_manager.create(baseline)
+    marker_jobs = {
+        "first": "erase_00000000000000000000000000000001",
+        "second": "erase_00000000000000000000000000000002",
+    }
+    normalized_results: list[dict[str, Any]] = []
+    observed_orders: list[list[str]] = []
+    applied_orders: list[list[str]] = []
+
+    for input_order in ("forward", "reverse"):
+        source = tmp_path / input_order / "source"
+        base_manager.restore(baseline, source)
+        source_db = Database(source / "noyra.sqlite3")
+        source_erasure = ConversationErasure(source_db)
+        labels = ("first", "second") if input_order == "forward" else ("second", "first")
+        for label in labels:
+            source_erasure._write_marker(
+                "owner", windows[label]["conversation_id"], marker_jobs[label]
+            )
+
+        manager = EncryptedBackupManager(source, keyring)
+        backup = tmp_path / f"two-pending-markers-{input_order}.noyra-backup"
+        manager.create(backup)
+        real_journal_markers = erasure_module._journal_markers
+        observed_input: list[str] = []
+
+        def controlled_marker_order(
+            path: Path,
+            *,
+            source_order: str = input_order,
+            reader: Any = real_journal_markers,
+            observed: list[str] = observed_input,
+        ) -> dict[tuple[str, str], dict[str, str]]:
+            found = cast(dict[tuple[str, str], dict[str, str]], reader(path))
+            if len(found) > 1:
+                entries = sorted(found.items(), reverse=source_order == "reverse")
+                observed.extend(key[1] for key, _marker in entries)
+                return dict(entries)
+            return found
+
+        real_run = erasure_module.ConversationErasure.run
+        applied: list[str] = []
+
+        def record_run(
+            instance: RecoveryErasure,
+            subject_id: str,
+            conversation_id: str,
+            *,
+            original_run: Any = real_run,
+            applied_windows: list[str] = applied,
+        ) -> dict[str, Any]:
+            applied_windows.append(conversation_id)
+            return cast(dict[str, Any], original_run(instance, subject_id, conversation_id))
+
+        target = tmp_path / f"restored-two-markers-{input_order}"
+        with monkeypatch.context() as recovery:
+            recovery.setattr(erasure_module, "_journal_markers", controlled_marker_order)
+            recovery.setattr(erasure_module.ConversationErasure, "run", record_run)
+            manager.restore(backup, target)
+
+        expected_input_order = [windows[label]["conversation_id"] for label in labels]
+        assert len(observed_input) >= 2 and len(observed_input) % 2 == 0
+        assert all(
+            observed_input[offset : offset + 2] == expected_input_order
+            for offset in range(0, len(observed_input), 2)
+        )
+        assert len(applied) == 2
+        assert applied == sorted(window["conversation_id"] for window in windows.values())
+        observed_orders.append(observed_input)
+        applied_orders.append(applied)
+
+        restored = Database(target / "noyra.sqlite3")
+        restored_memories = MemoryStore(restored)
+        restored_blocks = MemoryBlockStore(restored)
+        restored_entities = EntityStore(restored)
+        assert restored_memories.get(state["first_memory"].memory_id).content == ERASED
+        assert restored_memories.get(state["second_memory"].memory_id).content == ERASED
+        assert restored_memories.get(state["integration"].output_memory_id).content == ERASED
+        assert restored_memories.verify_lifecycle_integrity("owner")["memory_integrations"] == 1
+        assert restored_blocks.get(state["block"].block_id).content == ERASED
+        assert restored_blocks.verify_integrity("owner")["memory_block_revisions"] == 2
+        for label in ("first", "second"):
+            for entity_key in ("source", "target"):
+                entity = state["graph"][label][entity_key]
+                assert restored_entities.find(
+                    "owner", ERASED, f"[erased]:{content_hash(entity.entity_id)}"
+                )
+        assert ConversationStore(restored).list("owner")["items"] == []
+
+        with restored.read_transaction() as connection:
+            jobs = {
+                row["conversation_id"]: row
+                for row in connection.execute(
+                    "SELECT job_id,conversation_id,status,stage,counts_json "
+                    "FROM private_erasure_jobs WHERE subject_id='owner'"
+                )
+            }
+            assert set(jobs) == {
+                windows["first"]["conversation_id"],
+                windows["second"]["conversation_id"],
+            }
+            assert all(
+                row["status"] == "completed" and row["stage"] == "verified" for row in jobs.values()
+            )
+            assert {
+                label: jobs[window["conversation_id"]]["job_id"]
+                for label, window in windows.items()
+            } == marker_jobs
+            receipt_counts: dict[str, dict[str, int]] = {row["job_id"]: {} for row in jobs.values()}
+            for row in connection.execute(
+                "SELECT job_id,record_table,COUNT(*) AS item_count "
+                "FROM private_erasure_receipts GROUP BY job_id,record_table"
+            ):
+                receipt_counts[row["job_id"]][row["record_table"]] = row["item_count"]
+            normalized_results.append(
+                {
+                    label: {
+                        "status": jobs[window["conversation_id"]]["status"],
+                        "stage": jobs[window["conversation_id"]]["stage"],
+                        "counts": json.loads(jobs[window["conversation_id"]]["counts_json"]),
+                        "receipt_counts": receipt_counts[jobs[window["conversation_id"]]["job_id"]],
+                    }
+                    for label, window in windows.items()
+                }
+            )
+            receipts_before = [
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT job_id,record_table,record_id,original_hash,erased_hash "
+                    "FROM private_erasure_receipts ORDER BY job_id,record_table,record_id"
+                )
+            ]
+
+        replay_privacy_deletions(source, target)
+        with restored.read_transaction() as connection:
+            assert [
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT job_id,record_table,record_id,original_hash,erased_hash "
+                    "FROM private_erasure_receipts ORDER BY job_id,record_table,record_id"
+                )
+            ] == receipts_before
+
+    assert observed_orders[0] == list(reversed(observed_orders[1]))
+    assert applied_orders[0] == applied_orders[1]
+    assert normalized_results[0] == normalized_results[1]
+
+
+def test_replay_rejects_conflicting_marker_identity_across_roots(tmp_path: Path) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, message, _ = _private_message(db)
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    backup = tmp_path / "before-conflicting-marker.noyra-backup"
+    manager.create(backup)
+    restored_root = tmp_path / "restored"
+    manager.restore(backup, restored_root)
+
+    ConversationErasure(db)._write_marker("owner", window["conversation_id"], new_id("erase"))
+    ConversationErasure(Database(restored_root / "noyra.sqlite3"))._write_marker(
+        "owner", window["conversation_id"], new_id("erase")
+    )
+
+    with pytest.raises(IntegrityError, match="journals disagree on job identity"):
+        replay_privacy_deletions(current, restored_root)
+    restored = Database(restored_root / "noyra.sqlite3")
+    assert InteractionStore(restored).get(message).content == "private original"
+    with restored.read_transaction() as connection:
+        assert connection.execute("SELECT 1 FROM private_erasure_jobs LIMIT 1").fetchone() is None
+
+
+@pytest.mark.parametrize("interruption", ["marker_only", "recorded_running"])
+def test_restore_resumes_second_cross_domain_erasure_idempotently(
+    tmp_path: Path, interruption: str
+) -> None:
+    state = _sequential_cross_domain_fixture(tmp_path / "current")
+    db: Database = state["database"]
+    erasure = ConversationErasure(db)
+    first_window = state["first_window"]
+    second_window = state["second_window"]
+    erasure.request("owner", first_window["conversation_id"], expected_revision=1, confirmed=True)
+    first_job = erasure.run("owner", first_window["conversation_id"])
+    assert first_job["status"] == "completed", first_job
+
+    if interruption == "marker_only":
+        # Crash point after the durable journal marker, before its intent row commits.
+        second_job_id = erasure._write_marker(
+            "owner", second_window["conversation_id"], new_id("erase")
+        )
+    else:
+        pending = erasure.request(
+            "owner", second_window["conversation_id"], expected_revision=1, confirmed=True
+        )
+        second_job_id = pending["job_id"]
+        # Model restart after intent persistence but before the content transaction.
+        with db.transaction() as connection:
+            connection.execute(
+                "UPDATE private_erasure_jobs SET status='running',stage='content' WHERE job_id=?",
+                (second_job_id,),
+            )
+
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(tmp_path / "current", keyring)
+    backup = tmp_path / f"interrupted-cross-domain-{interruption}.noyra-backup"
+    manager.create(backup)
+
+    target = tmp_path / f"restored-{interruption}"
+    manager.restore(backup, target)
+    restored = Database(target / "noyra.sqlite3")
+    restored_memories = MemoryStore(restored)
+    restored_blocks = MemoryBlockStore(restored)
+    restored_entities = EntityStore(restored)
+    assert restored_memories.get(state["first_memory"].memory_id).content == ERASED
+    assert restored_memories.get(state["second_memory"].memory_id).content == ERASED
+    assert restored_memories.get(state["integration"].output_memory_id).content == ERASED
+    assert restored_memories.verify_lifecycle_integrity("owner")["memory_integrations"] == 1
+    assert restored_blocks.get(state["block"].block_id).content == ERASED
+    assert restored_blocks.get(state["block"].block_id).status == "archived"
+    assert restored_blocks.verify_integrity("owner")["memory_block_revisions"] == 2
+    for label in ("first", "second"):
+        for entity_key in ("source", "target"):
+            entity = state["graph"][label][entity_key]
+            assert restored_entities.find(
+                "owner", ERASED, f"[erased]:{content_hash(entity.entity_id)}"
+            )
+    assert InteractionStore(restored).get(state["first_message"]).content == ERASED
+    assert InteractionStore(restored).get(state["second_message"]).content == ERASED
+    assert ConversationStore(restored).list("owner")["items"] == []
+
+    with restored.read_transaction() as connection:
+        jobs_before = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT job_id,status,stage,counts_json FROM private_erasure_jobs "
+                "WHERE subject_id='owner' ORDER BY job_id"
+            )
+        ]
+        receipts_before = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT job_id,record_table,record_id,original_hash,erased_hash "
+                "FROM private_erasure_receipts ORDER BY job_id,record_table,record_id"
+            )
+        ]
+    assert {row[0] for row in jobs_before} == {first_job["job_id"], second_job_id}
+    assert all(row[1:3] == ("completed", "verified") for row in jobs_before)
+
+    replay_privacy_deletions(tmp_path / "current", target)
+
+    with restored.read_transaction() as connection:
+        jobs_after = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT job_id,status,stage,counts_json FROM private_erasure_jobs "
+                "WHERE subject_id='owner' ORDER BY job_id"
+            )
+        ]
+        receipts_after = [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT job_id,record_table,record_id,original_hash,erased_hash "
+                "FROM private_erasure_receipts ORDER BY job_id,record_table,record_id"
+            )
+        ]
+    assert jobs_after == jobs_before
+    assert receipts_after == receipts_before
+    assert restored_memories.verify_lifecycle_integrity("owner")["memory_integrations"] == 1
+    assert restored_blocks.verify_integrity("owner")["memory_block_revisions"] == 2
+    assert ConversationStore(restored).list("owner")["items"] == []
+
+
+def test_restore_fails_closed_on_corrupt_prior_cross_domain_receipt(
+    tmp_path: Path,
+) -> None:
+    state = _sequential_cross_domain_fixture(tmp_path / "current")
+    db: Database = state["database"]
+    erasure = ConversationErasure(db)
+    first_window = state["first_window"]
+    second_window = state["second_window"]
+    erasure.request("owner", first_window["conversation_id"], expected_revision=1, confirmed=True)
+    first_job = erasure.run("owner", first_window["conversation_id"])
+    assert first_job["status"] == "completed", first_job
+    erasure._write_marker("owner", second_window["conversation_id"], new_id("erase"))
+
+    with db.transaction() as connection:
+        trigger = connection.execute(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' "
+            "AND name='prevent_private_erasure_receipt_delete'"
+        ).fetchone()[0]
+        receipt = connection.execute(
+            "SELECT record_id FROM private_erasure_receipts WHERE job_id=? "
+            "AND record_table='entity_evidence_links' LIMIT 1",
+            (first_job["job_id"],),
+        ).fetchone()
+        assert receipt is not None
+        connection.execute("DROP TRIGGER prevent_private_erasure_receipt_delete")
+        connection.execute(
+            "DELETE FROM private_erasure_receipts WHERE job_id=? "
+            "AND record_table='entity_evidence_links' AND record_id=?",
+            (first_job["job_id"], receipt["record_id"]),
+        )
+        connection.execute(trigger)
+
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(tmp_path / "current", keyring)
+    backup = tmp_path / "corrupt-prior-cross-domain-receipt.noyra-backup"
+    manager.create(backup)
+    target = tmp_path / "restored-corrupt"
+
+    with pytest.raises(IntegrityError, match="receipt counts"):
+        manager.restore(backup, target)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".noyra-restore-*"))
+    assert InteractionStore(db).get(state["second_message"]).content == "second private original"
+
+
+def test_cross_domain_sequential_erasure_rejects_prior_entity_receipt_drift(
+    tmp_path: Path,
+) -> None:
+    state = _sequential_cross_domain_fixture(tmp_path / "current")
+    db = state["database"]
+    erasure = ConversationErasure(db)
+    erasure.request(
+        "owner", state["first_window"]["conversation_id"], expected_revision=1, confirmed=True
+    )
+    first_job = erasure.run("owner", state["first_window"]["conversation_id"])
+    assert first_job["status"] == "completed", first_job
+
+    with db.transaction() as connection:
+        trigger = connection.execute(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' "
+            "AND name='prevent_private_erasure_receipt_delete'"
+        ).fetchone()[0]
+        link_id = connection.execute(
+            "SELECT record_id FROM private_erasure_receipts WHERE job_id=? "
+            "AND record_table='entity_evidence_links' LIMIT 1",
+            (first_job["job_id"],),
+        ).fetchone()[0]
+        connection.execute("DROP TRIGGER prevent_private_erasure_receipt_delete")
+        connection.execute(
+            "DELETE FROM private_erasure_receipts WHERE job_id=? "
+            "AND record_table='entity_evidence_links' AND record_id=?",
+            (first_job["job_id"], link_id),
+        )
+        connection.execute(trigger)
+
+    with pytest.raises(IntegrityError, match="prior entity erasure receipt counts do not match"):
+        erasure.request(
+            "owner", state["second_window"]["conversation_id"], expected_revision=1, confirmed=True
+        )
+    assert erasure.get("owner", state["second_window"]["conversation_id"]) is None
+    assert InteractionStore(db).get(state["second_message"]).content == "second private original"
+    with db.read_transaction() as connection:
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM private_erasure_jobs WHERE status='completed'"
+            ).fetchone()[0]
+            == 1
         )
 
 
@@ -462,6 +1599,187 @@ def test_backup_restore_replays_entity_graph_erasure(tmp_path: Path) -> None:
     restored_link = restored_entities.evidence_links("owner", restored_entity.entity_id)[0]
     assert restored_link.source_id == f"[erased]:{content_hash(restored_link.link_id)}"
     assert restored_link.created_at == ERASED
+
+
+def test_restore_rejects_unreceipted_evidence_link_on_erased_entity(
+    tmp_path: Path,
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, _, private_event_id = _private_message(db)
+    entities = EntityStore(db)
+    entity = entities.upsert(
+        "owner",
+        "person",
+        "completed-link-residual",
+        "Private person",
+        creation_event_ids=(private_event_id,),
+    )
+    link = entities.link_evidence(
+        "owner",
+        entity.entity_id,
+        "event",
+        private_event_id,
+        role="private mention",
+        confidence=0.9,
+    )
+    with db.connection() as connection:
+        original_link = dict(
+            connection.execute(
+                "SELECT * FROM entity_evidence_links WHERE link_id=?", (link.link_id,)
+            ).fetchone()
+        )
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+    job = erasure.run("owner", window["conversation_id"])
+    assert job["status"] == "completed"
+
+    with db.transaction() as connection:
+        trigger_names = (
+            "prevent_entity_evidence_link_update",
+            "prevent_private_erasure_receipt_delete",
+            "prevent_private_erasure_job_identity_update",
+        )
+        trigger_sql = {
+            row["name"]: row["sql"]
+            for row in connection.execute(
+                "SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name IN (?,?,?)",
+                trigger_names,
+            )
+        }
+        assert set(trigger_sql) == set(trigger_names)
+        for trigger_name in trigger_names:
+            connection.execute(f'DROP TRIGGER "{trigger_name}"')
+        connection.execute(
+            "UPDATE entity_evidence_links SET source_id=?,role=?,confidence=?,created_at=?,"
+            "state_hash=? WHERE link_id=?",
+            (
+                original_link["source_id"],
+                original_link["role"],
+                original_link["confidence"],
+                original_link["created_at"],
+                original_link["state_hash"],
+                link.link_id,
+            ),
+        )
+        connection.execute(
+            "DELETE FROM private_erasure_receipts WHERE job_id=? "
+            "AND record_table='entity_evidence_links' AND record_id=?",
+            (job["job_id"], link.link_id),
+        )
+        counts = dict(job["counts"])
+        counts["entity_evidence_links"] = 0
+        connection.execute(
+            "UPDATE private_erasure_jobs SET counts_json=? WHERE job_id=?",
+            (canonical_json(counts), job["job_id"]),
+        )
+        for sql in trigger_sql.values():
+            connection.execute(sql)
+    backup = tmp_path / "after-link-receipt-removal.noyra-backup"
+    manager.create(backup)
+
+    target = tmp_path / "restored"
+    with pytest.raises(IntegrityError, match="entity evidence link receipt scope mismatch"):
+        manager.restore(backup, target)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".noyra-restore-*"))
+
+
+def test_restore_rejects_unreceipted_relation_incident_to_erased_entities(
+    tmp_path: Path,
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, _, private_event_id = _private_message(db)
+    entities = EntityStore(db)
+    source = entities.upsert(
+        "owner",
+        "person",
+        "completed-relation-source",
+        "Private source",
+        creation_event_ids=(private_event_id,),
+    )
+    target = entities.upsert(
+        "owner",
+        "person",
+        "completed-relation-target",
+        "Private target",
+        creation_event_ids=(private_event_id,),
+    )
+    relation = entities.relation(
+        "owner",
+        source.entity_id,
+        "knows",
+        target.entity_id,
+        source_event_ids=(private_event_id,),
+        confidence=0.9,
+    )
+    with db.connection() as connection:
+        original_relation = dict(
+            connection.execute(
+                "SELECT * FROM entity_relations WHERE relation_id=?", (relation.relation_id,)
+            ).fetchone()
+        )
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+    job = erasure.run("owner", window["conversation_id"])
+    assert job["status"] == "completed"
+
+    with db.transaction() as connection:
+        trigger_name = "prevent_entity_relation_update"
+        trigger_sql = connection.execute(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?", (trigger_name,)
+        ).fetchone()[0]
+        connection.execute(f'DROP TRIGGER "{trigger_name}"')
+        connection.execute("DROP TRIGGER prevent_private_erasure_receipt_delete")
+        connection.execute("DROP TRIGGER prevent_private_erasure_job_identity_update")
+        connection.execute(
+            "UPDATE entity_relations SET relation_type=?,valid_from=?,valid_until=?,observed_at=?,"
+            "confidence=?,status=?,source_event_ids_json=?,state_hash=? WHERE relation_id=?",
+            (
+                original_relation["relation_type"],
+                original_relation["valid_from"],
+                original_relation["valid_until"],
+                original_relation["observed_at"],
+                original_relation["confidence"],
+                original_relation["status"],
+                original_relation["source_event_ids_json"],
+                original_relation["state_hash"],
+                relation.relation_id,
+            ),
+        )
+        connection.execute(
+            "DELETE FROM private_erasure_receipts WHERE job_id=? "
+            "AND record_table='entity_relations' AND record_id=?",
+            (job["job_id"], relation.relation_id),
+        )
+        counts = dict(job["counts"])
+        counts["entity_relations"] = 0
+        connection.execute(
+            "UPDATE private_erasure_jobs SET counts_json=? WHERE job_id=?",
+            (canonical_json(counts), job["job_id"]),
+        )
+        connection.execute(trigger_sql)
+        for row in connection.execute(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' "
+            "AND name IN ('prevent_private_erasure_receipt_delete', "
+            "'prevent_private_erasure_job_identity_update')"
+        ).fetchall():
+            connection.execute(row[0])
+    backup = tmp_path / "after-relation-receipt-removal.noyra-backup"
+    manager.create(backup)
+
+    restore_target = tmp_path / "restored"
+    with pytest.raises(IntegrityError, match="entity relation receipt scope mismatch"):
+        manager.restore(backup, restore_target)
+    assert not restore_target.exists()
+    assert not list(tmp_path.glob(".noyra-restore-*"))
 
 
 def test_erasing_multiple_event_links_preserves_unique_evidence_rows(tmp_path: Path) -> None:
@@ -976,6 +2294,242 @@ def test_historical_memory_block_revision_is_redacted_without_erasing_current_re
         (1, ERASED, "privacy erasure"),
         (2, "Independent current context.", "independent refresh"),
     ]
+
+
+def test_restore_rejects_completed_erasure_with_unreceipted_block_revision_drift(
+    tmp_path: Path,
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, _, private_event = _private_message(db)
+    independent_event = EventStore(db).append("owner", "experience", "test", {}).event_id
+    blocks = MemoryBlockStore(db)
+    block = blocks.create(
+        "owner",
+        "working_context",
+        "completed residual",
+        "Private historical context is erased.",
+        reason="private capture",
+        source_memory_ids=(),
+        source_event_ids=(private_event,),
+    )
+    blocks.revise(
+        block.block_id,
+        "Independent current context remains.",
+        reason="independent refresh",
+        expected_version=1,
+        source_memory_ids=(),
+        source_event_ids=(independent_event,),
+    )
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+    assert erasure.run("owner", window["conversation_id"])["status"] == "completed"
+
+    leaked = "Unreceipted private revision restored after completion."
+    with db.transaction() as connection:
+        connection.execute("DROP TRIGGER prevent_memory_block_revision_update")
+        connection.execute(
+            "UPDATE memory_block_revisions SET content=?,content_hash=? "
+            "WHERE block_id=? AND version=2",
+            (leaked, content_hash(leaked), block.block_id),
+        )
+    backup = tmp_path / "after-corruption.noyra-backup"
+    manager.create(backup)
+
+    target = tmp_path / "restored"
+    with pytest.raises(IntegrityError, match="latest revision"):
+        manager.restore(backup, target)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".noyra-restore-*"))
+
+
+def test_restore_rejects_completed_erasure_with_block_receipt_count_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, _, private_event = _private_message(db)
+    MemoryBlockStore(db).create(
+        "owner",
+        "working_context",
+        "mismatched receipt count",
+        "Private context with a receipt count mismatch.",
+        reason="private capture",
+        source_memory_ids=(),
+        source_event_ids=(private_event,),
+    )
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erase_blocks = RecoveryErasure._erase_memory_blocks
+
+    def erase_with_bad_counts(
+        connection: sqlite3.Connection, job_id: str, scope: Any
+    ) -> dict[str, int]:
+        counts = erase_blocks(connection, job_id, scope)
+        counts["memory_blocks"] += 1
+        return counts
+
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            RecoveryErasure, "_erase_memory_blocks", staticmethod(erase_with_bad_counts)
+        )
+        erasure = ConversationErasure(db)
+        erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+        assert erasure.run("owner", window["conversation_id"])["status"] == "completed"
+
+    backup = tmp_path / "after-count-mismatch.noyra-backup"
+    manager.create(backup)
+    target = tmp_path / "restored"
+    with pytest.raises(IntegrityError, match="memory block receipt counts do not match"):
+        manager.restore(backup, target)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".noyra-restore-*"))
+
+
+def test_restore_rejects_completed_erasure_without_current_revision_receipt(
+    tmp_path: Path,
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, _, private_event = _private_message(db)
+    MemoryBlockStore(db).create(
+        "owner",
+        "working_context",
+        "missing current receipt",
+        "Private current context must be erased.",
+        reason="private capture",
+        source_memory_ids=(),
+        source_event_ids=(private_event,),
+    )
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+    job = erasure.run("owner", window["conversation_id"])
+    assert job["status"] == "completed"
+
+    with db.transaction() as connection:
+        connection.execute("DROP TRIGGER prevent_private_erasure_receipt_delete")
+        connection.execute("DROP TRIGGER prevent_private_erasure_job_identity_update")
+        connection.execute(
+            "DELETE FROM private_erasure_receipts WHERE job_id=? "
+            "AND record_table='memory_block_revisions'",
+            (job["job_id"],),
+        )
+        counts = dict(job["counts"])
+        counts["memory_block_revisions"] = 0
+        connection.execute(
+            "UPDATE private_erasure_jobs SET counts_json=? WHERE job_id=?",
+            (canonical_json(counts), job["job_id"]),
+        )
+    backup = tmp_path / "after-receipt-removal.noyra-backup"
+    manager.create(backup)
+
+    target = tmp_path / "restored"
+    with pytest.raises(IntegrityError, match="current memory block revision receipt missing"):
+        manager.restore(backup, target)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".noyra-restore-*"))
+
+
+def test_memory_block_revision_integrity_failure_is_atomic_and_retryable(
+    tmp_path: Path,
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, message, event = _private_message(db)
+    independent_event = EventStore(db).append("owner", "experience", "test", {}).event_id
+    blocks = MemoryBlockStore(db)
+    block = blocks.create(
+        "owner",
+        "working_context",
+        "integrity recovery",
+        "Private historical context must be erased.",
+        reason="private capture",
+        source_memory_ids=(),
+        source_event_ids=(event,),
+    )
+    current_block = blocks.revise(
+        block.block_id,
+        "Independent current context must survive.",
+        reason="independent refresh",
+        expected_version=1,
+        source_memory_ids=(),
+        source_event_ids=(independent_event,),
+    )
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    backup = tmp_path / "before-erasure.noyra-backup"
+    manager.create(backup)
+
+    erasure = ConversationErasure(db)
+    job = erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+    with db.transaction() as connection:
+        revision = connection.execute(
+            "SELECT revision_id,content FROM memory_block_revisions WHERE block_id=? AND version=1",
+            (block.block_id,),
+        ).fetchone()
+        connection.execute("DROP TRIGGER prevent_memory_block_revision_update")
+        connection.execute(
+            "UPDATE memory_block_revisions SET content=? WHERE revision_id=?",
+            ("tampered revision content", revision["revision_id"]),
+        )
+
+    failed = erasure.run("owner", window["conversation_id"])
+    assert failed["status"] == "failed"
+    assert failed["error_code"] == "erasure_storage_error"
+    assert InteractionStore(db).get(message).content == "private original"
+    assert blocks.get(block.block_id) == current_block
+    with db.read_transaction() as connection:
+        assert (
+            connection.execute(
+                "SELECT 1 FROM private_erasure_receipts WHERE job_id=? LIMIT 1", (job["job_id"],)
+            ).fetchone()
+            is None
+        )
+        assert (
+            connection.execute(
+                "SELECT content FROM memory_block_revisions WHERE revision_id=?",
+                (revision["revision_id"],),
+            ).fetchone()[0]
+            == "tampered revision content"
+        )
+
+    with db.transaction() as connection:
+        connection.execute(
+            "UPDATE memory_block_revisions SET content=? WHERE revision_id=?",
+            (revision["content"], revision["revision_id"]),
+        )
+    recovered = erasure.run("owner", window["conversation_id"])
+    assert recovered["status"] == "completed"
+    assert InteractionStore(db).get(message).content == ERASED
+    assert blocks.get(block.block_id) == current_block
+    assert blocks.verify_integrity("owner")["memory_block_revisions"] == 2
+    with db.read_transaction() as connection:
+        revisions = connection.execute(
+            "SELECT version,content,reason FROM memory_block_revisions "
+            "WHERE block_id=? ORDER BY version",
+            (block.block_id,),
+        ).fetchall()
+    assert [(row["version"], row["content"], row["reason"]) for row in revisions] == [
+        (1, ERASED, "privacy erasure"),
+        (2, current_block.content, "independent refresh"),
+    ]
+
+    target = tmp_path / "restored"
+    manager.restore(backup, target)
+    restored = Database(target / "noyra.sqlite3")
+    restored_blocks = MemoryBlockStore(restored)
+    assert restored_blocks.get(block.block_id) == current_block
+    assert restored_blocks.verify_integrity("owner")["memory_block_revisions"] == 2
+    restored_history = restored_blocks.lineage_history(block.block_id)
+    assert [item.version for item in restored_history] == [1, 2]
 
 
 def test_backup_restore_replays_direct_event_memory_block_erasure(tmp_path: Path) -> None:
@@ -1577,6 +3131,113 @@ def test_sleep_memory_erasure_rejects_unproven_lineage(tmp_path: Path, case: str
     assert MemoryStore(db).revisions(memory_id) == original
     assert _reflection_row(db, sleep_id) == reflection
     assert ModelLedger(db).get_call(call_id) == call
+
+
+def test_restore_rejects_unreceipted_integration_restored_after_completion(
+    tmp_path: Path,
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, _, private_event = _private_message(db)
+    private_memory = MemoryStore(db).create(
+        "owner",
+        "semantic",
+        "Private integration source.",
+        salience=0.8,
+        confidence=0.9,
+        source_event_ids=(private_event,),
+    )
+    independent_event = EventStore(db).append("owner", "independent", "fixture", {})
+    independent_memory = MemoryStore(db).create(
+        "owner",
+        "semantic",
+        "Independent integration source.",
+        salience=0.5,
+        confidence=0.7,
+        source_event_ids=(independent_event.event_id,),
+    )
+    integration = MemoryIntegrationSupervisor(db, "owner").integrate(
+        "contradict",
+        (private_memory.memory_id, independent_memory.memory_id),
+        synthesis="Private synthesis that must be erased.",
+        confidence=0.7,
+        evidence_event_ids=(independent_event.event_id,),
+        reason="Private integration rationale.",
+    )
+    with db.read_transaction() as connection:
+        original_integration = dict(
+            connection.execute(
+                "SELECT * FROM memory_integrations WHERE integration_id=?",
+                (integration.integration_id,),
+            ).fetchone()
+        )
+        original_revisions = [
+            dict(row)
+            for row in connection.execute(
+                "SELECT * FROM memory_integration_revisions WHERE integration_id=?",
+                (integration.integration_id,),
+            )
+        ]
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+    job = erasure.run("owner", window["conversation_id"])
+    assert job["status"] == "completed"
+
+    with db.transaction() as connection:
+        trigger_names = (
+            "prevent_memory_integration_update",
+            "prevent_memory_integration_revision_update",
+            "prevent_private_erasure_receipt_delete",
+            "prevent_private_erasure_job_identity_update",
+        )
+        trigger_sql = {
+            row["name"]: row["sql"]
+            for row in connection.execute(
+                "SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name IN (?,?,?,?)",
+                trigger_names,
+            )
+        }
+        assert set(trigger_sql) == set(trigger_names)
+        for trigger_name in trigger_names:
+            connection.execute(f'DROP TRIGGER "{trigger_name}"')
+        connection.execute(
+            "UPDATE memory_integrations SET reason=?,state_hash=? WHERE integration_id=?",
+            (
+                original_integration["reason"],
+                original_integration["state_hash"],
+                integration.integration_id,
+            ),
+        )
+        for revision in original_revisions:
+            connection.execute(
+                "UPDATE memory_integration_revisions SET reason=?,state_hash=? WHERE revision_id=?",
+                (revision["reason"], revision["state_hash"], revision["revision_id"]),
+            )
+        connection.execute(
+            "DELETE FROM private_erasure_receipts WHERE job_id=? AND record_table IN "
+            "('memory_integrations','memory_integration_revisions')",
+            (job["job_id"],),
+        )
+        counts = dict(job["counts"])
+        counts["memory_integration_records"] = 0
+        counts["memory_integration_revisions"] = 0
+        connection.execute(
+            "UPDATE private_erasure_jobs SET counts_json=? WHERE job_id=?",
+            (canonical_json(counts), job["job_id"]),
+        )
+        for sql in trigger_sql.values():
+            connection.execute(sql)
+    backup = tmp_path / "after-unreceipted-integration-restoration.noyra-backup"
+    manager.create(backup)
+
+    target = tmp_path / "restored"
+    with pytest.raises(IntegrityError, match="memory integration receipt scope mismatch"):
+        manager.restore(backup, target)
+    assert not target.exists()
+    assert not list(tmp_path.glob(".noyra-restore-*"))
 
 
 @pytest.mark.parametrize("reverted", [False, True])
@@ -3084,6 +4745,58 @@ def test_erasure_conflict_and_ownership_leave_no_marker(tmp_path: Path) -> None:
     with pytest.raises(NotFoundError):
         erasure.request("other", window["conversation_id"], expected_revision=1, confirmed=True)
     assert not erasure.root.exists()
+
+
+@pytest.mark.parametrize("record", ["message", "model"])
+def test_completed_erasure_rechecks_original_content_before_restore_publication(
+    tmp_path: Path,
+    record: str,
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, message_id, _ = _private_message(db)
+    ledger = ModelLedger(db)
+    with private_input_scope((message_id,)):
+        call, _ = ledger.prepare_call(
+            "owner", "mock", "mock", "interaction", content_hash("input"), "fixture"
+        )
+    ledger.finish_call(call.call_id, "failed", error_code="fixture")
+    erasure = ConversationErasure(db)
+    erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+    assert erasure.run("owner", window["conversation_id"])["status"] == "completed"
+    with db.transaction() as connection:
+        trigger = (
+            "prevent_erased_interaction_update"
+            if record == "message"
+            else "prevent_erased_model_payload_update"
+        )
+        ddl = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name=?",
+            (trigger,),
+        ).fetchone()[0]
+        if record == "message":
+            connection.execute("DROP TRIGGER prevent_erased_interaction_update")
+            connection.execute(
+                "UPDATE interactions SET content=? WHERE interaction_id=?",
+                ("fixture residual text", message_id),
+            )
+        else:
+            connection.execute("DROP TRIGGER prevent_erased_model_payload_update")
+            connection.execute(
+                "UPDATE model_calls SET request_json=? WHERE call_id=?",
+                (canonical_json({"fixture": "residual request"}), call.call_id),
+            )
+        connection.execute(ddl)
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    artifact = tmp_path / "completed.noyra-backup"
+    manager.create(artifact)
+    destination = tmp_path / "restored"
+    with pytest.raises(IntegrityError, match=f"private erasure {record} residual"):
+        manager.restore(artifact, destination)
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".noyra-restore-*"))
 
 
 def test_restore_replays_intent_written_before_database_commit(tmp_path: Path) -> None:

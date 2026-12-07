@@ -222,12 +222,15 @@ def test_strict_setting_reaches_the_execution_coordinator(tmp_path: Path) -> Non
         kernel.close()
 
 
+@pytest.mark.parametrize("protocol", ["legacy-v1", "request-bound-v2", "upgrade-v1-to-v2"])
 def test_independent_review_http_requires_two_request_authenticated_principals(
-    tmp_path: Path,
+    tmp_path: Path, protocol: str
 ) -> None:
     import hashlib
     import hmac
+    import secrets
     import time
+    from concurrent.futures import ThreadPoolExecutor
 
     from noyra.core import SubjectKernel
     from noyra.core.types import content_hash
@@ -238,11 +241,12 @@ def test_independent_review_http_requires_two_request_authenticated_principals(
     settings = ServiceSettings(
         data_dir=tmp_path,
         subject_id="Noyra-migration-test",
-        genesis_hash=content_hash("b2-http-principals"),
+        genesis_hash=content_hash({"b2-http-principals": protocol}),
         host="127.0.0.1",
         port=0,
         admin_token=SecretStr(ADMIN_TOKEN),
         migration_require_independent_review=True,
+        migration_require_request_bound_principal=protocol == "request-bound-v2",
         migration_proxy_principal_hmac_key=SecretStr(key),
         trusted_proxy_cidrs=("127.0.0.1/32",),
     )
@@ -271,32 +275,67 @@ def test_independent_review_http_requires_two_request_authenticated_principals(
         )
         path = f"/api/admin/migration/proposals/{proposal.proposal_id}/approve"
 
-        def post(
-            principal: str | None, *, signed_as: str | None = None
-        ) -> tuple[int, dict[str, Any]]:
-            headers = {"Content-Type": "application/json", "Authorization": "Bearer " + ADMIN_TOKEN}
-            if principal is not None:
-                stamp = str(int(time.time()))
-                payload = "\n".join(
-                    (
-                        "noyra-authenticated-principal/v1",
-                        signed_as or principal,
-                        stamp,
-                        "POST",
-                        path,
-                    )
-                ).encode()
+        def assertion_headers(
+            principal: str,
+            *,
+            signed_as: str | None = None,
+            body: bytes = b"{}",
+            version: int | None = None,
+        ) -> dict[str, str]:
+            stamp = str(int(time.time()))
+            fields = [
+                "noyra-authenticated-principal/v1",
+                signed_as or principal,
+                stamp,
+                "POST",
+                path,
+            ]
+            headers = {
+                "X-Noyra-Authenticated-Principal": principal,
+                "X-Noyra-Principal-Timestamp": stamp,
+            }
+            if version == 2 or (
+                version is None and settings.migration_require_request_bound_principal
+            ):
+                nonce = secrets.token_urlsafe(24)
+                body_digest = hashlib.sha256(body).hexdigest()
+                fields = [
+                    "noyra-authenticated-principal/v2",
+                    signed_as or principal,
+                    stamp,
+                    "POST",
+                    path,
+                    body_digest,
+                    nonce,
+                ]
                 headers.update(
                     {
-                        "X-Noyra-Authenticated-Principal": principal,
-                        "X-Noyra-Principal-Timestamp": stamp,
-                        "X-Noyra-Principal-Signature": hmac.new(
-                            key.encode(), payload, hashlib.sha256
-                        ).hexdigest(),
+                        "X-Noyra-Principal-Version": "2",
+                        "X-Noyra-Principal-Nonce": nonce,
+                        "X-Noyra-Principal-Body-SHA256": body_digest,
                     }
                 )
+            message = "\n".join(fields).encode("ascii")
+            headers["X-Noyra-Principal-Signature"] = hmac.new(
+                key.encode(), message, hashlib.sha256
+            ).hexdigest()
+            return headers
+
+        def send(
+            headers: dict[str, str],
+            body: bytes = b"{}",
+            *,
+            target: str | None = None,
+            authorized: bool = True,
+        ) -> tuple[int, dict[str, Any]]:
             request = Request(
-                f"http://127.0.0.1:{server.address[1]}" + path, data=b"{}", headers=headers
+                f"http://127.0.0.1:{server.address[1]}" + (target or path),
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    **({"Authorization": "Bearer " + ADMIN_TOKEN} if authorized else {}),
+                    **headers,
+                },
             )
             try:
                 response = urlopen(request, timeout=10)
@@ -307,12 +346,97 @@ def test_independent_review_http_requires_two_request_authenticated_principals(
                 assert isinstance(value, dict)
                 return response.status, value
 
+        def post(
+            principal: str | None,
+            *,
+            signed_as: str | None = None,
+            body: bytes = b"{}",
+        ) -> tuple[int, dict[str, Any]]:
+            return send(
+                {}
+                if principal is None
+                else assertion_headers(principal, signed_as=signed_as, body=body),
+                body,
+            )
+
         assert post(None)[0] == 409
-        assert post("mallory", signed_as="alice")[0] == 409
-        assert post("alice")[1]["approval_count"] == 1
-        assert post("alice")[1]["status"] == "awaiting_approval"
-        code, result = post("bob")
-        assert code == 202 and result["approval_count"] == 2
+        assert post("mallory", signed_as="alice@example.test")[0] == 409
+        if protocol == "legacy-v1":
+            assert post("alice@example.test")[1]["approval_count"] == 1
+            assert post("alice@example.test")[1]["status"] == "awaiting_approval"
+            code, result = post("bob@example.test")
+            assert code == 202 and result["approval_count"] == 2
+        else:
+            alice_body = b'{"idempotency_key":"alice-review-1"}'
+            legacy_headers = assertion_headers("alice@example.test", body=alice_body, version=1)
+            if protocol == "upgrade-v1-to-v2":
+                status, pending = send(legacy_headers, alice_body)
+                assert status == 202 and pending["approval_count"] == 1
+                server.close()
+                settings = settings.model_copy(
+                    update={"migration_require_request_bound_principal": True}
+                )
+                server = NoyraHTTPServer(kernel, settings)
+                server.start()
+            assert send(legacy_headers, alice_body) == (
+                409,
+                {"error": "migration_reviewer_principal_required"},
+            )
+            path = path.replace("/api/", "/api/v1/", 1) + "?source=management"
+            alice_headers = assertion_headers("alice@example.test", body=alice_body)
+            replay_nonce = alice_headers["X-Noyra-Principal-Nonce"]
+            assert send(alice_headers, alice_body, authorized=False)[0] == 401
+            assert send(alice_headers, alice_body, target=path.split("?", 1)[0])[0] == 409
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                concurrent = list(pool.map(lambda _: send(alice_headers, alice_body), range(2)))
+            assert sorted(status for status, _ in concurrent) == [202, 409]
+            assert next(body for status, body in concurrent if status == 409)["error"] == (
+                "migration_principal_assertion_replayed"
+            )
+            assert next(body for status, body in concurrent if status == 202)["approval_count"] == 1
+
+            # The append-only nonce ledger survives a runtime restart.
+            server.close()
+            server = NoyraHTTPServer(kernel, settings)
+            server.start()
+            status, replay = send(alice_headers, alice_body)
+            assert status == 409 and replay["error"] == "migration_principal_assertion_replayed"
+
+            # A changed raw body fails the signature; the still-unused assertion
+            # then succeeds with its exact body and cannot add a second reviewer.
+            retry_body = b'{"idempotency_key":"alice-review-2"}'
+            retry_headers = assertion_headers("alice@example.test", body=retry_body)
+            changed_body = b'{"idempotency_key":"alice-review-tampered"}'
+            status, rejected = send(retry_headers, changed_body)
+            assert status == 409 and rejected["error"] == "migration_reviewer_principal_required"
+            status, repeated_principal = send(retry_headers, retry_body)
+            assert status == 202 and repeated_principal["approval_count"] == 1
+
+            bob_body = b'{"idempotency_key":"bob-review-1"}'
+            bob_headers = assertion_headers("bob@example.test", body=bob_body)
+            code, result = send(bob_headers, bob_body)
+            assert code == 202 and result["approval_count"] == 2
+            assert result["review_semantics"] == "independent_principals"
+            assert result["status"] == "approved"
+            assert send({}, bob_body) == (409, {"error": "migration_reviewer_principal_required"})
+            assert send(bob_headers, bob_body) == (
+                409,
+                {"error": "migration_principal_assertion_replayed"},
+            )
+            code, recovered = post("bob@example.test", body=bob_body)
+            assert code == 202 and recovered == result
+            with kernel.database.read_transaction() as connection:
+                rows = connection.execute(
+                    "SELECT payload_json FROM migration_audit_events "
+                    "WHERE subject_id=? AND action='migration_proxy_principal_assertion_consumed'",
+                    (kernel.subject_id,),
+                ).fetchall()
+            assert len(rows) == 4
+            serialized = " ".join(str(row["payload_json"]) for row in rows)
+            assert replay_nonce not in serialized
+            assert "alice@example.test" not in serialized and "bob@example.test" not in serialized
+            assert b"alice-review-1".decode() not in serialized
+
         assert (
             result["review_semantics"] == "independent_principals"
             and result["status"] == "approved"
@@ -363,6 +487,60 @@ def test_independent_mode_rejects_incomplete_proxy_config_before_storage(
     assert expected in str(error.value)
     assert "synthetic-short" not in str(error.value)
     assert not data.exists()
+
+
+def test_request_bound_principal_protocol_requires_independent_review_mode(
+    tmp_path: Path,
+) -> None:
+    from pydantic import ValidationError
+
+    from noyra.core.types import content_hash
+    from noyra.service import ServiceSettings
+
+    data = tmp_path / "untouched"
+    with pytest.raises(ValidationError, match="require independent review mode"):
+        ServiceSettings(
+            data_dir=data,
+            subject_id="request-bound-review-config",
+            genesis_hash=content_hash("request-bound-review-config"),
+            migration_require_request_bound_principal=True,
+        )
+    assert not data.exists()
+
+
+def test_request_bound_principal_protocol_loads_from_deployment_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from noyra.core.types import content_hash
+    from noyra.service import ServiceSettings
+    from test_credentials import _private_file
+
+    key = "request-bound-proxy-proof-key-32-bytes"
+    key_file = _private_file(tmp_path / "principal-key", key + "\n")
+    for name in (
+        "NOYRA_ADMIN_TOKEN",
+        "NOYRA_READ_TOKEN",
+        "NOYRA_EXPORT_TOKEN",
+        "NOYRA_BREAK_GLASS_TOKEN",
+        "NOYRA_OPERATOR_TOKEN_FILE",
+        "NOYRA_OPERATOR_TOKEN_CREDENTIAL",
+        "NOYRA_MIGRATION_PROXY_PRINCIPAL_HMAC_KEY",
+        "NOYRA_MIGRATION_PROXY_PRINCIPAL_HMAC_KEY_CREDENTIAL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NOYRA_PROFILE", "development")
+    monkeypatch.setenv("NOYRA_DATA_DIR", str(tmp_path / "runtime-data"))
+    monkeypatch.setenv("NOYRA_SUBJECT_ID", "request-bound-review-config")
+    monkeypatch.setenv("NOYRA_GENESIS_HASH", content_hash("request-bound-review-config"))
+    monkeypatch.setenv("NOYRA_OPERATOR_TOKEN", "request-bound-operator-token-32-bytes")
+    monkeypatch.setenv("NOYRA_TRUSTED_PROXY_CIDRS", "127.0.0.1/32")
+    monkeypatch.setenv("NOYRA_MIGRATION_REQUIRE_INDEPENDENT_REVIEW", "true")
+    monkeypatch.setenv("NOYRA_MIGRATION_REQUIRE_REQUEST_BOUND_PRINCIPAL", "true")
+    monkeypatch.setenv("NOYRA_MIGRATION_PROXY_PRINCIPAL_HMAC_KEY_FILE", str(key_file))
+    settings = ServiceSettings.from_env()
+    assert settings.migration_require_independent_review
+    assert settings.migration_require_request_bound_principal
+    assert settings.migration_proxy_principal_hmac_key == SecretStr(key)
 
 
 def test_single_operator_configuration_keeps_independent_identity_optional(tmp_path: Path) -> None:

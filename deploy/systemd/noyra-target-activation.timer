@@ -1,0 +1,9 @@
+[Unit]
+Description=Resume bounded Noyra target activation batches
+PartOf=noyra-target-activation.path
+StopWhenUnneeded=yes
+
+[Timer]
+OnCalendar=*-*-* *:*:00,30
+AccuracySec=1s
+Unit=noyra-target-activation.service

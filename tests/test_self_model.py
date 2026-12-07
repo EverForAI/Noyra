@@ -350,6 +350,35 @@ class SelfModelTestCase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(IntegrityError):
             cognition.verify_integrity()
 
+    def test_source_integrity_binds_ids_and_keeps_sql_identifiers_internal(self: Self) -> None:
+        class EmptyCursor:
+            def fetchall(self) -> list[object]:
+                return []
+
+        class RecordingConnection:
+            statement: str | None = None
+            parameters: tuple[object, ...] | None = None
+
+            def execute(self, statement: str, parameters: tuple[object, ...]) -> EmptyCursor:
+                self.statement = statement
+                self.parameters = parameters
+                return EmptyCursor()
+
+        malicious_identifier = "event'legacy"
+        connection = RecordingConnection()
+        row = {
+            "self_model_id": "self-model-selector-test",
+            "subject_id": self.subject_id,
+            "source_event_ids_json": json.dumps([malicious_identifier]),
+        }
+        with self.assertRaisesRegex(IntegrityError, "self-model source mismatch"):
+            OperationalSelfModel._verify_sources(connection, row)
+        self.assertEqual(
+            connection.statement,
+            "SELECT event_id FROM events WHERE subject_id = ? AND event_id IN (?)",
+        )
+        self.assertEqual(connection.parameters, (self.subject_id, malicious_identifier))
+
     def test_schema_version_sixteen(self: Self) -> None:
         with self.kernel.database.connection() as connection:
             version = connection.execute(

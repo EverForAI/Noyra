@@ -244,7 +244,7 @@ def test_archive_keyring_path_fails_closed_when_acl_validation_fails(
     def reject(_: Path | str) -> Path:
         raise AtRestError("unsafe ACL")
 
-    monkeypatch.setattr("noyra.core.archive.validate_keyring_path", reject)
+    monkeypatch.setattr("noyra.core.archive_storage.validate_keyring_path", reject)
     with pytest.raises(ArchiveKeyUnavailableError, match="path or ACL is unsafe"):
         ArchiveKeyring.from_path(path)
 
@@ -287,3 +287,15 @@ def test_integrity_accepts_subject_catch_up_revision_history(tmp_path: Path) -> 
     assert result.status == "ok"
     assert result.details["keyring_revisions"] == 2
     assert result.details["key_metadata_entries"] == 3
+
+
+def test_archive_storage_extraction_preserves_legacy_imports() -> None:
+    from noyra.core import archive, archive_storage
+
+    assert archive.ArchiveKeyMaterial is archive_storage.ArchiveKeyMaterial
+    assert archive.ArchiveKeyring is archive_storage.ArchiveKeyring
+    assert archive.LocalArchiveProvider is archive_storage.LocalArchiveProvider
+    assert archive.ARCHIVE_KEYRING_FORMAT == archive_storage.ARCHIVE_KEYRING_FORMAT
+    assert archive.MAX_ARCHIVE_KEYRING_BYTES == archive_storage.MAX_ARCHIVE_KEYRING_BYTES
+    assert archive.MAX_ARCHIVE_KEYS == archive_storage.MAX_ARCHIVE_KEYS
+    assert not hasattr(archive.ArchiveProvider, "__dataclass_fields__")

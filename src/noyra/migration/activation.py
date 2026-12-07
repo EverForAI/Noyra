@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -36,6 +37,10 @@ from .manager import MigrationManager
 from .policy import MigrationStore
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{2,127}\Z")
+_ACTIVATION_REQUEST_FILE = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9_.:-]{2,127})\.(activate|deactivate)\.json\Z"
+)
+_MAX_ACTIVATION_REQUEST_BATCH = 64
 _TARGET_ID = re.compile(r"[A-Za-z0-9_-]{3,128}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_ACTIVATION_REQUEST_BYTES = 64 * 1024
@@ -830,6 +835,7 @@ class TargetRuntimeActivator:
                 "NOYRA_WALLET_MODE=local\n"
                 "NOYRA_WALLET_TESTNET_ENABLED=true\n"
                 "NOYRA_WALLET_SIGNER_TIMEOUT_SECONDS=\n"
+                "NOYRA_WALLET_SIGNER_TRANSFER_PROTOCOL=\n"
                 f'NOYRA_WALLET_KEYSTORE_PATH="{wallet_path}/wallet.json"\n'
                 f'NOYRA_WALLET_PASSWORD_FILE="{wallet_path}/password"\n'
                 f'NOYRA_WALLET_RPC_URLS_JSON="{rpc_text}"\n'
@@ -1146,6 +1152,20 @@ def run_target_activation_requests(
     statuses = root_path / "status"
     _private_directory(requests, "activation_request_directory_invalid", create=True)
     _private_directory(statuses, "activation_status_directory_invalid", create=True)
+    # Invalid names and directories are not requests and must not consume the
+    # bounded work quota. Keep only the lexically earliest valid files in
+    # memory, even if the private spool directory has accumulated junk.
+    request_paths = heapq.nsmallest(
+        _MAX_ACTIVATION_REQUEST_BATCH,
+        (
+            path
+            for path in requests.glob("*.json")
+            if _ACTIVATION_REQUEST_FILE.fullmatch(path.name) is not None and not path.is_dir()
+        ),
+        key=lambda path: path.name,
+    )
+    if not request_paths:
+        return 0
     identity = _read_identity(Path(identity_file))
     target_id = identity.get("target_id")
     public_value = identity.get("public_key")
@@ -1161,11 +1181,9 @@ def run_target_activation_requests(
         raise TargetActivationError("migration_target_identity_invalid") from error
     activator = TargetRuntimeActivator(data_root, config_root, systemd=systemd)
     processed = 0
-    for path in sorted(requests.glob("*.json"))[:64]:
-        match = re.fullmatch(
-            r"([A-Za-z0-9][A-Za-z0-9_.:-]{2,127})\.(activate|deactivate)\.json", path.name
-        )
-        if match is None:
+    for path in request_paths:
+        match = _ACTIVATION_REQUEST_FILE.fullmatch(path.name)
+        if match is None:  # Defensive against an unexpected path implementation.
             continue
         task_id, operation = match.groups()
         status_path = statuses / f"{task_id}.{operation}.json"
@@ -1192,6 +1210,23 @@ def run_target_activation_requests(
                 public_key.verify(raw_signature, canonical_json(payload).encode())
             except (ValueError, TypeError, InvalidSignature, binascii.Error) as error:
                 raise TargetActivationError("activation_request_signature_invalid") from error
+            if status_path.exists():
+                previous = _read_json(status_path, "activation_status_invalid")
+                expected_status = "active" if operation == "activate" else "deactivated"
+                if (
+                    previous.get("task_id") == task_id
+                    and previous.get("target_id") == target_id
+                    and previous.get("request_digest") == request_digest
+                    and (
+                        previous.get("status") == expected_status
+                        or (operation == "activate" and previous.get("status") == "failed")
+                    )
+                ):
+                    # A crash after publishing the receipt can leave the same
+                    # request queued. Its fixed operation is already complete.
+                    path.unlink(missing_ok=True)
+                    processed += 1
+                    continue
             result = (
                 activator.activate(payload)
                 if operation == "activate"
@@ -1277,7 +1312,7 @@ def _read_json(
 ) -> dict[str, Any]:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     if os.name != "nt":
-        flags |= getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(os.fspath(path), flags)
         metadata = os.fstat(descriptor)

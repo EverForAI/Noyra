@@ -1,5 +1,7 @@
 """Versioned counter migrations; no historical scans in runtime admission."""
 
+import re
+
 TABLES_V80 = (
     "model_calls",
     "model_attempts",
@@ -20,16 +22,40 @@ ROUTE_TABLES_V92 = (
 )
 TABLES_V92 = TABLES_V80 + ROUTE_TABLES_V92
 MAX_ROUTE_FAILOVERS = 32
+_SQL_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def _validated_table_names(tables: object) -> tuple[str, ...]:
+    if (
+        not isinstance(tables, tuple)
+        or not tables
+        or any(
+            not isinstance(table, str) or _SQL_IDENTIFIER.fullmatch(table) is None
+            for table in tables
+        )
+    ):
+        raise ValueError("evidence migration table catalog is invalid")
+    if len({table.lower() for table in tables}) != len(tables):
+        raise ValueError("evidence migration table catalog is invalid")
+    return tables
 
 
 def _route_owner(table: str, prefix: str) -> str:
+    if (
+        not isinstance(table, str)
+        or _SQL_IDENTIFIER.fullmatch(table) is None
+        or not isinstance(prefix, str)
+        or prefix not in {"NEW", "OLD"}
+    ):
+        raise ValueError("route evidence SQL selector is invalid")
     if table == "waiting_cognitive_task_revisions":
         return f"(SELECT subject_id FROM waiting_cognitive_tasks WHERE task_id={prefix}.task_id)"
     return f"{prefix}.subject_id"
 
 
 def migration_v92() -> str:
-    names = ",".join(f"'{name}'" for name in ROUTE_TABLES_V92)
+    tables = _validated_table_names(ROUTE_TABLES_V92)
+    names = ",".join(f"'{name}'" for name in tables)
     statements = [
         f"""
 CREATE TABLE IF NOT EXISTS route_evidence_row_counts (
@@ -40,7 +66,7 @@ CREATE TABLE IF NOT EXISTS route_evidence_row_counts (
 );
 """
     ]
-    for table in ROUTE_TABLES_V92:
+    for table in tables:
         parent = table == "waiting_cognitive_task_revisions"
         count = (
             "SELECT count(*) FROM waiting_cognitive_task_revisions r "
@@ -76,8 +102,7 @@ WHEN OLD.subject_id IS NOT NEW.subject_id BEGIN
 END;
 """)
     seeds = "\n".join(
-        f"INSERT INTO route_evidence_row_counts VALUES(NEW.subject_id,'{t}',0);"
-        for t in ROUTE_TABLES_V92
+        f"INSERT INTO route_evidence_row_counts VALUES(NEW.subject_id,'{t}',0);" for t in tables
     )
     statements.append(f"""
 CREATE TRIGGER IF NOT EXISTS route_evidence_counts_new_subject
@@ -89,7 +114,8 @@ END;
 
 
 def migration_v80() -> str:
-    names = ",".join(f"'{name}'" for name in TABLES_V80)
+    tables = _validated_table_names(TABLES_V80)
+    names = ",".join(f"'{name}'" for name in tables)
     statements = [
         f"""
 CREATE TABLE IF NOT EXISTS evidence_row_counts (
@@ -100,7 +126,7 @@ CREATE TABLE IF NOT EXISTS evidence_row_counts (
 );
 """
     ]
-    for table in TABLES_V80:
+    for table in tables:
         statements.append(f"""
 INSERT OR IGNORE INTO evidence_row_counts(subject_id,table_name,row_count)
 SELECT s.subject_id,'{table}',(SELECT count(*) FROM {table} t WHERE t.subject_id=s.subject_id)
@@ -131,8 +157,7 @@ WHEN OLD.subject_id != NEW.subject_id BEGIN
 END;
 """)
     seeds = "\n".join(
-        f"INSERT INTO evidence_row_counts VALUES(NEW.subject_id,'{table}',0);"
-        for table in TABLES_V80
+        f"INSERT INTO evidence_row_counts VALUES(NEW.subject_id,'{table}',0);" for table in tables
     )
     statements.append(f"""
 CREATE TRIGGER IF NOT EXISTS evidence_counts_new_subject AFTER INSERT ON subject_identity BEGIN

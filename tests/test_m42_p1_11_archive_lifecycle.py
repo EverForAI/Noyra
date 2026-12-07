@@ -218,15 +218,18 @@ def _create_archived_pair(
     )
 
 
-def _upload_and_collect(pair: _ArchivedPair, cloud: _MemoryCloud) -> dict[str, int]:
-    coordinator = CloudArchiveCoordinator(
+def _cloud_coordinator(pair: _ArchivedPair, cloud: _MemoryCloud) -> CloudArchiveCoordinator:
+    return CloudArchiveCoordinator(
         pair.database,
         pair.subject_id,
         pair.root / "training_raw",
         cloud,
         local_archive_root=pair.archive_root,
     )
-    return coordinator.tick(garbage_collect_local=True)
+
+
+def _upload_and_collect(pair: _ArchivedPair, cloud: _MemoryCloud) -> dict[str, int]:
+    return _cloud_coordinator(pair, cloud).tick(garbage_collect_local=True)
 
 
 def test_key_rotation_keeps_mixed_event_and_observation_segments_readable(
@@ -440,6 +443,97 @@ def test_cloud_only_event_and_observation_reads_restore_local_cache(
         }
     assert (pair.event_key, "present") in states
     assert (pair.observation_key, "present") in states
+
+
+@pytest.mark.parametrize("segment_kind", ["event", "observation"])
+@pytest.mark.parametrize("metadata_issue", ["foreign_subject", "incomplete_key"])
+def test_cloud_gc_retains_local_segment_if_metadata_is_unusable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    segment_kind: str,
+    metadata_issue: str,
+) -> None:
+    pair = _create_archived_pair(tmp_path, monkeypatch)
+    cloud = _MemoryCloud()
+    coordinator = _cloud_coordinator(pair, cloud)
+    assert coordinator.tick()["uploaded"] == 2
+    object_key = pair.event_key if segment_kind == "event" else pair.observation_key
+    assert coordinator.local_archive_root is not None
+    path = coordinator.local_archive_root / object_key
+    stored = path.read_bytes()
+    if metadata_issue == "foreign_subject":
+        metadata_subject = "Noyra-p111-other-subject"
+        IdentityStore(pair.database).ensure(metadata_subject, content_hash({"seed": "other"}))
+        fingerprint = hashlib.sha256(_KEY_1).hexdigest()
+        error = "archive segment metadata is missing"
+    else:
+        metadata_subject = pair.subject_id
+        fingerprint = None
+        error = "archive encryption key metadata is incomplete"
+    with pair.database.transaction() as connection:
+        if segment_kind == "event":
+            query = (
+                "UPDATE event_payload_segments SET subject_id = ?, encryption_key_fingerprint = ? "
+                "WHERE subject_id = ? AND object_key = ?"
+            )
+        else:
+            query = (
+                "UPDATE observation_content_segments "
+                "SET subject_id = ?, encryption_key_fingerprint = ? "
+                "WHERE subject_id = ? AND object_key = ?"
+            )
+        assert (
+            connection.execute(
+                query, (metadata_subject, fingerprint, pair.subject_id, object_key)
+            ).rowcount
+            == 1
+        )
+    result = coordinator.tick(garbage_collect_local=True, allow_staging=False)
+    assert result["garbage_collected"] == 1
+    assert path.read_bytes() == stored
+    assert cloud.objects[object_key] == stored
+    local = coordinator.replicas.find(pair.subject_id, object_key, replica_type="local")
+    assert local is not None and local["state"] == "present"
+    assert local["last_error_code"] == "IntegrityError"
+    with pytest.raises(IntegrityError, match=error):
+        coordinator._segment_provider(object_key)
+
+
+def test_cloud_gc_metadata_lookup_rejects_unsupported_segment_namespace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pair = _create_archived_pair(tmp_path, monkeypatch)
+    coordinator = _cloud_coordinator(pair, _MemoryCloud())
+    with pytest.raises(IntegrityError, match="archive segment object kind is unsupported"):
+        coordinator._segment_provider("snapshots/example.zlib")
+
+
+def test_cloud_gc_continues_when_a_local_segment_is_already_absent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pair = _create_archived_pair(tmp_path, monkeypatch)
+    cloud = _MemoryCloud()
+    coordinator = _cloud_coordinator(pair, cloud)
+    assert coordinator.tick()["uploaded"] == 2
+    assert coordinator.local_archive_root is not None
+    event_path = coordinator.local_archive_root / pair.event_key
+    event_path.unlink()
+
+    result = coordinator.tick(garbage_collect_local=True, allow_staging=False)
+    assert result["garbage_collected"] == 1
+    assert not (coordinator.local_archive_root / pair.observation_key).exists()
+    local = coordinator.replicas.find(pair.subject_id, pair.event_key, replica_type="local")
+    remote = coordinator.replicas.find(pair.subject_id, pair.event_key, replica_type="cloud")
+    assert local is not None and local["state"] == "absent"
+    assert local["last_error_code"] == "FileNotFoundError"
+    assert remote is not None and remote["state"] == "verified"
+    payloads = EventPayloadArchive(
+        pair.database, pair.archive_root, cloud_provider=cloud
+    ).load_segment(pair.subject_id, pair.event_key)
+    assert payloads[pair.event_id] == {"evidence": "event-one"}
+    assert event_path.is_file()
 
 
 def test_integrity_cloud_read_through_is_read_only(

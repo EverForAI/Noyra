@@ -5,22 +5,25 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Self, cast
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
-from noyra.core import Database, IdentityStore
+from noyra.core import Database, IdentityStore, SubjectKernel
 from noyra.core.errors import InvalidTransitionError, NotFoundError
 from noyra.core.types import content_hash, utc_now
 from noyra.interaction import InboundEnvelope, InboundStore, TransportInput, TransportStore
+from noyra.service import NoyraHTTPServer, ServiceSettings
 from noyra.wallet import (
+    BountyInput,
     MockSigner,
     PaymentPolicyInput,
     RewardEvidenceDecisionInput,
     RewardIncidentResolutionInput,
     RewardPublicSubmissionInput,
     RewardWorkflowInput,
+    SubmissionInput,
     WalletAddressInput,
     WalletAssetInput,
     WalletEconomyStore,
@@ -31,6 +34,7 @@ from noyra.wallet import (
     WalletStore,
 )
 from noyra.wallet import execution as wallet_execution
+from test_authentication_input_contract import TOKENS, call
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +49,7 @@ def custom_mock_signers_are_simulation_only(monkeypatch: pytest.MonkeyPatch) -> 
 
 SOURCE_ADDRESS = "0xA111111111111111111111111111111111111111"
 RECIPIENT_ADDRESS = "0xB111111111111111111111111111111111111111"
+PAYMENT_APPROVER_TOKEN = "synthetic-wallet-payment-approver-" + "p" * 40
 
 
 @dataclass
@@ -940,3 +945,208 @@ def test_subject_scope_and_hash_tampering_fail_closed(tmp_path: Path) -> None:
             ("0" * 64, opened.workflow_id),
         )
     assert fixture.workflow.verify_integrity(fixture.subject_id)["wallet_reward_workflows"] == 1
+
+
+def test_separate_payment_approval_requires_its_own_managed_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_credentials import _private_file
+
+    credential = _private_file(tmp_path / "wallet-payment-approver", PAYMENT_APPROVER_TOKEN)
+    monkeypatch.setenv("NOYRA_PROFILE", "development")
+    monkeypatch.setenv("NOYRA_WALLET_REQUIRE_SEPARATE_PAYMENT_APPROVAL", "true")
+    for suffix in ("", "_FILE", "_CREDENTIAL"):
+        monkeypatch.delenv("NOYRA_WALLET_PAYMENT_APPROVER_TOKEN" + suffix, raising=False)
+    monkeypatch.delenv("NOYRA_OPERATOR_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("NOYRA_OPERATOR_TOKEN_CREDENTIAL", raising=False)
+    monkeypatch.setenv("NOYRA_OPERATOR_TOKEN", TOKENS["operator"])
+    with pytest.raises(ValidationError, match="configured together"):
+        ServiceSettings.from_env()
+
+    monkeypatch.setenv("NOYRA_WALLET_PAYMENT_APPROVER_TOKEN_FILE", str(credential))
+    configured = ServiceSettings.from_env()
+    assert configured.wallet_require_separate_payment_approval
+    assert configured.wallet_payment_approver_token == SecretStr(PAYMENT_APPROVER_TOKEN)
+
+    monkeypatch.setenv("NOYRA_OPERATOR_TOKEN", PAYMENT_APPROVER_TOKEN)
+    with pytest.raises(ValidationError, match="role bearer tokens must be distinct"):
+        ServiceSettings.from_env()
+
+
+def test_enabling_separate_approval_does_not_rewrite_previously_reserved_orders(
+    tmp_path: Path,
+) -> None:
+    fixture = _fixture(tmp_path)
+    opened = _open(fixture)
+    submission = fixture.workflow.submit_public(
+        opened.workflow_id, fixture.subject_id, _submission(network_id=fixture.network_id)
+    )
+    assert submission.submission is not None
+    accepted = _accept(fixture, submission.submission.submission_id)
+    assert accepted.order_status == "reserved"
+
+    gated_economy = WalletEconomyStore(fixture.database, require_separate_payment_approval=True)
+    existing = gated_economy.order_for_submission(
+        submission.submission.submission_id, fixture.subject_id
+    )
+    assert existing is not None and existing.status == "reserved"
+    record = WalletPaymentExecutionEngine(
+        fixture.database, fixture.signer, economy=gated_economy
+    ).execute_order(existing.order_id, fixture.subject_id, actor="web-operator")
+    assert record.status == "broadcast"
+    gated_economy.verify_integrity(fixture.subject_id)
+
+
+@pytest.mark.parametrize(("kind", "prefix"), [("reward", "/api/v1/"), ("bounty", "/api/")])
+def test_separate_approval_precedes_reward_or_bounty_payment(
+    tmp_path: Path, kind: str, prefix: str
+) -> None:
+    fixture = _fixture(tmp_path)
+    sid = fixture.subject_id
+    if kind == "reward":
+        opened = _open(fixture)
+        pending = fixture.workflow.submit_public(
+            opened.workflow_id, sid, _submission(network_id=fixture.network_id)
+        )
+        assert pending.submission is not None
+        submission_id = pending.submission.submission_id
+        decision_path = f"admin/wallet-reward-submissions/{submission_id}/decide"
+        decision_body = {
+            "accepted": True,
+            "criteria_results": [True, True],
+            "reason": "verified evidence",
+            "idempotency_key": "review-verified-evidence",
+        }
+    else:
+        with fixture.database.read_transaction() as connection:
+            project_id = connection.execute(
+                "SELECT project_id FROM autonomous_project_assistance_requests WHERE request_id=?",
+                (fixture.request_id,),
+            ).fetchone()["project_id"]
+        bounty = fixture.economy.create_bounty(
+            sid,
+            BountyInput(
+                title="Independent bounty",
+                description="Provide the requested evidence",
+                acceptance_criteria=["Evidence is reproducible"],
+                network_id=fixture.network_id,
+                asset_id=fixture.asset_id,
+                reward_amount="10",
+                opens_at=fixture.proposal.opens_at,
+                expires_at=fixture.proposal.expires_at,
+                max_submissions=2,
+                reward_slots=1,
+                project_id=project_id,
+                idempotency_key="bounty-separate-approval",
+            ),
+            actor="operator",
+        )
+        fixture.economy.publish_bounty(bounty.bounty_id, sid, actor="operator")
+        submitted = fixture.economy.submit(
+            bounty.bounty_id,
+            sid,
+            SubmissionInput(
+                counterparty="visitor@example.test",
+                content="Evidence is attached.",
+                recipient_address=RECIPIENT_ADDRESS,
+                consent_version=1,
+                idempotency_key="bounty-submission",
+            ),
+        )
+        submission_id = submitted.submission_id
+        decision_path = f"admin/wallet-submissions/{submission_id}/accept"
+        decision_body = {"reason": "verified evidence"}
+
+    settings = ServiceSettings(
+        data_dir=tmp_path,
+        subject_id=sid,
+        genesis_hash=content_hash({"subject": sid}),
+        port=0,
+        admin_token=SecretStr(TOKENS["admin"]),
+        operator_token=SecretStr(TOKENS["operator"]),
+        break_glass_token=SecretStr(TOKENS["break_glass"]),
+        wallet_require_separate_payment_approval=True,
+        wallet_payment_approver_token=SecretStr(PAYMENT_APPROVER_TOKEN),
+    )
+    operator = {"Authorization": f"Bearer {TOKENS['operator']}"}
+    approver = {"Authorization": f"Bearer {PAYMENT_APPROVER_TOKEN}"}
+    kernel = SubjectKernel(tmp_path / "noyra.sqlite3", sid, settings.genesis_hash)
+    kernel.boot()
+    kernel.orient()
+    kernel.activate()
+    server = NoyraHTTPServer(kernel, settings, wallet_signer=fixture.signer)
+    server.start()
+    try:
+        decide = prefix + decision_path
+        assert call(server, decide, payload=decision_body, headers=approver)[0] == 401
+        assert call(server, decide, payload=decision_body, headers=operator)[0] == 200
+        order = server.wallet_economy.order_for_submission(submission_id, sid)
+        assert order is not None and order.status == "awaiting_confirmation"
+        assert order.payment_mode == "automatic"
+        with pytest.raises(PermissionError, match="separate wallet payment approval"):
+            server.wallet_economy.confirm_order(order.order_id, sid, actor="web-operator")
+        unchanged = server.wallet_economy.order_for_submission(submission_id, sid)
+        assert unchanged is not None and unchanged.status == "awaiting_confirmation"
+        orders = prefix + "admin/wallet-orders"
+        status, queued, _ = call(server, orders, headers=approver)
+        assert status == 200 and cast(object, queued) == [order.__dict__]
+        target = f"{orders}/{order.order_id}"
+        for role in ("operator", "admin", "break_glass"):
+            headers = {"Authorization": f"Bearer {TOKENS[role]}"}
+            assert call(server, target + "/confirm", payload={}, headers=headers)[:2] == (
+                403,
+                {"error": "wallet_payment_approver_required"},
+            )
+        status, session, cookie = call(
+            server, "/admin/session", payload={"token": TOKENS["operator"]}
+        )
+        assert status == 200
+        session_headers = {"Cookie": cookie.split(";", 1)[0], "X-CSRF-Token": session["csrf_token"]}
+        assert call(server, target + "/confirm", payload={}, headers=session_headers)[0] == 403
+        assert call(server, "/admin/session", payload={"token": PAYMENT_APPROVER_TOKEN})[0] == 401
+        assert call(server, target + "/execute", payload={}, headers=approver)[0] == 401
+        assert call(server, target + "/execute", payload={}, headers=operator)[0] == 409
+        status, ready, _ = call(
+            server, prefix + "admin/wallet-rewards/execute-ready", payload={}, headers=operator
+        )
+        assert status == 200 and cast(object, ready) == []
+        assert server.wallet_economy.ledger_balances(sid) == []
+        assert fixture.signer.requests == []
+
+        # Even a valid approver must satisfy the policy at reservation time.
+        policy_path = prefix + "admin/wallet-automation"
+        assert (
+            call(server, policy_path + "/pause", payload={"expected_version": 2}, headers=operator)[
+                0
+            ]
+            == 200
+        )
+        assert call(server, target + "/confirm", payload={}, headers=approver)[0] == 409
+        assert server.wallet_economy.ledger_balances(sid) == []
+        assert (
+            call(
+                server, policy_path + "/resume", payload={"expected_version": 3}, headers=operator
+            )[0]
+            == 200
+        )
+        assert (
+            call(server, target + "/confirm", payload={"amount": "1"}, headers=approver)[0] == 400
+        )
+        status, reserved, _ = call(server, target + "/confirm", payload={}, headers=approver)
+        assert status == 200 and reserved["status"] == "reserved" and reserved["amount"] == "10"
+        assert call(server, target + "/confirm", payload={}, headers=approver)[0] == 409
+        status, queued, _ = call(server, orders, headers=approver)
+        assert status == 200 and cast(object, queued) == []
+        assert call(server, target + "/execute", payload={}, headers=operator)[0] == 200
+        assert len(fixture.signer.requests) == 1
+        audit = server.wallet_economy.list_audit_history(sid)
+        actors = [(row["action"], row["actor"]) for row in audit]
+        assert ("wallet_submission_accepted", "web-operator") in actors
+        assert actors.count(("wallet_payment_order_reserved", "web-wallet-payment-approver")) == 1
+        if kind == "reward":
+            assert ("wallet_reward_submission_accepted", "web-operator") in actors
+        assert PAYMENT_APPROVER_TOKEN not in json.dumps(audit)
+        server.wallet_economy.verify_integrity(sid)
+    finally:
+        server.close()
+        kernel.close()

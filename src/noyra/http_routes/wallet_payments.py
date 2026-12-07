@@ -15,13 +15,30 @@ if TYPE_CHECKING:
 
 
 def wallet_order_operation(self: RequestHandler, owner: NoyraHTTPServer) -> None:
-    payload = self._wallet_payload()
+    parts = self.path.removeprefix("/api/admin/wallet-orders/").split("/")
+    separate_confirmation = (
+        owner.settings.wallet_require_separate_payment_approval
+        and len(parts) == 2
+        and parts[1] == "confirm"
+    )
+    if separate_confirmation and self._authorized("wallet_payment_approver"):
+        actor = "web-wallet-payment-approver"
+    else:
+        if not self._authorized():
+            self._discard_small_request_body()
+            self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+            return
+        if separate_confirmation:
+            self._discard_small_request_body()
+            self._json(HTTPStatus.FORBIDDEN, {"error": "wallet_payment_approver_required"})
+            return
+        actor = self._actor()
+    payload = _read_wallet_json(self)
     if payload is None:
         return
     if not isinstance(payload, dict):
         self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_wallet_order_operation"})
         return
-    parts = self.path.removeprefix("/api/admin/wallet-orders/").split("/")
     if len(parts) != 2 or not all(parts):
         self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_wallet_order_operation"})
         return
@@ -37,7 +54,6 @@ def wallet_order_operation(self: RequestHandler, owner: NoyraHTTPServer) -> None
             )
             return
         try:
-            actor = self._actor()
             if operation == "execute":
                 allowed = {"gas_limit", "max_fee_per_gas", "nonce"}
                 if set(payload) - allowed:
@@ -91,21 +107,24 @@ def wallet_order_operation(self: RequestHandler, owner: NoyraHTTPServer) -> None
         return
     try:
         if operation == "confirm":
+            if separate_confirmation and payload:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_wallet_order_operation"})
+                return
             order_record = owner.wallet_economy.confirm_order(
-                order_id, owner.kernel.subject_id, actor=self._actor()
+                order_id, owner.kernel.subject_id, actor=actor
             )
         elif operation == "reject":
             order_record = owner.wallet_economy.reject_order(
                 order_id,
                 owner.kernel.subject_id,
-                actor=self._actor(),
+                actor=actor,
                 reason=str(payload.get("reason", "rejected")),
             )
         elif operation == "cancel":
             order_record = owner.wallet_economy.cancel_order(
                 order_id,
                 owner.kernel.subject_id,
-                actor=self._actor(),
+                actor=actor,
                 reason=str(payload.get("reason", "cancelled")),
             )
         else:
@@ -191,10 +210,11 @@ def recover_wallet_executions(self: RequestHandler, owner: NoyraHTTPServer) -> N
 
 
 def update_wallet_policy(self: RequestHandler, owner: NoyraHTTPServer) -> None:
-    payload = self._wallet_payload()
-    if payload is None:
+    request = wallet_policy_payload(self, owner)
+    if request is None:
         return
-    if not isinstance(payload, dict) or "expected_version" not in payload:
+    actor, payload = request
+    if "expected_version" not in payload:
         self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_wallet_policy"})
         return
     try:
@@ -203,7 +223,7 @@ def update_wallet_policy(self: RequestHandler, owner: NoyraHTTPServer) -> None:
             owner.kernel.subject_id,
             PaymentPolicyInput.model_validate(payload),
             expected_version=expected,
-            actor=self._actor(),
+            actor=actor,
         )
         self._json(HTTPStatus.OK, record.__dict__)
     except Exception as error:
@@ -213,11 +233,38 @@ def update_wallet_policy(self: RequestHandler, owner: NoyraHTTPServer) -> None:
         )
 
 
+def wallet_policy_payload(
+    self: RequestHandler,
+    owner: NoyraHTTPServer,
+    *,
+    emergency_pause: bool = False,
+) -> tuple[str, dict[str, Any]] | None:
+    separate = owner.settings.wallet_policy_require_separate_token
+    if separate and self._authorized("wallet_policy"):
+        actor = "web-wallet-policy"
+    elif self._authorized():
+        if separate and not emergency_pause:
+            self._discard_small_request_body()
+            self._json(HTTPStatus.FORBIDDEN, {"error": "wallet_policy_role_required"})
+            return None
+        actor = self._actor()
+    else:
+        self._discard_small_request_body()
+        self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        return None
+    payload = _read_wallet_json(self)
+    return (actor, payload) if payload is not None else None
+
+
 def wallet_payload(self: RequestHandler, owner: NoyraHTTPServer) -> dict[str, Any] | None:
     if not self._authorized():
         self._discard_small_request_body()
         self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
         return None
+    return _read_wallet_json(self)
+
+
+def _read_wallet_json(self: RequestHandler) -> dict[str, Any] | None:
     if self.headers.get_content_type() != "application/json":
         self._discard_small_request_body()
         self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "json_required"})

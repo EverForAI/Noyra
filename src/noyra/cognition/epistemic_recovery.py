@@ -17,8 +17,6 @@ from noyra.model.types import CompletionRequest
 from noyra.world import ObservationStore, PredictionStore
 
 FORMAT = "epistemic-context/v1"
-BELIEF_FIELDS = "belief_id,proposition,confidence,scope,status,current_revision"
-PREDICTION_FIELDS = "prediction_id,statement,probability,target_at,resolution_criteria,status"
 
 
 class EpistemicContextUnavailable(ValueError):
@@ -133,21 +131,34 @@ class EpistemicRecovery:
         }
 
     def state_row(self, connection: Any, kind: str, identifier: str) -> dict[str, Any]:
-        record: Any
         if kind == "beliefs":
-            record = BeliefStore._load_connection(connection, identifier)
-            fields, table, key = BELIEF_FIELDS, "beliefs", "belief_id"
+            store: type[BeliefStore] | type[PredictionStore] = BeliefStore
+            fields = (
+                "belief_id",
+                "proposition",
+                "confidence",
+                "scope",
+                "status",
+                "current_revision",
+            )
+        elif kind == "predictions":
+            store = PredictionStore
+            fields = (
+                "prediction_id",
+                "statement",
+                "probability",
+                "target_at",
+                "resolution_criteria",
+                "status",
+            )
         else:
-            record = PredictionStore._load_connection(connection, identifier)
-            fields, table, key = PREDICTION_FIELDS, "predictions", "prediction_id"
-        if record.subject_id != self.subject_id:
+            raise IntegrityError("epistemic target kind is invalid")
+        row = store._get_row(connection, identifier)
+        if row["subject_id"] != self.subject_id:
             raise IntegrityError("epistemic input belongs to another subject")
-        return dict(
-            connection.execute(
-                f"SELECT {fields} FROM {table} WHERE {key}=? AND subject_id=?",
-                (identifier, self.subject_id),
-            ).fetchone()
-        )
+        store._from_row(row)
+        # Preserve the original projection and field values used for receipt hashes.
+        return {field: row[field] for field in fields}
 
     def capture(self, connection: Any, call: Any, context: Any) -> dict[str, Any]:
         data = strict_json_loads(context.serialized)
