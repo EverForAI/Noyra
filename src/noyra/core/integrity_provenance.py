@@ -118,6 +118,7 @@ _AUDIT_REFERENCE_PAIRS = frozenset(
     }
     | frozenset(_WALLET_AUDIT_REFERENCES.values())
 )
+_LEGACY_ROOT_UPGRADE_AUDIT_ACTOR = "codex-authorized-root-maintenance"
 _OPERATOR_AUDIT_ACTIONS = frozenset(
     {
         "operator_pause",
@@ -301,7 +302,16 @@ def _verify_operation_management_audit(
         "admin_upgrade_rejected",
         "admin_upgrade_started",
     }
-    if actor not in standard_management_actors and not upgrade_approver_action:
+    legacy_root_upgrade_start = (
+        action == "admin_upgrade_started" and actor == _LEGACY_ROOT_UPGRADE_AUDIT_ACTOR
+    )
+    # This recognizes historical evidence from the pinned root-maintenance
+    # bridge only; it does not authorize or represent a web request identity.
+    if (
+        actor not in standard_management_actors
+        and not upgrade_approver_action
+        and not legacy_root_upgrade_start
+    ):
         raise IntegrityError(f"{label} management actor is invalid")
     if action == "retention_batch_run":
         from .retention import RETENTION_REGISTRY
