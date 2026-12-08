@@ -265,6 +265,11 @@ def test_legacy_privacy_recovery_audit_remains_valid(kernel: SubjectKernel) -> N
             "web-operator",
         ),
         (
+            "admin_upgrade_rejected",
+            {"error_code": "upgrade_unavailable"},
+            "codex-authorized-root-maintenance",
+        ),
+        (
             "retention_batch_run",
             {"reason": "audit", "deleted_by_table": {"goals": 1}, "protected_rows": 0},
             "web-upgrade-approver",
@@ -317,6 +322,23 @@ def test_separate_upgrade_approver_audit_is_valid_integrity_evidence(
                         "task_id": "a" * 32,
                         "target_short_sha": "b" * 12,
                         "reason": "dedicated upgrade approval",
+                    }
+                ),
+                utc_now(),
+            ),
+        )
+        connection.execute(
+            "INSERT INTO audit_records VALUES(?,?,?,?,?,?)",
+            (
+                new_id("audit"),
+                kernel.subject_id,
+                "admin_upgrade_started",
+                "codex-authorized-root-maintenance",
+                canonical_json(
+                    {
+                        "task_id": "c" * 32,
+                        "target_short_sha": "d" * 12,
+                        "reason": "authorized root maintenance bridge",
                     }
                 ),
                 utc_now(),

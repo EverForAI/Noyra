@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Preserve integrity validation for legacy root-maintenance upgrade records without
+  treating the maintenance actor as a general management principal.
+
 - Updated the development dependency lock from `filelock` 4.2.1 to 4.3.3 after the
   development dependency audit reported known advisories; runtime dependency locks are unchanged.
 
