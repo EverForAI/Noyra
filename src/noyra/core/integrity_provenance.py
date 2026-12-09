@@ -118,7 +118,9 @@ _AUDIT_REFERENCE_PAIRS = frozenset(
     }
     | frozenset(_WALLET_AUDIT_REFERENCES.values())
 )
-_LEGACY_ROOT_UPGRADE_AUDIT_ACTOR = "codex-authorized-root-maintenance"
+_LEGACY_ROOT_WALLET_TESTNET_OPT_IN_ACTION = "wallet_testnet_opt_in_enabled"
+_LEGACY_ROOT_WALLET_PROFILE_EXPLICIT_ACTION = "wallet_testnet_profile_explicit"
+_LEGACY_ROOT_MAINTENANCE_AUDIT_ACTOR = "codex-authorized-root-maintenance"
 _OPERATOR_AUDIT_ACTIONS = frozenset(
     {
         "operator_pause",
@@ -156,6 +158,8 @@ _ADMIN_AUDIT_ACTIONS = frozenset(
         "admin_login_failed",
         "admin_logout",
         "admin_break_glass_rejected_session",
+        _LEGACY_ROOT_WALLET_TESTNET_OPT_IN_ACTION,
+        _LEGACY_ROOT_WALLET_PROFILE_EXPLICIT_ACTION,
         "public_post_moderated",
         "public_post_controls_updated",
         "inbound_message_received",
@@ -303,7 +307,7 @@ def _verify_operation_management_audit(
         "admin_upgrade_started",
     }
     legacy_root_upgrade_start = (
-        action == "admin_upgrade_started" and actor == _LEGACY_ROOT_UPGRADE_AUDIT_ACTOR
+        action == "admin_upgrade_started" and actor == _LEGACY_ROOT_MAINTENANCE_AUDIT_ACTOR
     )
     # This recognizes historical evidence from the pinned root-maintenance
     # bridge only; it does not authorize or represent a web request identity.
@@ -412,11 +416,90 @@ def _verify_operation_management_audit(
             raise IntegrityError(f"{label} upgrade evidence is invalid")
 
 
+def _verify_legacy_root_wallet_configuration_audit(
+    row: Any, payload: Mapping[str, Any], label: str
+) -> None:
+    action = row["action"]
+    if row["actor"] != _LEGACY_ROOT_MAINTENANCE_AUDIT_ACTOR:
+        raise IntegrityError(f"{label} historical wallet configuration actor is invalid")
+    if action == _LEGACY_ROOT_WALLET_TESTNET_OPT_IN_ACTION:
+        expected = {
+            "setting",
+            "profile",
+            "wallet_mode",
+            "reason",
+            "active_network_chain_ids",
+            "rpc_chain_ids",
+        }
+        _provenance_keys(payload, expected, label)
+        if (
+            payload["setting"] != "NOYRA_WALLET_TESTNET_ENABLED=true"
+            or payload["profile"] != "development"
+            or payload["wallet_mode"] != "local"
+        ):
+            raise IntegrityError(f"{label} historical wallet testnet opt-in is invalid")
+    elif action == _LEGACY_ROOT_WALLET_PROFILE_EXPLICIT_ACTION:
+        expected = {
+            "setting",
+            "prior_effective_default",
+            "wallet_testnet_enabled",
+            "wallet_mode",
+            "reason",
+            "active_network_chain_ids",
+            "rpc_chain_ids",
+        }
+        _provenance_keys(payload, expected, label)
+        if (
+            payload["setting"] != "NOYRA_PROFILE=development"
+            or payload["prior_effective_default"] != "development"
+            or payload["wallet_testnet_enabled"] is not True
+            or payload["wallet_mode"] != "local"
+        ):
+            raise IntegrityError(f"{label} historical wallet profile evidence is invalid")
+    else:
+        raise IntegrityError(f"{label} historical wallet configuration action is invalid")
+
+    reason = _provenance_text(payload["reason"], f"{label} reason")
+    if len(reason) > 256:
+        raise IntegrityError(f"{label} historical wallet configuration reason is invalid")
+    active_ids = payload["active_network_chain_ids"]
+    rpc_ids = payload["rpc_chain_ids"]
+    if (
+        not isinstance(active_ids, list)
+        or not active_ids
+        or len(active_ids) > 64
+        or not isinstance(rpc_ids, list)
+        or not rpc_ids
+        or len(rpc_ids) > 64
+    ):
+        raise IntegrityError(f"{label} historical wallet configuration references are invalid")
+    active_values = [
+        _provenance_int(value, f"{label} active network chain id", minimum=1)
+        for value in active_ids
+    ]
+    if len(active_values) != len(set(active_values)):
+        raise IntegrityError(f"{label} historical wallet configuration references are invalid")
+    rpc_values: list[str] = []
+    for value in rpc_ids:
+        chain_id = _provenance_text(value, f"{label} RPC chain id")
+        if len(chain_id) > 20 or not re.fullmatch(r"[1-9][0-9]*", chain_id):
+            raise IntegrityError(f"{label} historical wallet configuration references are invalid")
+        rpc_values.append(chain_id)
+    if len(rpc_values) != len(set(rpc_values)):
+        raise IntegrityError(f"{label} historical wallet configuration references are invalid")
+
+
 def _verify_management_audit_provenance(
     context: IntegrityContext, row: Any, payload: Mapping[str, Any]
 ) -> bool:
     action, actor = row["action"], row["actor"]
     label = f"audit record {row['audit_id']}"
+    if action in {
+        _LEGACY_ROOT_WALLET_TESTNET_OPT_IN_ACTION,
+        _LEGACY_ROOT_WALLET_PROFILE_EXPLICIT_ACTION,
+    }:
+        _verify_legacy_root_wallet_configuration_audit(row, payload, label)
+        return True
     if action in _OPERATOR_AUDIT_ACTIONS:
         reason = _provenance_text(payload.get("reason"), f"{label} reason")
         if (

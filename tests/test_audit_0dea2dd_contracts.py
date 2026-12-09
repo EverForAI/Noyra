@@ -358,6 +358,198 @@ def test_separate_upgrade_approver_audit_is_valid_integrity_evidence(
     assert_clean_and_active(kernel)
 
 
+def _legacy_root_wallet_configuration_payload(action: str) -> dict[str, Any]:
+    common = {
+        "wallet_mode": "local",
+        "reason": "Explicitly enable the local-wallet testnet for isolated instance verification.",
+        "active_network_chain_ids": [11155111],
+        "rpc_chain_ids": ["11155111"],
+    }
+    if action == "wallet_testnet_opt_in_enabled":
+        return {
+            **common,
+            "setting": "NOYRA_WALLET_TESTNET_ENABLED=true",
+            "profile": "development",
+        }
+    if action == "wallet_testnet_profile_explicit":
+        return {
+            **common,
+            "setting": "NOYRA_PROFILE=development",
+            "prior_effective_default": "development",
+            "wallet_testnet_enabled": True,
+        }
+    raise AssertionError(f"unsupported test action: {action}")
+
+
+def test_legacy_root_wallet_configuration_audits_are_narrowly_validated(
+    kernel: SubjectKernel,
+) -> None:
+    from noyra.core.types import utc_now
+
+    actions = (
+        "wallet_testnet_opt_in_enabled",
+        "wallet_testnet_profile_explicit",
+    )
+    with kernel.database.transaction() as connection:
+        for action in actions:
+            connection.execute(
+                "INSERT INTO audit_records VALUES(?,?,?,?,?,?)",
+                (
+                    new_id("audit"),
+                    kernel.subject_id,
+                    action,
+                    "codex-authorized-root-maintenance",
+                    canonical_json(_legacy_root_wallet_configuration_payload(action)),
+                    utc_now(),
+                ),
+            )
+    assert_clean_and_active(kernel)
+
+
+@pytest.mark.parametrize(
+    ("action", "actor", "updates"),
+    [
+        ("wallet_testnet_opt_in_enabled", "web-operator", {}),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"setting": "NOYRA_WALLET_TESTNET_ENABLED=false"},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"profile": "production"},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"wallet_mode": "signer"},
+        ),
+        ("wallet_testnet_opt_in_enabled", "codex-authorized-root-maintenance", {"reason": "  "}),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"reason": "x" * 257},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"active_network_chain_ids": []},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"rpc_chain_ids": []},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"active_network_chain_ids": [True]},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"rpc_chain_ids": [0]},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"rpc_chain_ids": ["0"]},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"rpc_chain_ids": ["01"]},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"rpc_chain_ids": ["11155111", "11155111"]},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"active_network_chain_ids": [1, 1]},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"unexpected": "field"},
+        ),
+        (
+            "wallet_testnet_opt_in_enabled",
+            "codex-authorized-root-maintenance",
+            {"wallet_mode": None},
+        ),
+        ("wallet_testnet_profile_explicit", "web-operator", {}),
+        (
+            "wallet_testnet_profile_explicit",
+            "codex-authorized-root-maintenance",
+            {"setting": "NOYRA_PROFILE=production"},
+        ),
+        (
+            "wallet_testnet_profile_explicit",
+            "codex-authorized-root-maintenance",
+            {"prior_effective_default": "production"},
+        ),
+        (
+            "wallet_testnet_profile_explicit",
+            "codex-authorized-root-maintenance",
+            {"wallet_testnet_enabled": False},
+        ),
+        (
+            "wallet_testnet_profile_explicit",
+            "codex-authorized-root-maintenance",
+            {"wallet_testnet_enabled": 1},
+        ),
+        (
+            "wallet_testnet_profile_explicit",
+            "codex-authorized-root-maintenance",
+            {"wallet_mode": "signer"},
+        ),
+        (
+            "wallet_testnet_profile_explicit",
+            "codex-authorized-root-maintenance",
+            {"rpc_chain_ids": ["11155111", "11155111"]},
+        ),
+        (
+            "wallet_testnet_profile_explicit",
+            "codex-authorized-root-maintenance",
+            {"unexpected": "field"},
+        ),
+    ],
+)
+def test_legacy_root_wallet_configuration_rejects_invalid_evidence(
+    kernel: SubjectKernel, action: str, actor: str, updates: dict[str, Any]
+) -> None:
+    from noyra.core.types import utc_now
+
+    payload = _legacy_root_wallet_configuration_payload(action)
+    payload.update(updates)
+    with kernel.database.transaction() as connection:
+        connection.execute(
+            "INSERT INTO audit_records VALUES(?,?,?,?,?,?)",
+            (
+                new_id("audit"),
+                kernel.subject_id,
+                action,
+                actor,
+                canonical_json(payload),
+                utc_now(),
+            ),
+        )
+    report = IntegrityRegistry().run(
+        kernel.database,
+        kernel.subject_id,
+        kernel.database.path.parent,
+        profile="manual",
+        policy_mode="alert",
+        deadline_seconds=15,
+        check_ids=("core.actions",),
+    )
+    assert report.status == "corrupt"
+
+
 def test_all_literal_service_audit_writers_have_registered_contracts() -> None:
     # An independent call-site inventory prevents a new writer silently
     # escaping the validator. Dynamic internal wrappers remain explicitly reviewed.
