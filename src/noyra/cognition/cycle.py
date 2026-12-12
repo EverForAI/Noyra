@@ -33,6 +33,7 @@ from noyra.mind import (
     MindEngine,
 )
 from noyra.mind.errors import CausalValidationError, MindStateConflictError
+from noyra.mind.memory import MAX_RECALL_QUERY_CHARS
 from noyra.model import (
     BudgetLimits,
     EmbeddingAccountingEvent,
@@ -1191,7 +1192,8 @@ class CognitionCycle:
         ]
         recall_parts = [observation.title or "", observation.content[:2_000]]
         recall_parts.extend(str(goal["title"]) for goal in goals)
-        recall_query = " ".join(item for item in recall_parts if item)
+        recall_query = " ".join(item for item in recall_parts if item)[:MAX_RECALL_QUERY_CHARS]
+        recall_query = recall_query or "world observation"
         recalled_memories = [
             {
                 "memory_id": item.memory.memory_id,
