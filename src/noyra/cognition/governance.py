@@ -102,12 +102,12 @@ class GoalGovernance:
         latest = self.latest()
         if not self._is_due(goals, latest):
             return None
-        context = self._context(goals, latest)
         round_number = self._committed_count()
         purpose = f"goal_governance:{round_number}"
         wait = unsettled_decision(self.database, self.subject_id, "goal_governance", purpose)
         if wait is not None:
             return f"goal_governance_{wait}"
+        context = self._context(goals, latest)
         recovered = self._successful_proposal(purpose, context)
         if recovered is None:
             budget_day = utc_now()[:10]

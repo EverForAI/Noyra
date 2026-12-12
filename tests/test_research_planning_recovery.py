@@ -96,8 +96,15 @@ async def test_unknown_planner_is_not_reissued_on_the_next_budget_day(
     current += timedelta(days=1)
     reopened = case.research(provider)
     reopened.clock = lambda: current.isoformat()
-    assert await reopened.run_due() == "research_waiting_reconciliation"
+    with (
+        patch.object(reopened.providers, "active", wraps=reopened.providers.active) as providers,
+        patch.object(reopened, "_context", wraps=reopened._context) as build_context,
+    ):
+        assert await reopened.run_due() == "research_waiting_reconciliation"
+        providers.assert_not_called()
+        build_context.assert_not_called()
     assert len(provider.requests) == 1
+    assert [call["status"] for call in planning_calls(case)] == ["unknown"]
 
 
 def wait_plan(case: research_base.ResearchTestCase) -> str:

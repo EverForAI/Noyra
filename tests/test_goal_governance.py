@@ -25,6 +25,7 @@ from noyra.model import (
     ProviderResponse,
     RetryPolicy,
 )
+from noyra.model.errors import ProviderCallError
 
 
 class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
@@ -251,6 +252,43 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await recovered.run_due(), "goal_governance_committed")
         self.assertEqual(len(provider.requests), 1)
         self.assertEqual(recovered.verify_integrity(), 1)
+
+    async def test_unknown_call_waits_without_building_context_and_reuses_settled_response(
+        self: Self,
+    ) -> None:
+        provider = FakeProvider(
+            [ProviderCallError("provider_outcome_unknown", retryable=False, outcome_unknown=True)]
+        )
+        self.assertEqual(await self.governance(provider).run_due(), "goal_governance_model_failed")
+        with self.kernel.database.connection() as connection:
+            call = connection.execute(
+                "SELECT call_id, status FROM model_calls WHERE purpose = 'goal_governance:0'"
+            ).fetchone()
+        self.assertEqual(call["status"], "unknown")
+
+        reopened = self.governance(provider)
+        with patch.object(reopened, "_context", wraps=reopened._context) as build_context:
+            self.assertEqual(await reopened.run_due(), "goal_governance_waiting_reconciliation")
+            build_context.assert_not_called()
+        self.assertIsNone(reopened.latest())
+        self.assertEqual(len(provider.requests), 1)
+
+        ModelLedger(self.kernel.database).reconcile_unknown(
+            call["call_id"],
+            outcome="succeeded",
+            actor="operator",
+            reason="Synthetic provider response was retrieved",
+            response={
+                "content": self.proposal(),
+                "usage": {"input_tokens": 700, "output_tokens": 250},
+            },
+        )
+        self.assertEqual(await reopened.run_due(), "goal_governance_committed")
+        latest = reopened.latest()
+        assert latest is not None
+        self.assertEqual(latest.model_call_id, call["call_id"])
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(reopened.verify_integrity(), 1)
 
     async def test_invalid_goal_and_abrupt_weight_change_are_rejected_without_partial_state(
         self: Self,
