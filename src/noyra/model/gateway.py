@@ -324,6 +324,7 @@ class ModelGateway:
                             "unknown",
                             usage=None,
                             cost_microusd=None,
+                            provider_request_id=error.provider_request_id,
                             error_code=error.code,
                         )
                         self.ledger.finish_call(call.call_id, "unknown", error_code=error.code)
@@ -333,6 +334,7 @@ class ModelGateway:
                         "failed",
                         usage=None if error.usage_unknown else ModelUsage(0, 0),
                         cost_microusd=None if error.usage_unknown else 0,
+                        provider_request_id=error.provider_request_id,
                         error_code=error.code,
                     )
                     settled_attempt_id = attempt.attempt_id

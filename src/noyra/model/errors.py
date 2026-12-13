@@ -1,5 +1,16 @@
 from __future__ import annotations
 
+import re
+
+
+def safe_request_id(value: object) -> str | None:
+    # An opaque correlation token, never an unbounded error message or header list.
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}", value):
+        return None
+    if value.lower().startswith(("sk-", "bearer.", "eyj")):
+        return None
+    return value
+
 
 class ModelGatewayError(Exception):
     """Base class for model-boundary failures safe to expose to the supervisor."""
@@ -91,9 +102,7 @@ class ProviderCallError(ModelGatewayError):
         self.usage_unknown = usage_unknown
         self.status_code = status_code
         self.latency_ms = None if latency_ms is None else max(0, min(int(latency_ms), 86_400_000))
-        self.provider_request_id = (
-            provider_request_id[:256] if isinstance(provider_request_id, str) else None
-        )
+        self.provider_request_id = safe_request_id(provider_request_id)
 
     @property
     def category(self) -> str:

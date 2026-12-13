@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Self
 from unittest.mock import patch
 
-from noyra.cognition import CognitionSettings, GoalGovernance
+from noyra.cognition import CognitionSettings, GoalGovernance, MetacognitiveControl
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash
@@ -248,7 +248,7 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertRaises(RuntimeError),
         ):
             await first.run_due()
-        recovered = self.governance(provider)
+        recovered = self.governance(provider, max_calls=1)
         self.assertEqual(await recovered.run_due(), "goal_governance_committed")
         self.assertEqual(len(provider.requests), 1)
         self.assertEqual(recovered.verify_integrity(), 1)
@@ -314,6 +314,120 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(governance.latest())
         with self.kernel.database.connection() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
+
+    async def test_rejection_is_final_after_baseline_change(self: Self) -> None:
+        provider = FakeProvider(
+            [
+                ProviderResponse(content=self.proposal(priority=p), usage=ModelUsage(40, 10))
+                for p in (0.99, 0.83)
+            ]
+        )
+        worker = self.governance(provider)
+        self.assertEqual(await worker.run_due(), "goal_governance_rejected")
+        goal = self.goal
+        worker.goals.revise(
+            goal.goal_id,
+            status=goal.status,
+            priority=0.8,
+            commitment=goal.commitment,
+            progress=goal.progress,
+            emotional_pressure=goal.emotional_pressure,
+            reason="updated local evidence",
+            causal_source_ids=(self.evidence.event_id,),
+            expected_revision=goal.current_revision,
+        )
+        self.assertEqual(await self.governance(provider).run_due(), "goal_governance_committed")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(worker.goals.get(goal.goal_id).priority, 0.83)
+
+    async def test_retries_preserve_round_and_tracking(self: Self) -> None:
+        provider = FakeProvider(
+            [
+                ProviderCallError(
+                    "provider_outcome_unknown",
+                    retryable=False,
+                    outcome_unknown=True,
+                    provider_request_id="req-test.47",
+                ),
+                ProviderResponse(content=self.proposal(), usage=ModelUsage(22, 9)),
+            ]
+        )
+        first = self.governance(provider)
+        await first.run_due()
+        with self.kernel.database.connection() as db:
+            call_id = db.execute("SELECT call_id FROM model_calls").fetchone()[0]
+        ledger = first.gateway.ledger
+        ledger.prepare_unknown_retry(call_id, actor="operator", reason="confirmed synthetic retry")
+        recovered = self.governance(provider)
+        self.assertEqual(await recovered.run_due(), "goal_governance_committed")
+        result = recovered.latest()
+        assert result is not None
+        self.assertEqual(result.model_call_id, call_id)
+        self.assertEqual(len(ledger.attempts(call_id)), 2)
+        self.assertEqual(ledger.attempts(call_id)[0].provider_request_id, "req-test.47")
+        self.assertEqual(len(provider.requests), 2)
+
+    async def test_budget_and_quota_do_not_record_recall(self: Self) -> None:
+        worker = self.governance(FakeProvider([]), max_calls=1, limits=BudgetLimits(0, 0, 0, 0))
+        mem = worker.memories.create(
+            self.subject_id,
+            "semantic",
+            self.goal.title,
+            salience=0.9,
+            confidence=0.9,
+            source_event_ids=(self.evidence.event_id,),
+        )
+        self.assertEqual(await worker.run_due(), "goal_governance_budget_exhausted")
+        with patch.object(worker, "_context", side_effect=AssertionError("exhausted allowance")):
+            self.assertIsNone(await worker.run_due())
+        self.assertFalse(worker.memories.access_history(mem.memory_id))
+        worker = self.governance(
+            FakeProvider([ProviderResponse(content=self.proposal(), usage=ModelUsage(7, 2))])
+        )
+        with (
+            patch.object(worker, "_commit", side_effect=RuntimeError("crash")),
+            self.assertRaises(RuntimeError),
+        ):
+            await worker.run_due()
+        self.assertEqual(await worker.run_due(), "goal_governance_committed")
+        self.assertEqual(
+            sum(r["access_count"] for r in worker.memories.access_history(mem.memory_id)), 1
+        )
+
+    def test_active_only_review_and_compact_context(self: Self) -> None:
+        worker = self.governance(FakeProvider([]), max_active=8)
+        worker.settings = worker.settings.model_copy(
+            update={"max_goal_governance_context_chars": 8000}
+        )
+        goals = [self.goal]
+        for i in range(7):
+            goals.append(
+                worker.goals.create_candidate(
+                    self.subject_id,
+                    GoalCandidate(
+                        title=f"Long goal {i}" + "x" * 230,
+                        description='a"' * 350,
+                        origin="self",
+                        priority=0.7,
+                        commitment=0.6,
+                        motive_emotion="curiosity",
+                    ),
+                    causal_source_ids=(self.evidence.event_id,),
+                    reason="new evidence",
+                )
+            )
+        for goal in goals:
+            worker.goals.activate(
+                goal.goal_id, rationale="active focus", causal_source_ids=(self.evidence.event_id,)
+            )
+        ctrl = MetacognitiveControl(self.kernel.database, self.subject_id, worker.settings)
+        self.assertTrue(
+            any(item.strategy == "goal_review" and item.eligible for item in ctrl._candidates()[0])
+        )
+        context = worker._context(worker._eligible_goals(), None)
+        self.assertLessEqual(len(context.serialized), 8000)
+        self.assertEqual(set(context.goals), {g.goal_id for g in goals})
+        self.assertTrue(context.event_ids)
 
     async def test_daily_call_cap_and_budget_exhaustion_are_bounded(self: Self) -> None:
         invalid = FakeProvider(

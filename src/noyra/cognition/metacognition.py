@@ -16,6 +16,7 @@ from noyra.learning.outcomes import has_pending_outcome
 from ._integrity import durable_boundary, durable_float, durable_int
 from .attention import attention_batch
 from .epistemic import pending_epistemic_trigger
+from .governance import governance_blocked
 from .result_kinds import cycle_result_outcome
 from .settings import CognitionSettings
 
@@ -320,10 +321,19 @@ class MetacognitiveControl:
             review_goal = connection.execute(
                 "SELECT goal_id, priority, commitment, emotional_pressure FROM goals "
                 "WHERE subject_id = ? AND origin != 'human_proposal' "
-                "AND status IN ('candidate', 'reconsidering', 'paused') "
-                "ORDER BY priority DESC, commitment DESC LIMIT 1",
+                "AND status IN ('candidate', 'reconsidering', 'paused', 'active') "
+                "ORDER BY priority DESC, commitment DESC, goal_id LIMIT 1",
                 (self.subject_id,),
             ).fetchone()
+            if review_goal is not None:
+                round_number = connection.execute(
+                    "SELECT COUNT(*) FROM goal_governance_runs WHERE subject_id=?",
+                    (self.subject_id,),
+                ).fetchone()[0]
+                if governance_blocked(
+                    connection, self.subject_id, f"goal_governance:{round_number}", routed=False
+                ):
+                    review_goal = None
             trigger_observation = pending_epistemic_trigger(
                 connection, self.subject_id, database=self.database
             )

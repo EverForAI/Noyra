@@ -48,6 +48,7 @@ from noyra.model import (
 from noyra.model.errors import (
     BudgetExhaustedError,
     EmbeddingShutdownIncompleteError,
+    ModelCallConflictError,
     ModelCallStateError,
     ProviderCallError,
     StructuredOutputError,
@@ -471,9 +472,11 @@ class CognitionCycle:
         if mode == "acquisition":
             pending = None
         else:
-            pending = (
-                self._runnable_observation() if mode == "cognition" else self._pending_observation()
-            )
+            pending = self._runnable_observation()
+            if mode == "combined" and pending is None and self._pending_observation() is not None:
+                # An unresolved observation is not an empty genesis queue. Do not
+                # refetch it or finalize a cycle merely because it is fenced.
+                return "world_cognition_waiting_reconciliation"
             if mode == "cognition" and pending is None:
                 return None
         if genesis.status == "goal_seeding":
@@ -1110,12 +1113,27 @@ class CognitionCycle:
                 "AND status = 'succeeded' ORDER BY created_at DESC, call_id DESC LIMIT 1",
                 (self.subject_id, purpose),
             ).fetchone()
-            call_count = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM model_calls WHERE subject_id = ? AND purpose = ?",
-                    (self.subject_id, purpose),
-                ).fetchone()[0]
-            )
+            # A rejected admission creates a logical row but sends nothing. Count
+            # each settled, dispatched logical failure once, not provider retries.
+            counts = connection.execute(
+                "SELECT COUNT(*) FILTER (WHERE c.status='failed' AND EXISTS ("
+                "SELECT 1 FROM model_attempts a WHERE a.call_id=c.call_id "
+                "AND a.status IN ('failed','succeeded'))) AS failures, "
+                "COUNT(*) FILTER (WHERE c.status='prepared') AS prepared, "
+                f"COUNT(*) FILTER (WHERE {UNRUNNABLE_BUSINESS_CALL_SQL}) AS blocked, "
+                "MAX(CASE WHEN c.status='failed' AND c.error_code IN "
+                "('budget_exhausted','model_budget_clock_wait','cost_only_pricing_unknown') "
+                "THEN c.completed_at END) AS denied_at FROM model_calls c "
+                "WHERE c.subject_id=:subject AND c.purpose=:purpose",
+                {
+                    "subject": self.subject_id,
+                    "purpose": purpose,
+                    "require_prepared_authorization": int(hasattr(self.gateway, "resources")),
+                },
+            ).fetchone()
+            call_count = int(counts["failures"])
+        if counts["blocked"] or counts["prepared"] > 1:
+            return "world_cognition_waiting_reconciliation"
         ledger = self.gateway.ledger
         if succeeded is not None:
             call = ledger.get_call(succeeded[0])
@@ -1123,7 +1141,17 @@ class CognitionCycle:
             if response is None or not isinstance(response.get("content"), str):
                 raise RuntimeError("successful cognition call has no validated content")
             return CognitionProposal.model_validate_json(response["content"]), call
-        if call_count >= self.settings.max_model_calls_per_observation:
+        denied_at = counts["denied_at"]
+        if denied_at and not counts["prepared"]:
+            # Derive a restart-safe backoff from the ledger's UTC clock, not
+            # the observation clock. A new budget day releases it immediately.
+            now = utc_now()
+            if (
+                now[:10] == denied_at[:10]
+                and (self._parse_time(now) - self._parse_time(denied_at)).total_seconds() < 300
+            ):
+                return "model_budget_exhausted"
+        if not counts["prepared"] and call_count >= self.settings.max_model_calls_per_observation:
             self._reject_observation(observation, None, "model_attempt_limit")
             return "observation_rejected_after_model_failures"
 
@@ -1153,6 +1181,9 @@ class CognitionCycle:
                 reason="remote model budget exhausted during cognition",
             )
             return "model_budget_exhausted"
+        except ModelCallConflictError:
+            ledger.quarantine_prepared_context(self.subject_id, purpose)
+            return "world_cognition_waiting_reconciliation"
         except (ProviderCallError, StructuredOutputError, ModelCallStateError):
             pressure = min(
                 0.95,

@@ -6,29 +6,33 @@ from datetime import UTC, datetime
 from typing import Any
 
 from noyra.core.database import Database
-from noyra.core.errors import IntegrityError
+from noyra.core.errors import IntegrityError, RuntimeOwnershipError
 from noyra.core.events import EventStore
+from noyra.core.locking import ProcessLock
 from noyra.core.payload_codec import decompress_text
 from noyra.core.types import canonical_json, content_hash, new_id, utc_now
 from noyra.mind import GoalRecord, GoalStore, MemoryStore
 from noyra.mind.errors import MindStateConflictError
 from noyra.mind.goal import ALLOWED_GOAL_TRANSITIONS
 from noyra.mind.memory import MAX_RECALL_QUERY_CHARS
+from noyra.mind.types import MemoryRecall
 from noyra.model import ModelGateway, ModelMessage
 from noyra.model.errors import (
     BudgetExhaustedError,
+    ModelCallConflictError,
     ModelCallStateError,
     ProviderCallError,
     StructuredOutputError,
 )
+from noyra.model.request_identity import UNRUNNABLE_BUSINESS_CALL_SQL, business_request_key
 from noyra.sleep import FatigueInputs, FatigueTracker
 
 from ._integrity import durable_boundary, durable_json, durable_string_list
 from .decision_evidence import (
     DecisionValidationError,
     append_rejection,
+    rejection_event_id,
     rejection_receipt,
-    unsettled_decision,
 )
 from .settings import CognitionSettings
 from .types import GoalGovernanceDecisionProposal, GoalGovernanceProposal
@@ -71,6 +75,22 @@ class GoalGovernanceContext:
     serialized: str
     goals: dict[str, GoalRecord]
     event_ids: frozenset[str]
+    recalls: tuple[MemoryRecall, ...] = ()
+    query_hash: str = ""
+
+
+def governance_blocked(connection: Any, subject_id: str, purpose: str, *, routed: bool) -> bool:
+    # Preserve the family-wide fence, including prepared requests left by
+    # pre-upgrade keys. A single resumable request must belong to this round.
+    row = connection.execute(
+        "SELECT COUNT(*) FILTER (WHERE c.status='prepared') AS pending, "
+        f"COUNT(*) FILTER (WHERE {UNRUNNABLE_BUSINESS_CALL_SQL} "
+        "OR (c.status='prepared' AND c.purpose!=:purpose)) AS blocked "
+        "FROM model_calls c WHERE c.subject_id=:subject AND c.purpose GLOB 'goal_governance:*' "
+        "AND c.status IN ('unknown','executing','prepared','failed')",
+        {"subject": subject_id, "purpose": purpose, "require_prepared_authorization": int(routed)},
+    ).fetchone()
+    return bool(row["blocked"] or row["pending"] > 1)
 
 
 class GoalGovernance:
@@ -96,6 +116,21 @@ class GoalGovernance:
         self.fatigue = FatigueTracker(database)
 
     async def run_due(self) -> str | None:
+        lock = ProcessLock(
+            self.database.path.parent
+            / "goal-governance-locks"
+            / (content_hash(self.subject_id) + ".lock")
+        )
+        try:
+            lock.acquire()
+        except RuntimeOwnershipError:
+            return "goal_governance_waiting_reconciliation"
+        try:
+            return await self._run_due()
+        finally:
+            lock.release()
+
+    async def _run_due(self) -> str | None:
         goals = self._eligible_goals()
         if not goals:
             return None
@@ -104,15 +139,34 @@ class GoalGovernance:
             return None
         round_number = self._committed_count()
         purpose = f"goal_governance:{round_number}"
-        wait = unsettled_decision(self.database, self.subject_id, "goal_governance", purpose)
-        if wait is not None:
-            return f"goal_governance_{wait}"
+        with self.database.read_transaction() as connection:
+            if governance_blocked(
+                connection,
+                self.subject_id,
+                purpose,
+                routed=getattr(self.gateway, "requires_explicit_prepared_retry", False),
+            ):
+                return "goal_governance_waiting_reconciliation"
+            recoverable = self._recoverable_calls(connection, purpose)
+            if (
+                recoverable
+                and connection.execute(
+                    "SELECT 1 FROM model_calls WHERE subject_id=? AND purpose=? "
+                    "AND status='prepared' LIMIT 1",
+                    (self.subject_id, purpose),
+                ).fetchone()
+            ):
+                return "goal_governance_waiting_reconciliation"
+        capped = (
+            self._calls_today(utc_now()[:10])
+            >= self.settings.max_goal_governance_model_calls_per_day
+        )
+        if capped and not recoverable:
+            return None
         context = self._context(goals, latest)
-        recovered = self._successful_proposal(purpose, context)
+        recovered = self._successful_proposal(recoverable, context)
         if recovered is None:
-            budget_day = utc_now()[:10]
-            calls_today = self._calls_today(budget_day)
-            if calls_today >= self.settings.max_goal_governance_model_calls_per_day:
+            if capped:
                 return None
             try:
                 result = await self.gateway.complete_structured(
@@ -120,9 +174,7 @@ class GoalGovernance:
                     purpose,
                     self._messages(context),
                     GoalGovernanceProposal,
-                    idempotency_key=(
-                        f"goal-governance:{round_number}:{budget_day}:{calls_today + 1}"
-                    ),
+                    idempotency_key=business_request_key(self.database, self.subject_id, purpose),
                     max_output_tokens=min(2_500, self.settings.max_output_tokens),
                     temperature=self.settings.temperature,
                 )
@@ -139,9 +191,22 @@ class GoalGovernance:
                     reason="model budget exhausted during autonomous goal governance",
                 )
                 return "goal_governance_budget_exhausted"
+            except ModelCallConflictError:
+                self.gateway.ledger.quarantine_prepared_context(self.subject_id, purpose)
+                return "goal_governance_waiting_reconciliation"
             except (ProviderCallError, StructuredOutputError, ModelCallStateError):
                 return "goal_governance_model_failed"
             proposal, call_id = result.output, result.call_id
+            # Do not reinforce candidates omitted by trimming, admission waits,
+            # or a later recovery context that was never sent to the model.
+            if context.recalls:
+                self.memories._record_accesses(
+                    self.subject_id,
+                    context.recalls,
+                    context_type="goal_governance",
+                    context_id=call_id,
+                    query_hash=context.query_hash,
+                )
         else:
             proposal, call_id = recovered
         try:
@@ -312,6 +377,15 @@ class GoalGovernance:
             "recent_events": [dict(row) for row in event_rows],
         }
         recall_query = self._memory_recall_query(goals)
+        recalls = self.memories.recall(
+            self.subject_id,
+            recall_query,
+            context_type="goal_governance",
+            context_id=self.clock()[:10],
+            memory_types=("autobiographical", "semantic", "procedural", "reflection"),
+            limit=6,
+            record_access=False,
+        )
         context["recalled_memories"] = [
             {
                 "memory_id": item.memory.memory_id,
@@ -320,19 +394,14 @@ class GoalGovernance:
                 "confidence": item.memory.confidence,
                 "relevance": item.relevance,
             }
-            for item in self.memories.recall(
-                self.subject_id,
-                recall_query,
-                context_type="goal_governance",
-                context_id=self.clock()[:10],
-                memory_types=("autobiographical", "semantic", "procedural", "reflection"),
-                limit=6,
-            )
+            for item in recalls
         ]
         self._trim_context(context)
         selected_ids = {str(item["goal_id"]) for item in context["goals"]}
         selected_goals = {goal.goal_id: goal for goal in goals if goal.goal_id in selected_ids}
         return GoalGovernanceContext(
+            recalls=tuple(recalls[: len(context["recalled_memories"])]),
+            query_hash=content_hash(recall_query.strip().casefold()),
             serialized=canonical_json(context),
             goals=selected_goals,
             event_ids=frozenset(str(item["event_id"]) for item in context["recent_events"]),
@@ -394,6 +463,18 @@ class GoalGovernance:
                 context["autonomous_projects"].pop()
             elif len(context["goals"]) > 1 and context["goals"][-1]["status"] != "active":
                 context["goals"].pop()
+            elif any(item.get("description") for item in context["goals"]):
+                # Shrink all goals fairly, retaining their identities, weights,
+                # revisions and the last citable event even at minimum budget.
+                for item in context["goals"]:
+                    text = item.get("description", "")
+                    item["description"] = text[: len(text) // 2]
+            elif any(len(item["title"]) > 48 for item in context["goals"]):
+                for item in context["goals"]:
+                    item["title"] = item["title"][:48]
+            elif context["current_focus"] and "intention_description" in context["current_focus"]:
+                context["current_focus"].pop("intention_description")
+                context["current_focus"].pop("intention_title")
             else:
                 raise GoalGovernanceValidationError(
                     "goal governance context cannot fit configured limit"
@@ -563,17 +644,43 @@ class GoalGovernance:
             )
             return self._load_connection(connection, governance_id)
 
+    def _recoverable_calls(self, connection: Any, purpose: str) -> list[Any]:
+        rows = connection.execute(
+            "SELECT call_id,response_json FROM model_calls WHERE subject_id=? AND purpose=? "
+            "AND status='succeeded' ORDER BY created_at DESC,rowid DESC",
+            (self.subject_id, purpose),
+        )
+        candidates = []
+        for row in rows:
+            call_id = str(row["call_id"])
+            # Pre-receipt releases stored only the legacy rejection payload.
+            # Use its canonical digest so compressed event bodies also work.
+            legacy = [
+                content_hash({"model_call_id": call_id, "reason": reason})
+                for reason in (
+                    "GoalGovernanceValidationError",
+                    "MindStateConflictError",
+                    "IntegrityError",
+                )
+            ]
+            if (
+                connection.execute(
+                    "SELECT 1 FROM events WHERE subject_id=? AND (event_id=? OR "
+                    "(event_type='goal_governance_rejected' AND payload_hash IN (?,?,?))) LIMIT 1",
+                    (
+                        self.subject_id,
+                        rejection_event_id(self.subject_id, call_id, "goal_governance/v1"),
+                        *legacy,
+                    ),
+                ).fetchone()
+                is None
+            ):
+                candidates.append(row)
+        return candidates
+
     def _successful_proposal(
-        self,
-        purpose: str,
-        context: GoalGovernanceContext,
+        self, rows: list[Any], context: GoalGovernanceContext
     ) -> tuple[GoalGovernanceProposal, str] | None:
-        with self.database.connection() as connection:
-            rows = connection.execute(
-                "SELECT call_id, response_json FROM model_calls WHERE subject_id = ? "
-                "AND purpose = ? AND status = 'succeeded' ORDER BY created_at DESC",
-                (self.subject_id, purpose),
-            ).fetchall()
         for row in rows:
             response = self._json_object(row["response_json"])
             content = response.get("content")

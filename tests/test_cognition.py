@@ -812,6 +812,27 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stranger", second_data_message.content)
         self.assertIn("founder", second_data_message.content)
 
+    async def test_budget_denials_do_not_reject_observation_after_restart(self: Self) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(100, 10))]
+        )
+        cycle = self.cycle(provider, limits=BudgetLimits(0, 0, 0, 0))
+        self.assertEqual(await cycle.run_once(), "model_budget_exhausted")
+        pending = cycle._pending_observation()
+        assert pending is not None
+        source = cycle.sources.get(pending.source_id, subject_id=self.subject_id)
+        for _ in range(cycle.settings.max_model_calls_per_observation + 1):
+            self.assertEqual(await cycle._proposal_for(source, pending), "model_budget_exhausted")
+        self.assertFalse(provider.requests)
+        self.assertIsNotNone(cycle._pending_observation())
+        with self.kernel.database.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0], 1)
+        reopened = self.cycle(provider)
+        with patch("noyra.cognition.cycle.utc_now", return_value="2090-01-02T00:00:00Z"):
+            self.assertNotIsInstance(await reopened._proposal_for(source, pending), str)
+            self.assertNotIsInstance(await reopened._proposal_for(source, pending), str)
+        self.assertEqual(len(provider.requests), 1)
+
     async def test_budget_exhaustion_sets_hard_fatigue_without_committing_model_state(
         self: Self,
     ) -> None:
