@@ -13,6 +13,7 @@ from noyra.core.types import canonical_json, content_hash, new_id, utc_now
 from noyra.mind import GoalRecord, GoalStore, MemoryStore
 from noyra.mind.errors import MindStateConflictError
 from noyra.mind.goal import ALLOWED_GOAL_TRANSITIONS
+from noyra.mind.memory import MAX_RECALL_QUERY_CHARS
 from noyra.model import ModelGateway, ModelMessage
 from noyra.model.errors import (
     BudgetExhaustedError,
@@ -101,12 +102,12 @@ class GoalGovernance:
         latest = self.latest()
         if not self._is_due(goals, latest):
             return None
-        context = self._context(goals, latest)
         round_number = self._committed_count()
         purpose = f"goal_governance:{round_number}"
         wait = unsettled_decision(self.database, self.subject_id, "goal_governance", purpose)
         if wait is not None:
             return f"goal_governance_{wait}"
+        context = self._context(goals, latest)
         recovered = self._successful_proposal(purpose, context)
         if recovered is None:
             budget_day = utc_now()[:10]
@@ -310,10 +311,7 @@ class GoalGovernance:
             "autonomous_projects": [dict(row) for row in project_rows],
             "recent_events": [dict(row) for row in event_rows],
         }
-        recall_query = (
-            " ".join(f"{goal.title} {goal.description}" for goal in goals)
-            or "current autonomous goals"
-        )
+        recall_query = self._memory_recall_query(goals)
         context["recalled_memories"] = [
             {
                 "memory_id": item.memory.memory_id,
@@ -339,6 +337,28 @@ class GoalGovernance:
             goals=selected_goals,
             event_ids=frozenset(str(item["event_id"]) for item in context["recent_events"]),
         )
+
+    @staticmethod
+    def _memory_recall_query(goals: list[GoalRecord]) -> str:
+        titles = " ".join(goal.title.strip() for goal in goals if goal.title.strip())
+        descriptions = " ".join(
+            goal.description.strip() for goal in goals if goal.description.strip()
+        )
+        if not titles and not descriptions:
+            return "current autonomous goals"
+        if len(titles) >= MAX_RECALL_QUERY_CHARS:
+            return titles[:MAX_RECALL_QUERY_CHARS]
+        if not descriptions:
+            return titles
+        if not titles:
+            return descriptions[:MAX_RECALL_QUERY_CHARS]
+
+        # MemoryStore rejects oversized queries. Keep every selected goal title
+        # intact, then spend the remaining bounded query budget on descriptions.
+        description_budget = MAX_RECALL_QUERY_CHARS - len(titles) - 1
+        if description_budget <= 0:
+            return titles
+        return f"{titles} {descriptions[:description_budget]}"
 
     @staticmethod
     def _goal_context(goal: GoalRecord) -> dict[str, Any]:

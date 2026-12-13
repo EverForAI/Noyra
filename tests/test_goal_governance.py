@@ -14,6 +14,7 @@ from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash
 from noyra.interaction import InteractionStore, PublicProjection
 from noyra.mind import GoalCandidate, GoalStore
+from noyra.mind.memory import MAX_RECALL_QUERY_CHARS
 from noyra.model import (
     BudgetLimits,
     FakeProvider,
@@ -24,6 +25,7 @@ from noyra.model import (
     ProviderResponse,
     RetryPolicy,
 )
+from noyra.model.errors import ProviderCallError
 
 
 class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
@@ -87,6 +89,37 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
             GoalGovernance._from_row(
                 {"governance_id": "governance-corrupt", "proposal_json": b"{}"}
             )
+
+    def test_context_bounds_memory_recall_query_for_many_goals(self: Self) -> None:
+        goal_store = GoalStore(self.kernel.database)
+        for index in range(11):
+            goal_store.create_candidate(
+                self.subject_id,
+                GoalCandidate(
+                    title=f"Independent goal {index:02d}",
+                    description=f"Goal {index:02d} evidence " + "bounded context " * 35,
+                    origin="self",
+                    priority=0.5,
+                    commitment=0.5,
+                    motive_emotion="curiosity",
+                ),
+                causal_source_ids=(self.evidence.event_id,),
+                reason="exercise bounded governance recall",
+            )
+        governance = self.governance(FakeProvider([]))
+        goals = governance._eligible_goals()
+        self.assertEqual(len(goals), 12)
+        legacy_query = " ".join(f"{goal.title} {goal.description}" for goal in goals)
+        self.assertGreater(len(legacy_query), MAX_RECALL_QUERY_CHARS)
+        query = governance._memory_recall_query(goals)
+        self.assertEqual(len(query), MAX_RECALL_QUERY_CHARS)
+        for goal in goals:
+            self.assertIn(goal.title, query)
+
+        # Exercise the real MemoryStore boundary; the old unbounded query raised
+        # ValueError here and left every autonomous goal-review attempt pending.
+        context = governance._context(goals, governance.latest())
+        self.assertEqual(set(context.goals), {goal.goal_id for goal in goals})
 
     @staticmethod
     def settings(*, max_calls: int = 4, max_active: int = 3) -> CognitionSettings:
@@ -219,6 +252,43 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await recovered.run_due(), "goal_governance_committed")
         self.assertEqual(len(provider.requests), 1)
         self.assertEqual(recovered.verify_integrity(), 1)
+
+    async def test_unknown_call_waits_without_building_context_and_reuses_settled_response(
+        self: Self,
+    ) -> None:
+        provider = FakeProvider(
+            [ProviderCallError("provider_outcome_unknown", retryable=False, outcome_unknown=True)]
+        )
+        self.assertEqual(await self.governance(provider).run_due(), "goal_governance_model_failed")
+        with self.kernel.database.connection() as connection:
+            call = connection.execute(
+                "SELECT call_id, status FROM model_calls WHERE purpose = 'goal_governance:0'"
+            ).fetchone()
+        self.assertEqual(call["status"], "unknown")
+
+        reopened = self.governance(provider)
+        with patch.object(reopened, "_context", wraps=reopened._context) as build_context:
+            self.assertEqual(await reopened.run_due(), "goal_governance_waiting_reconciliation")
+            build_context.assert_not_called()
+        self.assertIsNone(reopened.latest())
+        self.assertEqual(len(provider.requests), 1)
+
+        ModelLedger(self.kernel.database).reconcile_unknown(
+            call["call_id"],
+            outcome="succeeded",
+            actor="operator",
+            reason="Synthetic provider response was retrieved",
+            response={
+                "content": self.proposal(),
+                "usage": {"input_tokens": 700, "output_tokens": 250},
+            },
+        )
+        self.assertEqual(await reopened.run_due(), "goal_governance_committed")
+        latest = reopened.latest()
+        assert latest is not None
+        self.assertEqual(latest.model_call_id, call["call_id"])
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(reopened.verify_integrity(), 1)
 
     async def test_invalid_goal_and_abrupt_weight_change_are_rejected_without_partial_state(
         self: Self,

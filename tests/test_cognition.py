@@ -19,6 +19,7 @@ from noyra.cognition.interaction import InteractionCognition
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.types import content_hash, utc_now
 from noyra.interaction import InteractionStore
+from noyra.mind.memory import MAX_RECALL_QUERY_CHARS
 from noyra.model import (
     BudgetLimits,
     FakeProvider,
@@ -31,6 +32,7 @@ from noyra.model import (
 )
 from noyra.sleep import SleepReflectionPlan
 from noyra.world import SafeWebReader
+from noyra.world.types import ObservationRecord
 
 
 class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
@@ -310,6 +312,42 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(created)
         self.assertIsNone(cycle._select_source())
+
+    def test_world_cognition_bounds_memory_recall_query(self: Self) -> None:
+        cycle = self.cycle(FakeProvider([]))
+        cycle.bootstrap()
+        source = cycle.sources.active(self.subject_id)[0]
+        content = "A bounded observation body."
+        observation = ObservationRecord(
+            "observation-oversized-title",
+            self.subject_id,
+            source.source_id,
+            "event-oversized-title",
+            source.url,
+            "World report " + ("T" * MAX_RECALL_QUERY_CHARS),
+            content,
+            content_hash(content),
+            "text/html",
+            (),
+            self.clock_value,
+            "new",
+        )
+        legacy_query = " ".join(
+            item for item in (observation.title or "", observation.content[:2_000]) if item
+        )
+        self.assertGreater(len(legacy_query), MAX_RECALL_QUERY_CHARS)
+        queries: list[str] = []
+        recall = cycle.memories.recall
+
+        def capture_recall(subject_id: str, query: str, **kwargs: Any) -> Any:
+            queries.append(query)
+            return recall(subject_id, query, **kwargs)
+
+        with patch.object(cycle.memories, "recall", side_effect=capture_recall):
+            cycle._messages(source, observation)
+
+        self.assertEqual(len(queries), 1)
+        self.assertEqual(len(queries[0]), MAX_RECALL_QUERY_CHARS)
 
     async def test_world_cognition_commits_causal_state_and_skips_unchanged_content(
         self: Self,

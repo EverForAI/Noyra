@@ -134,18 +134,19 @@ class AutonomousResearch:
         binding = self._project_binding
         if not goals or (binding is None and not self._is_due()):
             return None
+        binding_suffix = "" if binding is None else f":{binding[0]}:{binding[1]}"
+        pending, uncertain = self._pending_planner(binding_suffix)
+        if uncertain:
+            return "research_waiting_reconciliation"
         providers = self.providers.active(self.subject_id)
         context = self._context(goals, providers)
         providers = [provider for provider in providers if provider.config_id in context.providers]
         budget_day = self.clock()[:10]
-        round_number = self._committed_count()
-        binding_suffix = "" if binding is None else f":{binding[0]}:{binding[1]}"
-        purpose = f"research_plan:{round_number}{binding_suffix}"
-        pending, uncertain = self._pending_planner(binding_suffix)
-        if uncertain:
-            return "research_waiting_reconciliation"
-        if pending is not None:
-            purpose = pending
+        purpose = (
+            pending
+            if pending is not None
+            else f"research_plan:{self._committed_count()}{binding_suffix}"
+        )
         recovered = self._successful_plan(purpose, context)
         if recovered is not None:
             plan, planner_call_id = recovered
