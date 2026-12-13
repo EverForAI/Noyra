@@ -1297,7 +1297,10 @@ class CognitionCycle:
                 raise ObservationBudgetError("world cognition context exceeds its safe budget")
         context = canonical_json(context_data)
         content_json = canonical_json({"text": content})
-        remaining = self.settings.max_observation_chars - len(context) - 128
+        # The observation limit remains a source-body limit for structured
+        # feeds; bounded context has a separately explicit allowance.
+        combined_limit = self.settings.max_observation_chars + context_limit + 128
+        remaining = combined_limit - len(context) - 128
         if len(content_json) > remaining:
             if is_structured_feed:
                 raise ObservationBudgetError(
@@ -1311,7 +1314,7 @@ class CognitionCycle:
                 else:
                     high = middle - 1
             content_json = canonical_json({"text": content[:low]})
-        if remaining < 0 or len(context) + len(content_json) > self.settings.max_observation_chars:
+        if remaining < 0 or len(context) + len(content_json) > combined_limit:
             raise ObservationBudgetError("world cognition prompt exceeds cognition input budget")
         system = (
             "You are a cognition component proposing bounded state changes for Noyra, an "

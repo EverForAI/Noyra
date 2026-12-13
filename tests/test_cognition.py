@@ -393,10 +393,40 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertLessEqual(
             len(context_text) + len(json.dumps(data, ensure_ascii=False, separators=(",", ":"))),
-            cycle.settings.max_observation_chars,
+            cycle.settings.max_observation_chars
+            + min(16_000, max(2_000, cycle.settings.max_observation_chars // 3))
+            + 128,
         )
         self.assertLessEqual(len(context["stateful_memory_blocks"]), 8)
         self.assertEqual(context["observation"]["observation_id"], observation.observation_id)
+
+    def test_structured_world_feed_at_body_limit_keeps_context_allowance(self: Self) -> None:
+        cycle = self.cycle(FakeProvider([]))
+        cycle.bootstrap()
+        source = cycle.sources.active(self.subject_id)[0]
+        content = (
+            '{"feed_fingerprint_version":1,"data":"'
+            + ("x" * cycle.settings.max_observation_chars)
+            + '"}'
+        )
+        content = content[: cycle.settings.max_observation_chars]
+        observation = ObservationRecord(
+            "observation-structured-max",
+            self.subject_id,
+            source.source_id,
+            "event-structured-max",
+            source.url,
+            "bounded feed",
+            content,
+            content_hash(content),
+            "application/json",
+            (),
+            self.clock_value,
+            "new",
+        )
+        messages = cycle._messages(source, observation)
+        self.assertEqual(len(messages), 2)
+        self.assertIn("x" * 512, messages[1].content)
 
     async def test_world_cognition_commits_causal_state_and_skips_unchanged_content(
         self: Self,
