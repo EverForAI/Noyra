@@ -116,6 +116,9 @@ def main(argv: list[str] | None = None) -> int:
                 PYTHONPYCACHEPREFIX=str(scratch / "pycache"),
                 PYTHONUTF8="1",
                 PYTHONIOENCODING="utf-8",
+                # Use an explicit, reproducible plugin set in CI and developer
+                # shells that disable automatic plugin discovery.
+                PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                 COVERAGE_FILE=str(folder / f".coverage.{index}"),
             )
             log = (folder / f"shard-{index}.log").open("w", encoding="utf-8")
@@ -129,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
                         "-p",
                         "pytest_cov.plugin",
                         "-p",
-                        "support.ci_shard",
+                        "pytest_asyncio.plugin",
                         "-p",
                         "support.ci_shard",
                         f"--ci-shard-index={index}",
