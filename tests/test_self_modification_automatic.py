@@ -35,8 +35,46 @@ def stagnation(
         control._commit_decision(
             _Candidate(strategy, "none", None, "fixture_stagnation", 0.5, 0.5, 0.0), 0.5, 0.0
         )
-        control.record_result("fixture_waited")
+        control.record_result("fixture_no_results")
     return control
+
+
+def test_operational_waits_are_not_negative_quality_samples(
+    case: helpers.ControlledSelfModificationTestCase,
+) -> None:
+    control = MetacognitiveControl(
+        case.kernel.database, case.kernel.subject_id, case.manager.settings, clock=lambda: case.now
+    )
+    for _ in range(5):
+        control._commit_decision(
+            _Candidate("research", "none", None, "test", 0.5, 0.5, 0.0), 0.5, 0.0
+        )
+        control.record_result("research_waiting_reconciliation")
+    assert control.profiles()[0].confidence == 0.5
+    assert control._recent_failure_risk("research") == 0
+    assert case.manager._stagnant_strategy_candidate() is None
+    assert sum(case.manager._outcomes_since(case.now, "research_interval_seconds").values()) == 0
+    control.verify_integrity()
+
+
+def test_adjustable_strategy_uses_its_own_evidence(
+    case: helpers.ControlledSelfModificationTestCase,
+) -> None:
+    control = stagnation(case)
+    candidate = case.manager._stagnant_strategy_candidate()
+    assert candidate is not None and candidate[0] == "research_interval_seconds"
+    with case.kernel.database.connection() as db:
+        original = {
+            row[0]
+            for row in db.execute(
+                "SELECT event_id FROM events WHERE source='metacognitive_control'"
+            )
+        }
+    assert set(candidate[3]) == original
+    for _ in range(5):
+        control._commit_decision(_Candidate("wait", "none", None, "test", 0.5, 0.5, 0.0), 0.5, 0.0)
+        control.record_result("metacognitive_wait")
+    assert case.manager._stagnant_strategy_candidate() == candidate
 
 
 def rows(case: helpers.ControlledSelfModificationTestCase, table: str) -> list[dict[str, Any]]:

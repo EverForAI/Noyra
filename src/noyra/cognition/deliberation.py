@@ -31,6 +31,7 @@ from noyra.world.poll import SourcePollStore
 
 from ._integrity import durable_boundary, durable_json, durable_string_list
 from .deliberation_recovery import DeliberationRecovery
+from .result_kinds import committed_result
 from .settings import CognitionSettings
 from .types import ActionDeliberationProposal
 
@@ -202,13 +203,13 @@ class ActionDeliberation:
         if proposal.disposition == "wait":
             self._commit_wait(proposal, call_id)
             self._record_fatigue(call_id, "waited")
-            return "action_deliberation_waited"
+            return committed_result("action_deliberation_waited", call_id)
         try:
             goal, source = self._validate(proposal, context, budget_day, call_id)
         except ActionDeliberationValidationError as error:
             self._record_rejection(call_id, type(error).__name__)
             return "action_deliberation_rejected"
-        return await self._execute(proposal, call_id, goal, source)
+        return committed_result(await self._execute(proposal, call_id, goal, source), call_id)
 
     def latest(self) -> ActionDeliberationRecord | None:
         with self.database.connection() as connection:

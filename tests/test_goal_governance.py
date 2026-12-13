@@ -429,6 +429,25 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(context.goals), {g.goal_id for g in goals})
         self.assertTrue(context.event_ids)
 
+    async def test_same_instant_wait_does_not_borrow_previous_commit(self: Self) -> None:
+        from noyra.cognition.metacognition import _Candidate
+
+        worker = self.governance(
+            FakeProvider([ProviderResponse(content=self.proposal(), usage=ModelUsage(20, 3))])
+        )
+        await worker.run_due()
+        prior = worker.latest()
+        assert prior is not None
+        ctrl = MetacognitiveControl(
+            self.kernel.database, self.subject_id, worker.settings, clock=lambda: prior.created_at
+        )
+        decision = ctrl._commit_decision(
+            _Candidate("goal_review", "goal", self.goal.goal_id, "test", 0.5, 0.5, 0.0), 0.5, 0.0
+        )
+        outcome = ctrl._classify(decision, "goal_governance_waiting_reconciliation")
+        self.assertEqual(outcome[0], "cycle_result")
+        self.assertEqual(outcome[4], 0)
+
     async def test_daily_call_cap_and_budget_exhaustion_are_bounded(self: Self) -> None:
         invalid = FakeProvider(
             [

@@ -39,8 +39,6 @@ class PredictionStore:
         target = self._parse_time(proposal.target_at)
         target_text = target.astimezone(UTC).isoformat(timespec="milliseconds")
         now_text = self._clock()
-        if target <= self._parse_time(now_text):
-            raise ValueError("prediction target must be in the future")
         self._validate_rationale(rationale)
         with self.database.transaction() as connection:
             evidence = self._validate_evidence(connection, subject_id, evidence_observation_ids)
@@ -67,7 +65,26 @@ class PredictionStore:
                     raise WorldStateConflictError(
                         "prediction idempotency key identifies different content"
                     )
+                reviews = connection.execute(
+                    "SELECT * FROM prediction_reviews WHERE prediction_id=? "
+                    "AND resulting_status='open' LIMIT 2",
+                    (existing["prediction_id"],),
+                ).fetchall()
+                if len(reviews) != 1:
+                    raise IntegrityError("prediction creation review is missing or ambiguous")
+                original = reviews[0]
+                original_ids = self._review_evidence_ids(
+                    original["evidence_observation_ids_json"], str(original["review_id"])
+                )
+                if original["state_hash"] != self._review_hash(
+                    None, original_ids, original["rationale"], "open", None
+                ):
+                    raise IntegrityError("prediction creation review hash mismatch")
+                if original_ids != evidence:
+                    raise WorldStateConflictError("prediction key identifies different evidence")
                 return self._from_row(existing)
+            if target <= self._parse_time(now_text):
+                raise ValueError("prediction target must be in the future")
             prediction_id = new_id("pred")
             state_hash = self._state_hash(
                 proposal.statement,

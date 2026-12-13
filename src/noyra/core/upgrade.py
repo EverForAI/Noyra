@@ -326,7 +326,7 @@ class UpgradeManager:
                 requested_at = pending.get("requested_at")
                 if (
                     not isinstance(task_id, str)
-                    or not re.fullmatch(r"[a-f0-9]{32}", task_id)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}", task_id)
                     or not isinstance(target_sha, str)
                     or not _SHA.fullmatch(target_sha)
                     or not isinstance(requested_at, str)

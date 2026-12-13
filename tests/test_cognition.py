@@ -349,6 +349,55 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(queries), 1)
         self.assertEqual(len(queries[0]), MAX_RECALL_QUERY_CHARS)
 
+    def test_world_prompt_has_a_combined_size_bound_with_many_memory_blocks(self: Self) -> None:
+        from types import SimpleNamespace
+
+        cycle = self.cycle(FakeProvider([]))
+        cycle.bootstrap()
+        source = cycle.sources.active(self.subject_id)[0]
+        text = "Evidence body " + ("ç" * cycle.settings.max_observation_chars)
+        observation = ObservationRecord(
+            "observation-large-context",
+            self.subject_id,
+            source.source_id,
+            "event-large-context",
+            source.url,
+            "bounded context fixture",
+            text,
+            content_hash(text),
+            "text/html",
+            (),
+            self.clock_value,
+            "new",
+        )
+        blocks = [
+            SimpleNamespace(
+                block_id=f"block-{i}",
+                block_type="semantic",
+                label=f"block {i}",
+                content="memory " + "x" * 2000,
+                version=1,
+            )
+            for i in range(100)
+        ]
+        with patch.object(cycle.memory_blocks, "active", return_value=blocks):
+            _, message = cycle._messages(source, observation)
+        context_text = message.content.split("CONTEXT_JSON\n", 1)[1].split(
+            "\nBEGIN_UNTRUSTED_WORLD_DATA", 1
+        )[0]
+        context = json.loads(context_text)
+        data = json.loads(
+            message.content.split("BEGIN_UNTRUSTED_WORLD_DATA\n", 1)[1].split(
+                "\nEND_UNTRUSTED_WORLD_DATA", 1
+            )[0]
+        )
+        self.assertLessEqual(
+            len(context_text) + len(json.dumps(data, ensure_ascii=False, separators=(",", ":"))),
+            cycle.settings.max_observation_chars,
+        )
+        self.assertLessEqual(len(context["stateful_memory_blocks"]), 8)
+        self.assertEqual(context["observation"]["observation_id"], observation.observation_id)
+
     async def test_world_cognition_commits_causal_state_and_skips_unchanged_content(
         self: Self,
     ) -> None:

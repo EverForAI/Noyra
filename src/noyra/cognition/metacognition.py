@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -17,7 +17,7 @@ from ._integrity import durable_boundary, durable_float, durable_int
 from .attention import attention_batch
 from .epistemic import pending_epistemic_trigger
 from .governance import governance_blocked
-from .result_kinds import cycle_result_outcome
+from .result_kinds import QUALITY_SQL, current_receipt, cycle_result_kind, cycle_result_outcome
 from .settings import CognitionSettings
 
 CognitiveStrategy = Literal[
@@ -111,6 +111,12 @@ class MetacognitiveControl:
         if pending is not None and not self._quarantine_if_stale(pending):
             return pending
         candidates, resource_pressure = self._candidates()
+        candidates = [
+            replace(candidate, eligible=False)
+            if candidate.eligible and self._waiting_lane_cooldown(candidate)
+            else candidate
+            for candidate in candidates
+        ]
         selected = max(
             (candidate for candidate in candidates if candidate.eligible),
             key=lambda candidate: (
@@ -145,6 +151,9 @@ class MetacognitiveControl:
     def record_result(self, result: str) -> str:
         pending = self._pending_decision()
         if pending is None:
+            return result
+        decision_id, _ = current_receipt()
+        if decision_id is not None and decision_id != pending.decision_id:
             return result
         source_type, source_id, outcome, rationale, token_cost = self._classify(pending, result)
         self._commit_outcome(
@@ -587,9 +596,26 @@ class MetacognitiveControl:
             ]
         return candidates, resource_pressure
 
+    def _waiting_lane_cooldown(self, candidate: _Candidate) -> bool:
+        if candidate.strategy in {"wait", "sleep"}:
+            return False
+        with self.database.connection() as connection:
+            row = connection.execute(
+                "SELECT o.rationale_code,o.created_at FROM metacognitive_outcomes o "
+                "JOIN metacognitive_decisions d ON d.decision_id=o.decision_id "
+                "WHERE o.subject_id=? AND d.strategy=? AND d.target_type=? "
+                "AND d.target_id IS ? ORDER BY o.rowid DESC LIMIT 1",
+                (self.subject_id, candidate.strategy, candidate.target_type, candidate.target_id),
+            ).fetchone()
+        if row is None or cycle_result_kind(str(row["rationale_code"])) != "waiting":
+            return False
+        return (
+            self._parse_time(self.clock()) - self._parse_time(str(row["created_at"]))
+        ).total_seconds() < 300
+
     def _score(self, candidate: _Candidate, resource_pressure: float) -> float:
-        profile = self._profile(candidate.strategy)
-        learned = 0.5 if profile is None else profile.confidence
+        with self.database.connection() as connection:
+            learned = self._confidence(*self._quality_counts(connection, candidate.strategy))
         cost = {
             "think": 0.65,
             "research": 0.85,
@@ -611,15 +637,35 @@ class MetacognitiveControl:
     def _classify(
         self, decision: MetacognitiveDecisionRecord, result: str
     ) -> tuple[str, str, str, str, int]:
+        scoped, receipt = current_receipt()
+        call_id = (
+            receipt.call_id
+            if receipt and receipt.decision_id == decision.decision_id and receipt.result == result
+            else None
+        )
         with self.database.connection() as connection:
-            if decision.strategy == "think":
-                row = connection.execute(
-                    "SELECT thought_id, disposition, changed_state, created_at, model_call_id "
-                    "FROM thought_episodes WHERE subject_id = ? AND agenda_id = ? "
-                    "AND created_at >= ? "
-                    "ORDER BY created_at DESC, thought_id DESC LIMIT 1",
-                    (self.subject_id, decision.target_id, decision.created_at),
-                ).fetchone()
+            # Legacy direct callers may identify one exact agenda/disposition
+            # or trigger. Never guess a global latest row, even on a clock tie.
+            if (
+                decision.strategy == "think"
+                and result.startswith("intrinsic_thought_")
+                and cycle_result_kind(result) != "waiting"
+            ):
+                rows = connection.execute(
+                    "SELECT thought_id,disposition,changed_state,model_call_id "
+                    "FROM thought_episodes "
+                    "WHERE subject_id=? AND agenda_id=? AND disposition=? AND "
+                    "(model_call_id=? OR (? AND created_at>=?)) LIMIT 2",
+                    (
+                        self.subject_id,
+                        decision.target_id,
+                        result.removeprefix("intrinsic_thought_"),
+                        call_id,
+                        scoped is None,
+                        decision.created_at,
+                    ),
+                ).fetchall()
+                row = rows[0] if len(rows) == 1 else None
                 if row is not None:
                     changed = bool(row["changed_state"])
                     terminal = row["disposition"] in {"resolve", "abandon"}
@@ -636,9 +682,11 @@ class MetacognitiveControl:
                     )
             elif decision.strategy == "research":
                 row = connection.execute(
-                    "SELECT research_id, status, planner_call_id FROM research_search_runs "
-                    "WHERE subject_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
-                    (self.subject_id, decision.created_at),
+                    "SELECT research_id,status,planner_call_id FROM "
+                    "research_search_runs WHERE subject_id=? AND planner_call_id=? "
+                    "AND project_id IS NULL AND phase_id IS NULL AND (goal_id=? OR "
+                    "goal_id IS NULL)",
+                    (self.subject_id, call_id, decision.target_id),
                 ).fetchone()
                 if row is not None:
                     outcome = (
@@ -657,9 +705,10 @@ class MetacognitiveControl:
                     )
             elif decision.strategy == "action":
                 row = connection.execute(
-                    "SELECT deliberation_id, status, model_call_id FROM action_deliberation_runs "
-                    "WHERE subject_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
-                    (self.subject_id, decision.created_at),
+                    "SELECT deliberation_id,status,model_call_id FROM "
+                    "action_deliberation_runs WHERE subject_id=? AND model_call_id=? "
+                    "AND (goal_id=? OR goal_id IS NULL)",
+                    (self.subject_id, call_id, decision.target_id),
                 ).fetchone()
                 if row is not None:
                     outcome = (
@@ -678,9 +727,18 @@ class MetacognitiveControl:
                     )
             elif decision.strategy == "epistemic_review":
                 row = connection.execute(
-                    "SELECT review_id, status, model_call_id FROM epistemic_review_runs "
-                    "WHERE subject_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
-                    (self.subject_id, decision.created_at),
+                    "SELECT review_id,status,model_call_id FROM epistemic_review_runs "
+                    "WHERE subject_id=? AND trigger_observation_id=? AND "
+                    "(model_call_id=? OR (? AND created_at>=?)) AND "
+                    "'epistemic_review_'||status=?",
+                    (
+                        self.subject_id,
+                        decision.target_id,
+                        call_id,
+                        scoped is None,
+                        decision.created_at,
+                        result,
+                    ),
                 ).fetchone()
                 if row is not None:
                     outcome = (
@@ -699,9 +757,9 @@ class MetacognitiveControl:
                     )
             elif decision.strategy == "goal_review":
                 row = connection.execute(
-                    "SELECT governance_id, model_call_id FROM goal_governance_runs "
-                    "WHERE subject_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
-                    (self.subject_id, decision.created_at),
+                    "SELECT governance_id,model_call_id FROM goal_governance_runs "
+                    "WHERE subject_id=? AND model_call_id=?",
+                    (self.subject_id, call_id),
                 ).fetchone()
                 if row is not None:
                     return (
@@ -713,9 +771,10 @@ class MetacognitiveControl:
                     )
             elif decision.strategy == "social_review":
                 row = connection.execute(
-                    "SELECT social_id, disposition, model_call_id FROM relationship_social_runs "
-                    "WHERE subject_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
-                    (self.subject_id, decision.created_at),
+                    "SELECT social_id,disposition,model_call_id FROM "
+                    "relationship_social_runs WHERE subject_id=? AND model_call_id=? "
+                    "AND relationship_id=?",
+                    (self.subject_id, call_id, decision.target_id),
                 ).fetchone()
                 if row is not None:
                     outcome = (
@@ -806,6 +865,24 @@ class MetacognitiveControl:
                 is not None
             ):
                 return
+            if (
+                pending.source_type not in {"cycle_result", "metacognitive_decision"}
+                and connection.execute(
+                    "SELECT 1 FROM metacognitive_outcomes WHERE subject_id=? AND source_type=? "
+                    "AND source_id=? LIMIT 1",
+                    (self.subject_id, pending.source_type, pending.source_id),
+                ).fetchone()
+            ):
+                pending = _PendingOutcome(
+                    pending.decision_id,
+                    pending.strategy,
+                    "metacognitive_decision",
+                    pending.decision_id,
+                    "unknown",
+                    0,
+                    "duplicate_result_unattributed",
+                    pending.created_at,
+                )
             profile_row = connection.execute(
                 "SELECT * FROM cognitive_strategy_profiles WHERE subject_id = ? AND strategy = ?",
                 (self.subject_id, pending.strategy),
@@ -820,7 +897,11 @@ class MetacognitiveControl:
             failed = (0 if profile_row is None else int(profile_row["failed"])) + int(
                 pending.outcome == "failed"
             )
-            confidence = self._confidence(productive, stagnant, failed)
+            # Operational counters remain replayable; only evaluable samples
+            # contribute to quality, including on databases from older versions.
+            confidence = self._confidence(
+                *self._quality_counts(connection, pending.strategy, pending)
+            )
             profile_id = new_id("cstrategy") if profile_row is None else profile_row["profile_id"]
             revision = 1 if profile_row is None else int(profile_row["current_revision"]) + 1
             profile_hash = self._profile_hash(
@@ -975,11 +1056,30 @@ class MetacognitiveControl:
             ).fetchone()
         return None if row is None else self._profile_from_row(row)
 
+    def _quality_counts(
+        self, connection: Any, strategy: str, pending: _PendingOutcome | None = None
+    ) -> tuple[int, int, int]:
+        samples = []
+        if (
+            pending is not None
+            and pending.outcome != "unknown"
+            and cycle_result_kind(pending.rationale_code) != "waiting"
+        ):
+            samples.append(pending.outcome)
+        samples.extend(
+            str(row[0])
+            for row in connection.execute(
+                "SELECT outcome FROM metacognitive_outcomes WHERE subject_id=? AND strategy=? "
+                f"AND {QUALITY_SQL} ORDER BY rowid DESC LIMIT ?",
+                (self.subject_id, strategy, 64 - len(samples)),
+            )
+        )
+        return samples.count("productive"), samples.count("stagnant"), samples.count("failed")
+
     def _recent_failure_risk(self, strategy: str) -> float:
-        profile = self._profile(strategy)
-        if profile is None or profile.attempts == 0:
-            return 0.0
-        return min(1.0, (profile.failed + profile.stagnant * 0.5) / profile.attempts)
+        with self.database.connection() as connection:
+            productive, stagnant, failed = self._quality_counts(connection, strategy)
+        return (failed + stagnant * 0.5) / max(1, productive + stagnant + failed)
 
     def _goal_uncertainty(self) -> float:
         import json
@@ -1021,6 +1121,15 @@ class MetacognitiveControl:
 
     @staticmethod
     def _call_tokens(connection: Any, call_id: str) -> int:
+        # Known tokens for this logical call, not the entire workflow bill.
+        # Unknown reservations are not usage. Legacy calls may have no attempts.
+        attempts = connection.execute(
+            "SELECT SUM(input_tokens+output_tokens) FROM model_attempts "
+            "WHERE call_id=? AND status IN ('failed','succeeded')",
+            (call_id,),
+        ).fetchone()
+        if attempts[0] is not None:
+            return int(attempts[0])
         row = connection.execute(
             "SELECT response_json FROM model_calls WHERE call_id = ?", (call_id,)
         ).fetchone()

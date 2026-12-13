@@ -34,6 +34,7 @@ from .decision_evidence import (
     rejection_event_id,
     rejection_receipt,
 )
+from .result_kinds import committed_result
 from .settings import CognitionSettings
 from .types import GoalGovernanceDecisionProposal, GoalGovernanceProposal
 
@@ -148,15 +149,6 @@ class GoalGovernance:
             ):
                 return "goal_governance_waiting_reconciliation"
             recoverable = self._recoverable_calls(connection, purpose)
-            if (
-                recoverable
-                and connection.execute(
-                    "SELECT 1 FROM model_calls WHERE subject_id=? AND purpose=? "
-                    "AND status='prepared' LIMIT 1",
-                    (self.subject_id, purpose),
-                ).fetchone()
-            ):
-                return "goal_governance_waiting_reconciliation"
         capped = (
             self._calls_today(utc_now()[:10])
             >= self.settings.max_goal_governance_model_calls_per_day
@@ -197,18 +189,17 @@ class GoalGovernance:
             except (ProviderCallError, StructuredOutputError, ModelCallStateError):
                 return "goal_governance_model_failed"
             proposal, call_id = result.output, result.call_id
-            # Do not reinforce candidates omitted by trimming, admission waits,
-            # or a later recovery context that was never sent to the model.
-            if context.recalls:
-                self.memories._record_accesses(
-                    self.subject_id,
-                    context.recalls,
-                    context_type="goal_governance",
-                    context_id=call_id,
-                    query_hash=context.query_hash,
-                )
         else:
             proposal, call_id = recovered
+        if context.recalls:
+            self.memories._record_accesses(
+                self.subject_id,
+                context.recalls,
+                context_type="goal_governance",
+                context_id=call_id,
+                query_hash=context.query_hash,
+                record_once=True,
+            )
         try:
             self._validate(proposal, context)
             self._commit(proposal, call_id, context)
@@ -216,7 +207,7 @@ class GoalGovernance:
             self._record_rejection(call_id, type(error).__name__, error=error, context=context)
             return "goal_governance_rejected"
         self._record_success_fatigue(call_id)
-        return "goal_governance_committed"
+        return committed_result("goal_governance_committed", call_id)
 
     def latest(self) -> GoalGovernanceRecord | None:
         with self.database.connection() as connection:
@@ -472,6 +463,26 @@ class GoalGovernance:
             elif any(len(item["title"]) > 48 for item in context["goals"]):
                 for item in context["goals"]:
                     item["title"] = item["title"][:48]
+            elif any(
+                len(item.get("description", "")) > 120 or len(item.get("title", "")) > 64
+                for item in context["developed_values"]
+            ):
+                for item in context["developed_values"]:
+                    item["title"] = item["title"][:64]
+                    item["description"] = item["description"][:120]
+            elif any(item.get("description") for item in context["developed_values"]):
+                for item in context["developed_values"]:
+                    item["description"] = ""
+            elif any(
+                len(item.get("statement", "")) > 120 or len(item.get("title", "")) > 64
+                for item in context["mission_candidates"]
+            ):
+                for item in context["mission_candidates"]:
+                    item["title"] = item["title"][:64]
+                    item["statement"] = item["statement"][:120]
+            elif any(item.get("statement") for item in context["mission_candidates"]):
+                for item in context["mission_candidates"]:
+                    item["statement"] = ""
             elif context["current_focus"] and "intention_description" in context["current_focus"]:
                 context["current_focus"].pop("intention_description")
                 context["current_focus"].pop("intention_title")

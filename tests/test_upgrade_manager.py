@@ -134,6 +134,22 @@ class UpgradeManagerTestCase(unittest.TestCase):
         self.assertEqual(status["status"], "queued")
         self.assertEqual(status["target_sha"], self.latest_sha)
 
+    def test_queued_maintenance_id_matches_runner_without_changing_generated_ids(
+        self: Self,
+    ) -> None:
+        self.manager.check_version()
+        started = self.manager.start(reason="routine update", idempotency_key="request-1")
+        self.assertRegex(started["task_id"], r"^[a-f0-9]{32}$")
+        item = json.loads(self.request.read_text(encoding="utf-8"))
+        for identifier in ("maintenance-1", "X" * 64, "-invalid", "a/b", "X" * 65):
+            item["task_id"] = identifier
+            self.request.write_text(json.dumps(item), encoding="utf-8")
+            if identifier in ("maintenance-1", "X" * 64):
+                self.assertEqual(self.manager.status()["task_id"], identifier)
+            else:
+                with self.assertRaises(UpgradeError):
+                    self.manager.status()
+
     def test_target_must_be_from_a_recent_successful_check(self: Self) -> None:
         with self.assertRaises(UpgradeError) as error:
             self.manager.start(

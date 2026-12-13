@@ -42,6 +42,7 @@ from noyra.world.errors import UnsafeSourceError
 
 from ._integrity import durable_boundary, durable_int, durable_json, durable_string_list
 from .research_reading import ResearchReading
+from .result_kinds import committed_result
 from .settings import CognitionSettings
 
 
@@ -71,6 +72,15 @@ class ResearchContext:
     goals: dict[str, GoalRecord]
     providers: dict[str, SearchProviderRecord]
     event_ids: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ResearchAttempt:
+    """Return only this invocation's receipt, never a phase-wide latest row."""
+
+    result: str | None
+    record: AutonomousResearchRecord | None = None
+    uncertain: bool = False
 
 
 class AutonomousResearch:
@@ -130,17 +140,30 @@ class AutonomousResearch:
         self._project_binding = None
 
     async def run_due(self) -> str | None:
-        goals = self._active_goals()
+        return (await self._run_attempt(self._project_binding)).result
+
+    async def run_for_phase(self, project_id: str, phase_id: str) -> ResearchAttempt:
+        self.bind_project_phase(project_id, phase_id)
         binding = self._project_binding
+        self.clear_project_binding()
+        return await self._run_attempt(binding)
+
+    async def _run_attempt(self, binding: tuple[str, str, str] | None) -> ResearchAttempt:
+        goals = self._active_goals(binding)
         if not goals or (binding is None and not self._is_due()):
-            return None
+            return ResearchAttempt(None)
         binding_suffix = "" if binding is None else f":{binding[0]}:{binding[1]}"
         pending, uncertain = self._pending_planner(binding_suffix)
         if uncertain:
-            return "research_waiting_reconciliation"
+            return ResearchAttempt("research_waiting_reconciliation", uncertain=True)
         providers = self.providers.active(self.subject_id)
         context = self._context(goals, providers)
-        providers = [provider for provider in providers if provider.config_id in context.providers]
+        controls = list_search_provider_controls(self.database, self.subject_id)
+        providers = [
+            provider
+            for provider in providers
+            if provider.config_id in context.providers and controls.get(provider.config_id, True)
+        ]
         budget_day = self.clock()[:10]
         purpose = (
             pending
@@ -153,11 +176,11 @@ class AutonomousResearch:
             return await self._execute_plan(plan, planner_call_id, context, providers, binding)
         planner_key, resume_prepared = self._planner_key(purpose)
         if planner_key is None:
-            return "research_planner_wait"
+            return ResearchAttempt("research_planner_wait")
         if not resume_prepared and (
             self._calls_today(budget_day) >= self.settings.max_research_model_calls_per_day
         ):
-            return None
+            return ResearchAttempt(None)
         try:
             result = await self.gateway.complete_structured(
                 self.subject_id,
@@ -170,13 +193,15 @@ class AutonomousResearch:
             )
         except BudgetExhaustedError:
             self._budget_fatigue()
-            return "research_budget_exhausted"
+            return ResearchAttempt("research_budget_exhausted")
         except ModelCallConflictError:
             # A prepared old request may have a different context or resource.
             # Keep that identity for explicit recovery; never escape by rekeying.
-            return "research_planner_context_wait"
+            return ResearchAttempt("research_planner_context_wait", uncertain=True)
         except (ProviderCallError, StructuredOutputError, ModelCallStateError):
-            return "research_model_failed"
+            return ResearchAttempt(
+                "research_model_failed", uncertain=self._pending_planner(binding_suffix)[1]
+            )
         return await self._execute_plan(result.output, result.call_id, context, providers, binding)
 
     async def _execute_plan(
@@ -186,17 +211,17 @@ class AutonomousResearch:
         context: ResearchContext,
         providers: list[SearchProviderRecord],
         binding: tuple[str, str, str] | None = None,
-    ) -> str:
+    ) -> ResearchAttempt:
         try:
             goal = self._validate_plan(plan, context)
         except AutonomousResearchValidationError as error:
             self._record_rejection(planner_call_id, type(error).__name__)
-            return "research_rejected"
+            return ResearchAttempt("research_rejected")
         if binding is not None and goal is not None and goal.goal_id != binding[2]:
             self._record_rejection(planner_call_id, "project_goal_mismatch")
-            return "research_rejected"
+            return ResearchAttempt("research_rejected")
         if plan.disposition == "wait":
-            self._commit(
+            record = self._commit(
                 plan,
                 planner_call_id,
                 None,
@@ -208,7 +233,7 @@ class AutonomousResearch:
                 phase_id=None if binding is None else binding[1],
             )
             self._record_fatigue(planner_call_id, 0, "waited")
-            return "research_waited"
+            return ResearchAttempt(committed_result("research_waited", planner_call_id), record)
         assert goal is not None
         assert plan.query is not None
         assert plan.expected_information is not None
@@ -218,7 +243,7 @@ class AutonomousResearch:
         )
         plan = plan.model_copy(update={"method": current_method, "provider_config_id": provider_id})
         rounds: list[dict[str, Any]] = []
-        all_results: list[SearchResult] = []
+        all_results: list[tuple[SearchResult, str]] = []
         browser_fallback_used = False
         final_method: SearchMethod = current_method
         for round_number in range(1, self.settings.max_search_rounds_per_run + 1):
@@ -277,7 +302,7 @@ class AutonomousResearch:
                     "result_hash": content_hash([item.__dict__ for item in results]),
                 }
             )
-            all_results.extend(results)
+            all_results.extend((result, current_method) for result in results)
             final_method = current_method
             if (
                 search_status == "unknown"
@@ -292,7 +317,7 @@ class AutonomousResearch:
                 current_method,
                 providers,
             )
-        candidates = self._register_sources(all_results, final_method)
+        candidates = self._register_discoveries(all_results)
         sources = [
             self.sources.get(source_id, subject_id=self.subject_id) for source_id in candidates
         ]
@@ -328,7 +353,7 @@ class AutonomousResearch:
             status = "failed"
         else:
             status = "no_results" if not all_results else "rejected"
-        self._commit(
+        record = self._commit(
             plan,
             planner_call_id,
             goal.goal_id,
@@ -340,7 +365,16 @@ class AutonomousResearch:
             phase_id=None if binding is None else binding[1],
         )
         self._record_fatigue(planner_call_id, len(all_results), status)
-        return f"research_{status}"
+        return ResearchAttempt(
+            committed_result(f"research_{status}", planner_call_id),
+            record,
+            uncertain=any(
+                attempt["status"] == "unknown"
+                for item in rounds
+                for attempt in item["search_attempts"]
+            )
+            or any(item["status"] == "unknown" for item in attempts),
+        )
 
     def _routing_mode(self) -> str:
         mode, _ = get_search_routing_mode(self.database, self.subject_id)
@@ -448,12 +482,12 @@ class AutonomousResearch:
             ).fetchone()
         return self._from_row(row) if row is not None else None
 
-    def _active_goals(self) -> list[GoalRecord]:
+    def _active_goals(self, binding: tuple[str, str, str] | None = None) -> list[GoalRecord]:
+        binding = binding or self._project_binding
         return [
             goal
             for goal in self.goals.ranked(self.subject_id, statuses=("active",))
-            if goal.origin != "human_proposal"
-            and (self._project_binding is None or goal.goal_id == self._project_binding[2])
+            if goal.origin != "human_proposal" and (binding is None or goal.goal_id == binding[2])
         ][:8]
 
     def _context(
@@ -774,18 +808,26 @@ class AutonomousResearch:
         current: SearchMethod,
         providers: list[SearchProviderRecord],
     ) -> tuple[SearchMethod, str | None]:
-        if requested == current:
-            ordered: tuple[SearchMethod, ...] = ("api", "model", "browser")
-            alternatives = [method for method in ordered if method != current]
-            requested = alternatives[0]
-        if requested == "api":
-            return ("api", providers[0].config_id) if providers else ("model", None)
-        return requested, None
+        # Pick a different available route even if the suggested API has
+        # no active configuration. The last successful method is not a switch.
+        ordered: tuple[SearchMethod, ...] = (requested, "api", "model", "browser")
+        for method in ordered:
+            if method == current:
+                continue
+            if method == "api":
+                if providers:
+                    return method, providers[0].config_id
+            elif method in {"model", "browser"}:
+                return method, None
+        raise AutonomousResearchValidationError("no alternative search method")
 
     def _register_sources(self, results: list[SearchResult], method: str) -> list[str]:
+        return self._register_discoveries([(item, method) for item in results])
+
+    def _register_discoveries(self, discoveries: list[tuple[SearchResult, str]]) -> list[str]:
         accepted: list[str] = []
         seen: set[str] = set()
-        for result in results:
+        for result, method in discoveries:
             try:
                 url = canonical_public_url(result.url)
             except (ValueError, UnsafeSourceError):
@@ -900,7 +942,7 @@ class AutonomousResearch:
                     created_at,
                 ),
             )
-        record = self.latest()
+        record = self._record_for_planner_call(planner_call_id)
         if record is None:
             raise IntegrityError("research record is missing")
         return record

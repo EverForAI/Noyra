@@ -103,6 +103,14 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
     assert "=== CI shard 1: exit 0 ===" in result.stdout
     evidence = next((tmp_path / "evidence").glob("noyra-ci-*"))
     assert load_runner().verify_manifests(evidence, 2) == 4
+    for index in range(2):
+        progress = json.loads(
+            (evidence / f"shard-{index}.progress.json").read_text(encoding="utf-8")
+        )
+        assert progress["completed"] == progress["total"] == 2
+        assert progress["failed"] == int(fail and index == 0)
+        assert progress["active_since"] is None
+        assert "test_case_" not in json.dumps(progress)
     assert (evidence / ".coverage").is_file()
     assert "CI inventory verified: 4 tests assigned exactly once" in result.stdout
     if fail:

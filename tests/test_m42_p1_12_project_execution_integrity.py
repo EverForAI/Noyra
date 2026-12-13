@@ -45,6 +45,7 @@ from noyra.model import (
     ModelUsage,
     ProviderResponse,
 )
+from noyra.model.errors import ProviderCallError
 from noyra.research import BrowserSearchExecutor
 from noyra.world import (
     ObservationStore,
@@ -802,6 +803,52 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(execution.status, "executing")
         self.assertEqual(execution.error_code, "prediction_calibration_unavailable")
         self.assertEqual(execution.acceptance["evidence"]["status"], "pending_calibration")
+
+    async def test_research_phase_unknown_never_becomes_failure_or_resends(self: Self) -> None:
+        project, phase = await self.active_project("research_note", "research")
+        gateway = self.gateway([])
+        provider = FakeProvider(
+            [ProviderCallError("provider_outcome_unknown", retryable=False, outcome_unknown=True)]
+        )
+        gateway.provider = provider
+        research = AutonomousResearch(
+            self.kernel.database,
+            self.subject_id,
+            gateway,
+            self.settings(),
+            secret_dir=self.root / "search",
+        )
+        try:
+            executor = ProjectPhaseExecutor(self.kernel.database, self.subject_id, research)
+            result = await executor.run_research_phase(project, phase)
+            self.assertEqual(result.status, "unknown")
+            self.assertIsNone(result.research_id)
+            self.assertEqual(await executor.run_research_phase(project, phase), result)
+            self.assertEqual(len(provider.requests), 1)
+            self.assertEqual(executor.ledger.verify_integrity(), 1)
+        finally:
+            await research.aclose()
+
+    async def test_research_phase_wait_reuses_attempt_without_previous_result(self: Self) -> None:
+        project, phase = await self.active_project("research_note", "research")
+        gateway = self.gateway([])
+        research = AutonomousResearch(
+            self.kernel.database,
+            self.subject_id,
+            gateway,
+            self.settings(),
+            secret_dir=self.root / "search",
+        )
+        try:
+            executor = ProjectPhaseExecutor(self.kernel.database, self.subject_id, research)
+            with patch.object(research, "_calls_today", return_value=100000):
+                result = await executor.run_research_phase(project, phase)
+                self.assertEqual(result.status, "executing")
+                self.assertIsNone(result.research_id)
+                self.assertEqual(await executor.run_research_phase(project, phase), result)
+            self.assertEqual(executor.ledger.verify_integrity(), 1)
+        finally:
+            await research.aclose()
 
     async def test_research_phase_requires_actual_trial_evidence_and_obeys_action_budget(
         self: Self,

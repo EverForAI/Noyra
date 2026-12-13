@@ -236,6 +236,50 @@ class EpistemicReviewTestCase(unittest.IsolatedAsyncioTestCase):
             BeliefStore(self.kernel.database).get(belief.belief_id).current_revision, 1
         )
 
+    def test_trigger_remains_visible_in_full_window(self: Self) -> None:
+        ids = {self.observation(str(i)).observation_id for i in range(25)}
+        review = EpistemicReview(
+            self.kernel.database,
+            self.subject_id,
+            self.gateway({}),
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        context = review._context()
+        assert context is not None
+        self.assertEqual(context.trigger_observation_id, min(ids))
+        self.assertEqual(set(context.eligible_observations), {min(ids), *sorted(ids)[-23:]})
+        payload = json.loads(context.serialized)
+        self.assertEqual(len(payload["analyzed_observations"]), 24)
+        self.assertIn(min(ids), {r["observation_id"] for r in payload["analyzed_observations"]})
+
+    def test_elapsed_prediction_replay_requires_original_evidence(self: Self) -> None:
+        first, second = self.observation("first"), self.observation("second")
+        store = PredictionStore(self.kernel.database, clock=lambda: self.clock_value)
+        proposal = PredictionProposal(
+            statement="A due test prediction.",
+            probability=0.5,
+            target_at="2026-08-13T00:00:00+00:00",
+            resolution_criteria="Analyzed evidence settles it.",
+        )
+
+        def create(key: str, observation: ObservationRecord) -> str:
+            return store.create(
+                self.subject_id,
+                proposal,
+                evidence_observation_ids=(observation.observation_id,),
+                idempotency_key=key,
+            ).prediction_id
+
+        original = create("original", first)
+        self.clock_value = "2026-08-14T00:00:00.000+00:00"
+        self.assertEqual(create("original", first), original)
+        with self.assertRaises(WorldStateConflictError):
+            create("original", second)
+        with self.assertRaises(ValueError):
+            create("fresh", second)
+        self.assertEqual(len(store.reviews(original)), 1)
+
     def test_prediction_resolution_requires_analyzed_observation(self: Self) -> None:
         pending = self.observation("pending", analyzed=False)
         store = PredictionStore(self.kernel.database, clock=lambda: "2026-08-10T00:00:00.000+00:00")

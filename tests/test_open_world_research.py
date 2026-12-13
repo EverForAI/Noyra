@@ -724,6 +724,25 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(research.verify_integrity(), 1)
         self.assertIsNone(await research.run_due())
 
+    async def test_switch_without_api_must_not_repeat_model(self) -> None:
+        research, _ = self.researcher()
+        self.assertEqual(research._resolve_next_method("model", "model", []), ("browser", None))
+        self.assertEqual(research._resolve_next_method("api", "model", []), ("browser", None))
+        self.assertEqual(research._resolve_next_method("browser", "browser", []), ("model", None))
+
+    async def test_source_records_first_discovery_method(self) -> None:
+        research, _ = self.researcher()
+        one = SearchResult("one", "https://same.example/one", "candidate", 1)
+        two = SearchResult("two", "https://same.example/two", "candidate", 2)
+        with patch.object(
+            research.explorer, "candidate", wraps=research.explorer.candidate
+        ) as register:
+            sources = research._register_discoveries(
+                [(one, "model"), (two, "browser"), (one, "browser")]
+            )
+        self.assertEqual(len(sources), 2)
+        self.assertEqual([call.args[2] for call in register.call_args_list], ["model", "browser"])
+
     async def test_same_host_distinct_pages_are_not_lost_as_duplicate_sources(self) -> None:
         research, _ = self.researcher()
         sources = research._register_sources(

@@ -562,6 +562,30 @@ class MotivationDevelopment:
             if payload[largest]:
                 payload[largest].pop()
                 continue
+            values_payload = payload["existing_values"]
+            missions_payload = payload["existing_missions"]
+            if any(
+                len(item["title"]) > 64 or len(item["description"]) > 160 for item in values_payload
+            ):
+                for item in values_payload:
+                    item["title"] = item["title"][:64]
+                    item["description"] = item["description"][:160]
+                continue
+            if any(item["description"] for item in values_payload):
+                for item in values_payload:
+                    item["description"] = ""
+                continue
+            if any(
+                len(item["title"]) > 64 or len(item["statement"]) > 160 for item in missions_payload
+            ):
+                for item in missions_payload:
+                    item["title"] = item["title"][:64]
+                    item["statement"] = item["statement"][:160]
+                continue
+            if any(item["statement"] for item in missions_payload):
+                for item in missions_payload:
+                    item["statement"] = ""
+                continue
             raise MotivationDevelopmentValidationError("motivation context cannot fit its limit")
         return _MotivationContext(
             canonical_json(payload),

@@ -317,6 +317,19 @@ class MetacognitiveControlTestCase(unittest.TestCase):
         with self.assertRaises(IntegrityError):
             control.verify_integrity()
 
+    def test_reconciliation_wait_gets_bounded_lane_cooldown(self: Self) -> None:
+        from noyra.cognition.metacognition import _Candidate
+
+        control = self.control()
+        candidate = _Candidate("research", "goal", "goal-waiting", "test_wait", 0.8, 0.7, 0.0)
+        control._commit_decision(candidate, 0.8, 0.0)
+        control.record_result("research_waiting_reconciliation")
+        self.assertTrue(control._waiting_lane_cooldown(candidate))
+        profile = next(item for item in control.profiles() if item.strategy == "research")
+        self.assertEqual(profile.confidence, 0.5)
+        self.clock_value = "2026-08-13T12:05:01.000+00:00"
+        self.assertFalse(control._waiting_lane_cooldown(candidate))
+
     def test_high_fatigue_selects_sleep_without_model_call(self: Self) -> None:
         from noyra.sleep import FatigueInputs, FatigueTracker
 

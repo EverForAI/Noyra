@@ -44,6 +44,44 @@ def verify_manifests(folder: Path, count: int) -> int:
     return len(assigned)
 
 
+def read_progress(folder: Path, count: int) -> list[dict[str, int | bool | None]]:
+    """Read aggregate counters only; test IDs never enter progress output."""
+    now = time.time()
+    progress = []
+    for index in range(count):
+        try:
+            data = json.loads((folder / f"shard-{index}.progress.json").read_text(encoding="utf-8"))
+            if data.get("shard") != index or data.get("shards") != count:
+                raise ValueError("progress identity mismatch")
+            counts = {
+                key: data.get(key) for key in ("total", "completed", "passed", "failed", "skipped")
+            }
+            if any(type(value) is not int or value < 0 for value in counts.values()):
+                raise ValueError("invalid progress count")
+            if counts["completed"] > counts["total"]:
+                raise ValueError("completed tests exceed total")
+            if sum(counts[key] for key in ("passed", "failed", "skipped")) != counts["completed"]:
+                raise ValueError("inconsistent progress result counts")
+            active_since = data.get("active_since")
+            age = (
+                max(0, int(now - active_since)) if isinstance(active_since, (int, float)) else None
+            )
+            progress.append({**counts, "active": age is not None, "active_seconds": age})
+        except (OSError, ValueError, TypeError, KeyError):
+            progress.append(
+                {
+                    "total": 0,
+                    "completed": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "active": False,
+                    "active_seconds": None,
+                }
+            )
+    return progress
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, choices=(1, 2), default=2)
@@ -89,6 +127,10 @@ def main(argv: list[str] | None = None) -> int:
                         "-m",
                         "pytest",
                         "-p",
+                        "pytest_cov.plugin",
+                        "-p",
+                        "support.ci_shard",
+                        "-p",
                         "support.ci_shard",
                         f"--ci-shard-index={index}",
                         f"--ci-shard-count={args.workers}",
@@ -105,10 +147,14 @@ def main(argv: list[str] | None = None) -> int:
                     stderr=subprocess.STDOUT,
                 )
             )
+        started = time.monotonic()
         next_report = time.monotonic() + 60
         while any(process.poll() is None for process in processes):
             if time.monotonic() >= next_report:
-                print("CI shard status:", [p.poll() for p in processes], flush=True)
+                progress = read_progress(folder, args.workers)
+                elapsed = int(time.monotonic() - started)
+                summary = json.dumps(progress, separators=(",", ":"))
+                print(f"CI shard progress after {elapsed}s: {summary}", flush=True)
                 next_report = time.monotonic() + 60
             time.sleep(1)
         codes = [process.wait() for process in processes]

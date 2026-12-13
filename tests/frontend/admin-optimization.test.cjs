@@ -65,7 +65,7 @@ test("upgrade polling preserves the readiness outcome after refreshing version m
     upgradeCheckResult: { update_available: false }, request: async () => result,
     loadUpgradeCheck: async () => { nodes.get("#upgrade-status-label").textContent = "已是最新版本"; },
   });
-  vm.runInContext(functionsBetween("const upgradeActiveStatuses =", "async function loadUpgradeCheck("), sandbox);
+  vm.runInContext(functionsBetween("let upgradeTaskMismatchSince = null;", "async function loadUpgradeCheck("), sandbox);
   await sandbox.pollUpgradeStatus();
   assert.equal(nodes.get("#upgrade-status-label").textContent, "已安装，就绪未验证");
   assert.match(nodes.get("#upgrade-status").textContent, /请核实服务状态/);
@@ -131,7 +131,7 @@ test("reasoning choices distinguish candidates from endpoint-tested efforts", ()
 });
 
 function requestContext(extra = {}) {
-  const { sandbox, nodes } = context({ upgradeErrorLabels: {}, ...extra });
+  const { sandbox, nodes } = context({ upgradeErrorLabels: {}, AbortController, setTimeout, clearTimeout, ...extra });
   vm.runInContext(functionsBetween("const describeRequestError =", "function showSection("), sandbox);
   return { sandbox, nodes };
 }
@@ -1334,4 +1334,47 @@ test("identity label refresh preserves a dirty single-operator draft",async()=>{
   await sandbox.loadMigration();
   assert.equal(form.dataset.revision,"1");assert.equal(select.value,"self_attested");
   assert.equal(option.textContent,"独立账户复核");
+});
+
+
+test("admin reads time out during body transfer; writes get no read timeout", async () => {
+  let expire, cleared = 0, requests = 0;
+  const { sandbox } = requestContext({
+    setTimeout: callback => { expire = callback; return 1; }, clearTimeout: () => cleared++,
+    fetch: async (_, options) => {
+      requests++;
+      if (options.method === "POST") {
+        assert.equal(options.signal, undefined);
+        return {ok:true,json:async()=>({saved:true})};
+      }
+      return {ok:true,json:() => new Promise((_,reject)=>options.signal.addEventListener("abort",()=>reject(options.signal.reason)))};
+    },
+  });
+  const read = sandbox.request("/read");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(typeof expire, "function");
+  expire();
+  await assert.rejects(read, error=>error.code==="admin_read_timeout");
+  assert.equal(cleared,1);
+  assert.equal((await sandbox.request("/write",{method:"POST"})).saved,true);
+  assert.equal(requests,2);
+  assert.equal(cleared,1);
+});
+
+test("unrelated upgrade status stops automatic polling without releasing the original task", async () => {
+  let now=1, scheduled=0;
+  const {sandbox,nodes}=context({AbortController,Date:{now:()=>now},upgradeTaskId:"expected",upgradePollController:null,upgradePollTimer:null,upgradePollDelay:3000,
+    setTimeout:()=>++scheduled,clearTimeout:()=>{},request:async()=>({task_id:"other",status:"completed"})});
+  vm.runInContext(functionsBetween("let upgradeTaskMismatchSince = null;", "async function loadUpgradeCheck("),sandbox);
+  vm.runInContext('csrfToken="synthetic-session"; upgradeTaskId="expected";',sandbox);
+  await sandbox.pollUpgradeStatus();
+  assert.equal(scheduled,1);
+  sandbox.upgradePollTimer=null;
+  now+=700000;
+  await sandbox.pollUpgradeStatus();
+  assert.equal(scheduled,1);
+  assert.equal(sandbox.upgradeTaskId,"expected");  assert.equal(scheduled,1);
+  assert.equal(sandbox.upgradeTaskId,"expected");
+  assert.equal(nodes.get("#start-upgrade").disabled,true);
+  assert.match(nodes.get("#upgrade-status-label").textContent,/未知/);
 });

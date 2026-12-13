@@ -426,6 +426,7 @@ class ProjectExecutionLedger:
         artifact_hash: str | None = None,
         error_code: str | None = None,
         reason: str,
+        claim_research: ProjectExecutionRecord | None = None,
     ) -> ProjectExecutionRecord:
         allowed = {"prepared", "executing", "succeeded", "failed", "unknown", "blocked"}
         if status not in allowed:
@@ -440,6 +441,26 @@ class ProjectExecutionLedger:
             if row is None:
                 raise ProjectExecutionError("execution is unavailable")
             current = self._from_row(row)
+            if claim_research is not None:
+                # Compare under the writer lock, before clearing the wait receipt.
+                # Losing the claim must not dispatch a second planner.
+                if (
+                    current != claim_research
+                    or status != "executing"
+                    or current.workflow != "autonomous_research"
+                ):
+                    raise ResearchClaimChanged("research execution already advanced")
+                self._verify_execution_connection(connection, row)
+                if not connection.execute(
+                    "SELECT 1 FROM autonomous_project_phases ph JOIN autonomous_projects p "
+                    "ON p.project_id=ph.project_id AND p.current_phase_id=ph.phase_id "
+                    "WHERE p.subject_id=? AND p.project_id=? AND ph.phase_id=? "
+                    "AND ph.status='active' "
+                    "AND p.status IN ('planned','active') "
+                    "AND ?=p.project_id||':'||ph.phase_id||':'||ph.attempt_count",
+                    (self.subject_id, current.project_id, current.phase_id, current.execution_key),
+                ).fetchone():
+                    raise ProjectExecutionError("research phase generation has changed")
             if current.status in {"succeeded", "failed", "unknown", "blocked"}:
                 if current.status != status:
                     raise ProjectExecutionError("terminal execution cannot transition")
@@ -2630,6 +2651,26 @@ class _PrototypePublication:
             self.workspace.remove(self.project_id, relative_path)
 
 
+class ResearchClaimChanged(ProjectExecutionError):
+    """The phase was already claimed by a concurrent worker."""
+
+
+RESEARCH_WAIT_CODES = frozenset(
+    {"research_not_due", "research_waited", "research_planner_wait", "research_budget_exhausted"}
+)
+
+
+def research_wait_due(execution: ProjectExecutionRecord, interval: float) -> bool:
+    # Only an explicit no-outstanding-effects receipt allows automatic re-entry.
+    # Old executing rows and interrupted sends still require reconciliation.
+    if execution.status != "executing" or execution.error_code not in RESEARCH_WAIT_CODES:
+        return False
+    delay = interval if execution.error_code == "research_waited" else min(300.0, interval)
+    return datetime.fromisoformat(utc_now()) >= datetime.fromisoformat(
+        execution.updated_at
+    ) + timedelta(seconds=delay)
+
+
 class ProjectPhaseExecutor:
     """Dispatch one project phase to existing, authorized workflows."""
 
@@ -2699,15 +2740,24 @@ class ProjectPhaseExecutor:
         execution = self.ledger.get_or_prepare(project, phase, workflow="autonomous_research")
         if execution.status in {"succeeded", "failed", "unknown", "blocked"}:
             return execution
-        self.ledger.transition(
-            execution.execution_id, "executing", reason="research workflow started"
-        )
+        if execution.status == "executing" and not research_wait_due(
+            execution, self.research.settings.research_interval_seconds
+        ):
+            return execution
         try:
-            self.research.bind_project_phase(project.project_id, phase.phase_id)
-            result = await self.research.run_due()
+            self.ledger.transition(
+                execution.execution_id,
+                "executing",
+                reason="research workflow started",
+                claim_research=execution,
+                evidence={},
+            )
+        except ResearchClaimChanged:
+            return self.ledger.get(execution.execution_id)
+        try:
+            attempt = await self.research.run_for_phase(project.project_id, phase.phase_id)
             assert_current_lease()
         except (AutonomousResearchValidationError, PermissionError, ValueError) as error:
-            self.research.clear_project_binding()
             return self.ledger.transition(
                 execution.execution_id,
                 "blocked",
@@ -2721,16 +2771,42 @@ class ProjectPhaseExecutor:
                 error_code=type(error).__name__,
                 reason="research workflow ended before its outcome was known",
             )
-        finally:
-            self.research.clear_project_binding()
-        record = self._latest_bound_research(project.project_id, phase.phase_id)
-        if record is None:
+        result = attempt.result or "research_not_due"
+        if attempt.uncertain:
             return self.ledger.transition(
                 execution.execution_id,
-                "failed",
-                error_code=result or "research_not_committed",
-                reason="research workflow produced no durable project record",
+                "unknown",
+                error_code="research_waiting_reconciliation",
+                reason="research outcome requires reconciliation",
             )
+        if result in RESEARCH_WAIT_CODES:
+            return self.ledger.transition(
+                execution.execution_id,
+                "executing",
+                error_code=result,
+                evidence={
+                    "wait_result": result,
+                    "wait_research_id": None
+                    if attempt.record is None
+                    else attempt.record.research_id,
+                },
+                reason="research deferred without pending dispatch",
+            )
+        if attempt.record is None:
+            return self.ledger.transition(
+                execution.execution_id,
+                "failed" if result in {"research_model_failed", "research_rejected"} else "unknown",
+                error_code=result,
+                reason="research returned without acceptance evidence",
+            )
+        with self.database.connection() as connection:
+            record = connection.execute(
+                "SELECT * FROM research_search_runs WHERE subject_id=? AND project_id=? "
+                "AND phase_id=? AND research_id=?",
+                (self.subject_id, project.project_id, phase.phase_id, attempt.record.research_id),
+            ).fetchone()
+        if record is None:
+            raise IntegrityError("research receipt does not match the executing phase")
         success = (
             record["status"] == "accepted"
             and int(record["result_count"]) > 0
@@ -2791,14 +2867,6 @@ class ProjectPhaseExecutor:
             reason="durable research acceptance evaluated",
             error_code="research_acceptance_not_met",
         )
-
-    def _latest_bound_research(self, project_id: str, phase_id: str) -> Any | None:
-        with self.database.connection() as connection:
-            return connection.execute(
-                "SELECT * FROM research_search_runs WHERE subject_id = ? AND project_id = ? "
-                "AND phase_id = ? ORDER BY created_at DESC, research_id DESC LIMIT 1",
-                (self.subject_id, project_id, phase_id),
-            ).fetchone()
 
     def _prepare_adapter(
         self,
