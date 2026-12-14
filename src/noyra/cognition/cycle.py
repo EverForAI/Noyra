@@ -566,47 +566,62 @@ class CognitionCycle:
                     observation=pending,
                     source_trust=self._source_trust_at(source.source_id, call.created_at),
                     allowed_goal_ids=allowed_goal_ids,
-                    now=self.clock(),
+                    # A succeeded call is replayed after restarts. Anchor temporal
+                    # validation to its durable completion, not the retry clock.
+                    now=call.completed_at or call.created_at,
                 )
                 outcome = self._commit_proposal(pending, validated, call)
-        except (CognitionValidationError, CausalValidationError, MindStateConflictError) as error:
-            self._reject_observation(pending, call.call_id, type(error).__name__)
+                if genesis.status == "interpreting":
+                    genesis = self.genesis.transition(
+                        genesis.run_id,
+                        "forecasting",
+                        "appraisal and world claims committed",
+                    )
+                if genesis.status == "forecasting":
+                    genesis = self.genesis.transition(
+                        genesis.run_id,
+                        "goal_seeding",
+                        "forecast and affect-linked goals committed",
+                    )
+                # These effects are individually idempotent. Persist them before
+                # the observation/cycle completion markers so a restart can safely
+                # replay the tail of a partially committed cognition cycle.
+                self._record_commit_event(outcome)
+                self._record_success_fatigue(
+                    call.call_id,
+                    observation_id=pending.observation_id,
+                )
+                if genesis.status == "goal_seeding":
+                    cycle_number = genesis.completed_cycles + 1
+                    self.genesis.record_cycle(
+                        genesis.run_id,
+                        cycle_number,
+                        observation_ids=(pending.observation_id,),
+                        appraisal_ids=(outcome["appraisal_id"],),
+                        prediction_ids=tuple(outcome["prediction_ids"]),
+                        goal_ids=tuple(outcome["goal_ids"]),
+                        summary=validated.summary,
+                    )
+                self.observations.mark(
+                    pending.observation_id,
+                    "analyzed",
+                    reason="Supervisor-validated cognition committed",
+                    subject_id=self.subject_id,
+                )
+                if genesis.status == "goal_seeding":
+                    current = self.genesis.get(genesis.run_id)
+                    return self._finalize_genesis_cycle(current)
+                return "cognition_committed"
+        except MindStateConflictError:
+            # A replay conflict is not a new semantic rejection: prior partial
+            # writes may exist, so preserve the observation for reconciliation.
+            return "world_cognition_waiting_reconciliation"
+        except (CognitionValidationError, CausalValidationError) as error:
+            with self.kernel.admission.commit_scope(lease):
+                if self._has_partial_world_commit(pending.event_id, pending.observation_id):
+                    return "world_cognition_waiting_reconciliation"
+                self._reject_observation(pending, call.call_id, type(error).__name__)
             return "observation_rejected_by_supervisor"
-        if genesis.status == "interpreting":
-            genesis = self.genesis.transition(
-                genesis.run_id,
-                "forecasting",
-                "appraisal and world claims committed",
-            )
-        if genesis.status == "forecasting":
-            genesis = self.genesis.transition(
-                genesis.run_id,
-                "goal_seeding",
-                "forecast and affect-linked goals committed",
-            )
-        if genesis.status == "goal_seeding":
-            cycle_number = genesis.completed_cycles + 1
-            self.genesis.record_cycle(
-                genesis.run_id,
-                cycle_number,
-                observation_ids=(pending.observation_id,),
-                appraisal_ids=(outcome["appraisal_id"],),
-                prediction_ids=tuple(outcome["prediction_ids"]),
-                goal_ids=tuple(outcome["goal_ids"]),
-                summary=validated.summary,
-            )
-        self.observations.mark(
-            pending.observation_id,
-            "analyzed",
-            reason="Supervisor-validated cognition committed",
-            subject_id=self.subject_id,
-        )
-        self._record_commit_event(outcome)
-        self._record_success_fatigue(call.call_id)
-        if genesis.status == "goal_seeding":
-            current = self.genesis.get(genesis.run_id)
-            return self._finalize_genesis_cycle(current)
-        return "cognition_committed"
 
     async def _dispatch_workflow(
         self, name: str, *, embedding_capacity_blocked: bool = False
@@ -1383,6 +1398,7 @@ class CognitionCycle:
                     f"world-cognition-prediction:{observation.observation_id}:{index}:"
                     f"{content_hash(prediction.model_dump(mode='json'))[:16]}"
                 ),
+                validation_time=call.completed_at or call.created_at,
             )
             prediction_ids.append(prediction_record.prediction_id)
         payload = {
@@ -1395,6 +1411,15 @@ class CognitionCycle:
             "summary_hash": content_hash(proposal.summary),
         }
         return payload
+
+    def _has_partial_world_commit(self, event_id: str, observation_id: str) -> bool:
+        with self.kernel.database.connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM appraisals WHERE subject_id = ? AND event_id = ? "
+                "AND processing_key = ? LIMIT 1",
+                (self.subject_id, event_id, f"world-cognition:{observation_id}"),
+            ).fetchone()
+        return row is not None
 
     def _record_commit_event(self, payload: dict[str, Any]) -> None:
         payload_hash = content_hash(payload)
@@ -1430,12 +1455,21 @@ class CognitionCycle:
             reason=f"embedding resource outcome: {event.outcome}",
         )
 
-    def _record_success_fatigue(self, call_id: str) -> None:
+    def _record_success_fatigue(self, call_id: str, *, observation_id: str) -> None:
         call = self.gateway.ledger.get_call(call_id)
         limits = self._limits_for_pool(call.resource_pool)
+        with self.kernel.database.connection() as connection:
+            attempt = connection.execute(
+                "SELECT budget_day FROM model_attempts WHERE call_id = ? AND status = 'succeeded' "
+                "ORDER BY attempt_number DESC LIMIT 1",
+                (call_id,),
+            ).fetchone()
+        if attempt is None:
+            raise IntegrityError("successful cognition call has no successful model attempt")
         status = self.gateway.ledger.budget_status(
             self.subject_id,
             limits,
+            budget_day=str(attempt["budget_day"]),
             resource_pool=call.resource_pool,
         )
         response = call.response or {}
@@ -1450,7 +1484,8 @@ class CognitionCycle:
                 goal_conflict=0.0,
                 staleness=0.0,
             ),
-            reason="completed one bounded autonomous cognition cycle",
+            reason=f"completed world cognition for observation {observation_id}",
+            idempotency_key=f"world-cognition-success:{observation_id}:{call_id}",
         )
 
     def _assess_failure(self, reason: str, *, frustration: float) -> None:

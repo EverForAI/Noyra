@@ -48,10 +48,59 @@ class FatigueTracker:
             )
             return self._load_connection(connection, subject_id)
 
-    def assess(self, subject_id: str, inputs: FatigueInputs, *, reason: str) -> FatigueState:
+    def assess(
+        self,
+        subject_id: str,
+        inputs: FatigueInputs,
+        *,
+        reason: str,
+        idempotency_key: str | None = None,
+    ) -> FatigueState:
         if not reason.strip() or len(reason) > 10_000:
             raise ValueError("fatigue assessment reason is invalid")
+        if idempotency_key is not None and (
+            not idempotency_key.strip() or len(idempotency_key) > 256
+        ):
+            raise ValueError("fatigue assessment idempotency key is invalid")
+        transition_id = (
+            new_id("fat")
+            if idempotency_key is None
+            else "fat_"
+            + content_hash({"subject_id": subject_id, "idempotency_key": idempotency_key})[:32]
+        )
+        input_values = (
+            ("resource_pressure", inputs.resource_pressure),
+            ("cognitive_load", inputs.cognitive_load),
+            ("frustration", inputs.frustration),
+            ("goal_conflict", inputs.goal_conflict),
+            ("staleness", inputs.staleness),
+        )
         with self.database.transaction() as connection:
+            if idempotency_key is not None:
+                existing = connection.execute(
+                    "SELECT * FROM fatigue_transitions WHERE transition_id = ?",
+                    (transition_id,),
+                ).fetchone()
+                if existing is not None:
+                    if (
+                        existing["subject_id"] != subject_id
+                        or existing["reason"] != reason
+                        or any(float(existing[name]) != value for name, value in input_values)
+                    ):
+                        raise IntegrityError(
+                            "fatigue assessment idempotency key conflicts with prior input"
+                        )
+                    existing_inputs = FatigueInputs(
+                        **{name: float(existing[name]) for name, _ in input_values}
+                    )
+                    expected_state_hash = self._state_hash(
+                        float(existing["new_fatigue"]), existing["mode"], existing_inputs
+                    )
+                    if expected_state_hash != existing["state_hash"] or existing[
+                        "mode"
+                    ] != self.mode_for(float(existing["new_fatigue"])):
+                        raise IntegrityError("fatigue assessment idempotency receipt is corrupt")
+                    return self._load_connection(connection, subject_id)
             row = connection.execute(
                 "SELECT * FROM fatigue_states WHERE subject_id = ?", (subject_id,)
             ).fetchone()
@@ -96,7 +145,7 @@ class FatigueTracker:
                     staleness, reason, state_hash, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    new_id("fat"),
+                    transition_id,
                     subject_id,
                     old,
                     fatigue,
