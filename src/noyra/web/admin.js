@@ -799,6 +799,31 @@ function runtimeExplanation(observation) {
   return reasons[observation.loop?.reason_code] || reasons.insufficient_evidence;
 }
 
+function goalShadowRows(shadow) {
+  if (shadow?.status !== "ok" || shadow.scope !== "active_goal_shadow_v1" || !Array.isArray(shadow.goals)) {
+    return [["目标影子评估", "本次未取得可靠样本，不按零处理"]];
+  }
+  const truncated = shadow.goals_truncated || shadow.reviews_truncated || shadow.executions_truncated || shadow.goals.some(g => g?.truncated);
+  const rows = [["目标影子评估", `只读对照，不写回进度。最多展示 ${shadow.goal_limit} 个活跃目标，每个最多 ${shadow.window} 条评估；信念复核和成功执行各取主体最近 ${shadow.window} 条${truncated ? "（样本已截断）" : ""}。信念证据和阶段验收均不代表目标达成。`]];
+  if (!shadow.goals.length) rows.push(["活跃目标", "当前没有活跃目标"]);
+  for (const g of shadow.goals) {
+    if (!g || !Number.isFinite(g.legacy_progress)) {
+      rows.push(["目标对照", "样本不完整"]);
+      continue;
+    }
+    rows.push([`目标 ${g.reference} · 原进度 ${(g.legacy_progress * 100).toFixed(1)}%`,
+      `评估 ${g.evaluations} 次，原指标上升 ${g.legacy_increases} 次；探索 ${g.sources} 个信源，去重后 ${g.unique_content} 份内容（相同内容重复 ${g.duplicates} 次），候选研究 ${g.candidate_runs} 次。` +
+      `信念复核：仅支持 ${g.support_only}，仅反证 ${g.counter_only}，正反并存 ${g.mixed}，窗口内未关联 ${g.unlinked}。` +
+      `已验收项目阶段 ${g.accepted_phases} 个；目标本身未独立验收。`]);
+  }
+  const c = shadow.subject_calibration;
+  const score = c?.resolved > 0 && Number.isFinite(c.mean_brier) && Number.isFinite(c.mean_bias);
+  rows.push(["主体预测校准", score
+    ? `已结算 ${c.resolved} 条${c.truncated ? "（按目标时间截断）" : ""}；平均 Brier ${c.mean_brier.toFixed(4)}（越低越好）；平均预测概率减实际发生率 ${(c.mean_bias*100).toFixed(1)} 个百分点。不归因于单一目标。`
+    : c?.resolved === 0 ? "暂无已结算预测，不计为零误差" : "校准样本不可用"]);
+  return rows;
+}
+
 function renderRuntimeObservation(observation,state) {
   const resources=observation.resources || {}, sample=observation.model_sample;
   const explanation=runtimeExplanation(observation);
@@ -831,6 +856,7 @@ function renderRuntimeObservation(observation,state) {
     ["调用耗时 P50 / P95",sample ? `${latency(sample.call_elapsed_ms_p50)} / ${latency(sample.call_elapsed_ms_p95)}；含排队与重试，${sample.call_elapsed_samples} 个有效记录` : "未读取"],
     ["临时恢复保护",observation.autonomy_observation !== "ok" ? "未取得有效恢复观测，不按正常处理" : !recovery ? "未触发，按正常资源预算运行" : recovery.active ? `恢复中：近 24 小时保守预留 ${recovery.reserved_attempts_rolling_day} 次尝试；稳定恢复后自动退出，非供应商账单` : "稳定恢复条件已满足，已自动退出临时限额"],
     ["工作流服务",observation.autonomy_observation !== "ok" || !observation.workflow_schedule ? "未取得有效调度观测" : `调度轮次 ${observation.workflow_schedule.turn}；${observation.workflow_schedule.clock_status === "wall_clock_behind_history" ? "时钟落后于历史，历史时间与预算保持原口径" : "时钟无已记录回拨"}；${Object.entries(observation.workflow_schedule.workflows || {}).map(([name,row])=>`${name}：最近考虑 ${formatTimestamp(row.last_considered_at)} / 最近有效进展 ${formatTimestamp(row.last_progress_at)}；执行 ${row.did_execute === true ? "已确认" : "未确认"}；状态变化 ${row.state_changed === true ? "是" : row.state_changed === false ? "否" : "未知"}；新增证据 ${row.evidence_gain === true ? "是" : row.evidence_gain === false ? "否" : "未知"}；目标进度指标 ${row.goal_progress === true ? "有增长信号（非目标验收）" : row.goal_progress === false ? "无增长信号" : "未知"}；可用于学习 ${row.learning_eligible === true ? "是" : row.learning_eligible === false ? "否" : "未知"}${row.wait_reason ? `；等待原因 ${row.wait_reason}` : ""}；${row.reason}${row.next_due_at ? `；下次 ${formatTimestamp(row.next_due_at)}` : ""}`).join("；") || "暂无服务样本"}；被考虑本身不代表已执行；流程状态变化不等于获得证据或目标进展`],
+    ...goalShadowRows(observation.goal_shadow),
     ["恢复退出条件", recovery ? recoveryExit : "未触发临时恢复保护"],
     ["恢复健康核验", recovery?.last_health_evaluated_at ? `${formatTimestamp(recovery.last_health_evaluated_at)}；${recovery.clock_status === "wall_clock_behind_history" ? "墙钟落后，连续健康计时已重置；不重开预算" : "按保守预留与连续健康证据判断"}` : "未记录"],
     ["完整性状态", ({ok:"已检查范围正常",not_checked:"尚未检查",evidence_unavailable:"证据暂不可验证",corrupt:"发现完整性损坏",incomplete:"检查未完成",degraded:"需要处理"})[integrity?.status] || "状态未提供"],

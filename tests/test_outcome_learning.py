@@ -13,6 +13,7 @@ from noyra.capability import CapabilityGrant, CapabilityStore, ToolRunner
 from noyra.cognition import CognitionSettings, MetacognitiveControl
 from noyra.core import ActionLedger, EventStore, SubjectKernel
 from noyra.core.errors import IntegrityError
+from noyra.core.runtime_observation import RuntimeObserver
 from noyra.core.types import content_hash, utc_now
 from noyra.interaction import PublicProjection
 from noyra.learning import OutcomeEvaluator
@@ -94,6 +95,15 @@ class OutcomeLearningTestCase(unittest.IsolatedAsyncioTestCase):
             max_progress_delta=progress_delta,
         )
 
+    def shadow(self: Self) -> dict[str, object]:
+        path = self.kernel.database.path
+        sample = RuntimeObserver(path, path.parent, self.subject_id).snapshot(
+            cognition_enabled=True, interval_seconds=30
+        )["goal_shadow"]
+        self.assertEqual(sample["status"], "ok")
+        self.assertEqual(len(sample["goals"]), 1)
+        return dict(sample["goals"][0])
+
     def scheduler_sees_pending_outcome(self: Self) -> bool:
         control = MetacognitiveControl(
             self.kernel.database,
@@ -169,6 +179,13 @@ class OutcomeLearningTestCase(unittest.IsolatedAsyncioTestCase):
         profile = evaluator.profiles(self.goal.goal_id)[0]
         evaluation = evaluator.latest()
         assert evaluation is not None
+        shadow = self.shadow()
+        self.assertEqual(shadow["legacy_increases"], 1)
+        self.assertEqual(shadow["unique_content"], 1)
+        self.assertEqual(shadow["unlinked"], 1)
+        self.assertEqual(shadow["support_only"], 0)
+        self.assertEqual(shadow["accepted_phases"], 0)
+        self.assertEqual(shadow["goal_acceptance"], "not_assessed")
         self.assertEqual(goal.progress, 0.05)
         self.assertGreater(profile.confidence, 0.5)
         self.assertEqual(profile.last_outcome, "progress")
@@ -277,6 +294,11 @@ class OutcomeLearningTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.scheduler_sees_pending_outcome())
         self.assertEqual(GoalStore(self.kernel.database).get(self.goal.goal_id).progress, 0)
         profile = evaluator.profiles(self.goal.goal_id)[0]
+        shadow = self.shadow()
+        self.assertEqual(shadow["candidate_runs"], 1)
+        self.assertEqual(shadow["unique_content"], 0)
+        self.assertEqual(shadow["legacy_increases"], 0)
+        self.assertEqual(shadow["accepted_phases"], 0)
         self.assertEqual(profile.last_outcome, "informative")
         self.assertGreater(profile.confidence, 0.5)
 

@@ -193,6 +193,20 @@ class EpistemicReviewTestCase(unittest.IsolatedAsyncioTestCase):
         )
         resolved = PredictionStore(self.kernel.database).get(prediction.prediction_id)
         self.assertEqual(resolved.outcome, False)
+        from noyra.core.goal_shadow import _reviews
+        from noyra.core.runtime_observation import RuntimeObserver
+
+        path = self.kernel.database.path
+        shadow = RuntimeObserver(path, path.parent, self.subject_id).snapshot(
+            cognition_enabled=True, interval_seconds=30
+        )["goal_shadow"]
+        self.assertEqual(shadow["subject_calibration"]["resolved"], 1)
+        self.assertEqual(shadow["subject_calibration"]["mean_brier"], 0.49)
+        self.assertEqual(shadow["subject_calibration"]["mean_bias"], 0.7)
+        with self.kernel.database.read_transaction() as connection:
+            _, counters, truncated = _reviews(connection, self.subject_id, float("inf"))
+        self.assertFalse(truncated)
+        self.assertEqual(counters, {counter.observation_id})
         self.assertAlmostEqual(resolved.brier_score or 0, 0.49)
         latest = review.latest()
         assert latest is not None

@@ -1088,6 +1088,30 @@ test("workflow service metadata distinguishes consideration from activity and es
 });
 
 
+test("shadow panel distinguishes proxy movement, counterevidence and phase receipts", () => {
+  const {sandbox,nodes}=observationContext();
+  vm.runInContext(functionsBetween("function summaryRows(", "const integerFormatter"),sandbox);
+  const shadow={status:"ok",scope:"active_goal_shadow_v1",goal_limit:6,window:32,reviews_truncated:true,
+    goals:[{reference:"<img>",legacy_progress:0.15,evaluations:4,legacy_increases:3,
+      sources:3,unique_content:2,duplicates:1,candidate_runs:1,support_only:0,counter_only:1,
+      mixed:0,unlinked:1,accepted_phases:1}],
+    subject_calibration:{resolved:2,mean_brier:0.25,mean_bias:-0.2}};
+  const render = goal_shadow => {
+    sandbox.renderRuntimeObservation({database_observation:"ok",resources:{},cognition:{},goal_shadow},null);
+    return nodes.get("#cognition-summary").innerHTML;
+  };
+  const html=render(shadow);
+  for (const text of ["原进度 15.0%","仅反证 1","样本已截断","已验收项目阶段 1 个",
+    "目标本身未独立验收","平均 Brier 0.2500","-20.0 个百分点","&lt;img"]) assert.ok(html.includes(text),text);
+  assert.ok(!html.includes("<img>"));
+  const empty=render({...shadow,goals:[],subject_calibration:{resolved:0,mean_brier:null,mean_bias:null}});
+  assert.ok(empty.includes("当前没有活跃目标") && empty.includes("不计为零误差"));
+  for (const missing of [undefined,{status:"unavailable"}]) {
+    const unavailable=render(missing);
+    assert.ok(unavailable.includes("未取得可靠样本") && !unavailable.includes("平均 Brier"));
+  }
+});
+
 function walletAutomationContext(automation, rejected = false) {
   const { sandbox, nodes } = context({
     walletPolicyLoadVersion: 0, renderWalletPolicy() {},

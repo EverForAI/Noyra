@@ -146,10 +146,26 @@ async def test_new_terminal_result_is_reviewed_without_waiting_period(
     assert (
         await executor.run_phase(project, manager.phases(project.project_id)[0])
     ).status == "succeeded"
+    from noyra.core.runtime_observation import RuntimeObserver
+
+    observer = RuntimeObserver(
+        case.kernel.database.path, case.kernel.database.path.parent, case.subject_id
+    )
+    before = observer.snapshot(cognition_enabled=True, interval_seconds=30)["goal_shadow"]
+    assert before["status"] == "ok"
+    assert sum(g["accepted_phases"] for g in before["goals"]) == 0
     manager.gateway = case.gateway([review(case, manager, "complete_phase")])[0]
     assert await manager.run_due() == "autonomous_project_complete_phase"
     assert manager.get(project.project_id).progress == 0.5
     assert manager.phases(project.project_id)[0].status == "completed"
+    observer.invalidate()
+    after = observer.snapshot(cognition_enabled=True, interval_seconds=30)["goal_shadow"]
+    assert after["status"] == "ok"
+    assert sum(g["accepted_phases"] for g in after["goals"]) == 1
+    assert all(g["goal_acceptance"] == "not_assessed" for g in after["goals"])
+    assert [g["legacy_progress"] for g in after["goals"]] == [
+        g["legacy_progress"] for g in before["goals"]
+    ]
     manager.verify_integrity()
 
 
