@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
@@ -89,7 +90,7 @@ def test_admin_surface_assets_and_session_contract() -> None:
         assert marker in ADMIN_HTML
     assert '<link rel="stylesheet" href="/admin.css">' in ADMIN_HTML
     assert '<script src="/admin.js" defer></script>' in ADMIN_HTML
-    assert 'credentials: "same-origin"' in ADMIN_JS
+    assert re.search(r'credentials\s*:\s*"same-origin"', ADMIN_JS)
     assert 'headers["X-CSRF-Token"]' in ADMIN_JS
     assert "fetch(path" in ADMIN_JS
 
