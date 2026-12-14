@@ -690,7 +690,7 @@ def test_partial_history_cannot_credit_support_and_timeout_resumes(
     assert independent(c, h)["status"] == "counterevidence"
     assert h.links == 4
     h.advance(c, "two", float("inf"))
-    assert not h.definitions and not h.support and not h.counter
+    assert not h.definitions and not h.support and not h.counter and not h.first_citation
 
 
 def test_late_backdated_objection_cannot_use_earlier_reviews_for_recovery(
@@ -811,3 +811,186 @@ def test_backdated_action_linked_to_new_version_holds_judgment(
     review(c, ["obs3", "obs4"], [], day=6)
     review(c, [], ["obs2"], day=7)
     assert independent(c)["status"] == "incomplete_evaluations"
+
+
+# Only the ordered receipts are input to the observer. The opaque case IDs and
+# the expected decisions are test-side only. Every trace has the same number
+# of successful reads, numerical increases and recorded final progress.
+@pytest.mark.parametrize(
+    ("case", "expected", "objections", "unresolved"),
+    [
+        ("a17", "needs_second_source", 0, 0),
+        ("b22", "needs_review", 0, 0),
+        ("c34", "counterevidence", 1, 1),
+        ("d09", "corroborated_again", 1, 0),
+        ("e51", "corroborated", 0, 0),
+        ("f08", "counterevidence", 1, 1),
+        ("g72", "needs_second_source", 0, 0),
+    ],
+)
+def test_blinded_progress_contrasts(
+    standalone: sqlite3.Connection, case: str, expected: str, objections: int, unresolved: int
+) -> None:
+    c = standalone
+    for i, day in enumerate((1, 3, 4)):
+        bind(c, i, day)
+    if case == "a17":
+        c.execute("UPDATE observations SET content_hash=?", (content_hash("reprint"),))
+    if case == "b22":
+        review(c, ["not-bound"], [], day=5)
+    elif case == "g72":
+        review(c, ["obs1"], [], day=5)
+        review(c, ["obs2"], [], day=5, belief="another")
+    else:
+        if case == "d09":
+            review(c, [], ["obs0"], day=2)
+        review(c, ["obs1", "obs2"], [], day=5)
+        if case == "c34":
+            review(c, [], ["obs0"], day=6)
+        if case == "f08":
+            # The late objection is backdated; re-reviewing the same two
+            # documents must not be mistaken for two new documents.
+            review(c, [], ["obs0"], day=2)
+            review(c, ["obs1", "obs2"], [], day=7)
+    c.execute("PRAGMA query_only=ON")
+    before = c.total_changes
+    h = ReviewHistory()
+    sample = goal_shadow(c, "one", deadline=float("inf"), history=h)
+    (goal,) = sample["goals"]
+    assert goal["legacy_progress"] == 0.35 and goal["legacy_increases"] == 3
+    assert goal["goal_acceptance"] == "not_assessed" and goal["accepted_phases"] == 0
+    rule = goal["independent"]
+    assert (rule["status"], rule["objections"], rule["unresolved"]) == (
+        expected,
+        objections,
+        unresolved,
+    )
+    assert independent(c, h) == independent(c) == rule
+    assert c.total_changes == before
+
+
+def test_goal_replay_shares_a_physical_page_without_cross_credit(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    bind(c, 0, 1)
+    bind(c, 1, 1)
+    review(c, ["obs0", "obs1"], [])
+    for index in range(GOALS - 1):
+        name = f"goal-{index}"
+        c.execute(
+            "INSERT INTO goals SELECT subject_id,?,progress,status,1,state_hash,title,description "
+            "FROM goals WHERE goal_id='private-goal'",
+            (name,),
+        )
+        c.execute(
+            "INSERT INTO goal_revisions SELECT ?,revision_number,title,description,status,"
+            "priority,commitment,progress,emotional_pressure,state_hash,created_at,"
+            "causal_source_ids_json FROM goal_revisions WHERE revision_number=1 "
+            "AND goal_id='private-goal'",
+            (name,),
+        )
+    c.execute("CREATE INDEX goal_time ON outcome_evaluations(subject_id,goal_id,created_at DESC)")
+    c.executemany(
+        "INSERT INTO outcome_evaluations(subject_id,goal_id,outcome,source_id) "
+        "VALUES ('two','private-goal','progress',?)",
+        ((i,) for i in range(16 * LIMIT)),
+    )
+    for i in range(PAGE * 8):
+        review(c, [f"other-{i}"], [])
+    review(c, [], ["obs0"], day=4)
+    h = ReviewHistory()
+    c.execute("PRAGMA query_only=ON")
+    queries: list[str] = []
+    c.set_trace_callback(queries.append)
+    for i in range(17):
+        queries.clear()
+        sample = goal_shadow(c, "one", deadline=float("inf"), history=h)
+        states = [g["independent"]["status"] for g in sample["goals"]]
+        assert states == (
+            ["replaying"] * GOALS
+            if i < 16
+            else ["needs_evidence"] * (GOALS - 1) + ["counterevidence"]
+        )
+        assert sum("e.rowid>" in q for q in queries) == 1
+    assert h.links == PAGE * 8 + 3
+    assert sum(len(d.evaluations) for d in h.definitions.values()) == 2
+    c.set_trace_callback(None)
+    c.execute("PRAGMA query_only=OFF")
+    revision(c, 4, title="different outcome", day=5)
+    # Only the changed goal replays from the start; the others stay current.
+    states = [
+        g["independent"]["status"]
+        for g in goal_shadow(c, "one", deadline=float("inf"), history=h)["goals"]
+    ]
+    assert states == ["needs_evidence"] * (GOALS - 1) + ["replaying"]
+    for _ in range(16):
+        sample = goal_shadow(c, "one", deadline=float("inf"), history=h)
+    assert sample["goals"][-1]["independent"]["excluded"] == 2
+
+
+def test_citation_history_survives_reprints_and_new_objections(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    h = ReviewHistory()
+    for i, day in enumerate((1, 4, 5, 6, 7)):
+        bind(c, i, day)
+    review(c, ["obs1"], [], day=5, belief="other")
+    review(c, [], ["obs0"], day=2)
+    c.execute(
+        "UPDATE observations SET content_hash=? WHERE observation_id='obs2'",
+        (content_hash("material1"),),
+    )
+    review(c, ["obs2", "obs3"], [], day=8)
+    assert independent(c, h)["status"] == "counterevidence"
+    review(c, ["obs4"], [], day=9)
+    assert independent(c, h)["status"] == "corroborated_again"
+    review(c, [], ["obs0"], day=3)
+    review(c, ["obs3", "obs4"], [], day=10)
+    assert independent(c, h)["status"] == "counterevidence"
+    assert independent(c, h) == independent(c)
+
+
+def test_evaluation_page_timeout_resumes_without_double_credit(
+    standalone: sqlite3.Connection,
+) -> None:
+    from noyra.core.goal_contract import evaluate_goal
+
+    c = standalone
+    h = ReviewHistory()
+    assert independent(c, h)["status"] == "needs_evidence"
+    bind(c, 0, 1)
+    bind(c, 1, 1)
+    review(c, ["obs0", "obs1"], [])
+    h.advance(c, "one", float("inf"))
+    # Anchor and two new revisions, then stop between the two progress rows.
+    with (
+        patch("noyra.core.goal_contract.time.monotonic", side_effect=[1, 1, 1, 1, 3]),
+        pytest.raises(TimeoutError),
+    ):
+        evaluate_goal(c, "one", "private-goal", h, 2, {})
+    assert len(h.definitions["private-goal"].evaluations) == 1
+    assert independent(c, h) == independent(c)
+    assert independent(c, h)["observations"] == 2
+
+
+def test_capacity_failure_does_not_partially_apply_or_forget_an_objection(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    for i in range(3):
+        bind(c, i, 1)
+    review(c, ["obs0", "obs1"], [])
+    h = ReviewHistory()
+    assert independent(c, h)["status"] == "corroborated"
+    review(c, ["new"], ["obs2"], day=3)
+    with (
+        patch("noyra.core.goal_evidence.MAX_LINKS", 3),
+        pytest.raises(ValueError, match="capacity"),
+    ):
+        independent(c, h)
+    assert not h.complete and h.cursor == 1 and h.links == 2
+    assert set(h.first_citation) == {"obs0", "obs1"}
+    assert independent(c, h)["status"] == "counterevidence"
+    assert h.links == 4 and independent(c, h) == independent(c)

@@ -132,8 +132,47 @@ def _independent(items: set[tuple[str, str]]) -> bool:
     return len({source for source, _ in items}) >= 2 and len({digest for _, digest in items}) >= 2
 
 
+@dataclass
+class EvaluationPage:
+    end: int
+    more: bool
+    by_goal: dict[str, list[sqlite3.Row]] = field(default_factory=dict)
+
+
+def _page(c: sqlite3.Connection, subject: str, cursor: int) -> EvaluationPage:
+    # Only shared by goals on the same cursor in this read transaction.
+    # Include physical gaps in the high water mark, but do not materialize
+    # another subject's identifiers or load the body of any observation.
+    rows = c.execute(
+        """SELECT e.rowid AS seq,
+               CASE WHEN e.subject_id=? AND e.outcome='progress' THEN e.goal_id END AS owner,
+               CASE WHEN e.subject_id=? THEN e.evidence_event_id END AS evidence_event_id,
+               o.event_id, d.created_at
+        FROM outcome_evaluations e NOT INDEXED
+        LEFT JOIN action_deliberation_runs d ON e.subject_id=?
+           AND e.outcome='progress' AND e.source_type='action' AND e.source_id=d.deliberation_id
+           AND e.subject_id=d.subject_id AND e.goal_id=d.goal_id AND d.status='succeeded'
+           AND e.observation_id=d.observation_id
+        LEFT JOIN observations o ON o.observation_id=d.observation_id AND o.subject_id=d.subject_id
+           AND o.source_id=d.source_id
+        WHERE e.rowid>? ORDER BY e.rowid LIMIT ?""",
+        (subject, subject, subject, cursor, LIMIT + 1),
+    ).fetchall()
+    page = EvaluationPage(cursor, len(rows) > LIMIT)
+    for item in rows[:LIMIT]:
+        page.end = item["seq"]
+        if item["owner"] is not None:
+            page.by_goal.setdefault(item["owner"], []).append(item)
+    return page
+
+
 def evaluate_goal(
-    c: sqlite3.Connection, subject: str, goal: str, history: ReviewHistory, deadline: float
+    c: sqlite3.Connection,
+    subject: str,
+    goal: str,
+    history: ReviewHistory,
+    deadline: float,
+    pages: dict[int, EvaluationPage],
 ) -> tuple[dict[str, Any], datetime | None]:
     definition = _definition(c, subject, goal, deadline, history)
     if definition is None:
@@ -152,44 +191,29 @@ def evaluate_goal(
     if definition.incomplete:
         result["status"] = "incomplete_evaluations"
         return result, boundary
-    page = c.execute(
-        """SELECT e.rowid AS seq,
-               e.subject_id=? AND e.goal_id=? AND e.outcome='progress' AS relevant,
-               e.evidence_event_id, o.event_id, d.created_at
-        FROM outcome_evaluations e NOT INDEXED
-        LEFT JOIN action_deliberation_runs d ON e.subject_id=? AND e.goal_id=?
-           AND e.outcome='progress' AND e.source_type='action' AND e.source_id=d.deliberation_id
-           AND e.subject_id=d.subject_id AND e.goal_id=d.goal_id AND d.status='succeeded'
-           AND e.observation_id=d.observation_id
-        LEFT JOIN observations o ON o.observation_id=d.observation_id AND o.subject_id=d.subject_id
-           AND o.source_id=d.source_id
-        WHERE e.rowid>? ORDER BY e.rowid LIMIT ?""",
-        (subject, goal, subject, goal, definition.evaluation_cursor, LIMIT + 1),
-    ).fetchall()
-    for item in page[:LIMIT]:
+    cursor = definition.evaluation_cursor
+    if cursor not in pages:
+        pages[cursor] = _page(c, subject, cursor)
+    page = pages[cursor]
+    for item in page.by_goal.get(goal, []):
         if time.monotonic() >= deadline:
             raise TimeoutError
-        if item["relevant"]:
-            created = instant(item["created_at"])
-            paired = (item["event_id"], item["evidence_event_id"]) in definition.pairs
-            if boundary and created <= boundary and not paired:
-                definition.excluded += 1
-            elif (
-                not paired
-                or (boundary and created <= boundary)
-                or len(definition.evaluations) >= LIMIT
-            ):
-                # A current pair with an earlier timestamp may be a clock
-                # rollback or an action started before a change of terms.
-                # Never silently discard a possible objection in either case.
-                definition.incomplete = True
-            else:
-                definition.evaluations.append(item["seq"])
-        definition.evaluation_cursor = item["seq"]
-        if definition.incomplete:
+        created = instant(item["created_at"])
+        paired = (item["event_id"], item["evidence_event_id"]) in definition.pairs
+        if boundary and created <= boundary and not paired:
+            definition.excluded += 1
+        elif (
+            not paired or (boundary and created <= boundary) or len(definition.evaluations) >= LIMIT
+        ):
+            # Never discard a possible objection on clock rollback or overflow.
+            definition.incomplete = True
             result["status"] = "incomplete_evaluations"
             return result, boundary
-    if len(page) > LIMIT or not history.complete:
+        else:
+            definition.evaluations.append(item["seq"])
+        definition.evaluation_cursor = item["seq"]
+    definition.evaluation_cursor = page.end
+    if page.more or not history.complete:
         return result, boundary
     # Recheck the current status of every credited observation, not its body.
     slots = ",".join("?" for _ in definition.evaluations) or "NULL"
@@ -247,8 +271,12 @@ def evaluate_goal(
     disputed = {digest for oid, _, _, digest in candidates if oid in history.counter}
     # Republishing a pre-objection document is not fresh corroboration.
     first_seen: dict[str, datetime] = {}
-    for _, created, _, digest in candidates:
+    cited: dict[str, int] = {}
+    for oid, created, _, digest in candidates:
         first_seen[digest] = min(created, first_seen.get(digest, created))
+        sequence = history.first_citation.get(oid)
+        if sequence is not None:
+            cited[digest] = min(sequence, cited.get(digest, sequence))
     by_belief: dict[str, set[tuple[str, str]]] = {}
     for oid, created, source, digest in candidates:
         if digest in disputed:
@@ -257,7 +285,7 @@ def evaluate_goal(
             objection = objections.get(belief)
             if support.at < created or (
                 objection
-                and (support.sequence <= objection.sequence or first_seen[digest] <= objection.at)
+                and (cited[digest] <= objection.sequence or first_seen[digest] <= objection.at)
             ):
                 continue
             by_belief.setdefault(belief, set()).add((source, digest))

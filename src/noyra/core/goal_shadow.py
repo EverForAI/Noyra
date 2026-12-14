@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Set
 from typing import Any
 
-from .goal_contract import evaluate_goal
+from .goal_contract import EvaluationPage, evaluate_goal
 from .goal_evidence import ReviewHistory
 from .goal_milestones import PhaseReceipt, assess_contract
 from .types import canonical_json, content_hash, strict_finite_float, strict_json_loads
@@ -181,8 +182,8 @@ def _goal(
     c: sqlite3.Connection,
     subject: str,
     goal: sqlite3.Row,
-    support: set[str],
-    counter: set[str],
+    support: Set[str],
+    counter: Set[str],
     milestones: int,
 ) -> dict[str, Any]:
     rows = c.execute(
@@ -278,20 +279,23 @@ def goal_shadow(
         history.advance(c, subject, deadline)
         active = {g["goal_id"] for g in selected}
         history.definitions = {g: d for g, d in history.definitions.items() if g in active}
-        support = set(history.support) if history.complete else set()
-        counter = set(history.counter)
+        # The observer holds the lock for this snapshot. Use key views so
+        # idle reads never copy the entire accumulated evidence index.
+        support: Set[str] = history.support.keys() if history.complete else frozenset()
+        counter = history.counter.keys()
         sample["reviews_truncated"] = not history.complete
         sample["review_history"] = "complete" if history.complete else "replaying"
         milestones, sample["executions_truncated"] = _milestones(
             c, subject, {g["goal_id"] for g in selected}, deadline
         )
+        pages: dict[int, EvaluationPage] = {}
         for goal in selected:
             _checkpoint(deadline)
             receipts = milestones[goal["goal_id"]]
             result = _goal(c, subject, goal, support, counter, len(receipts))
             try:
                 independent, boundary = evaluate_goal(
-                    c, subject, goal["goal_id"], history, deadline
+                    c, subject, goal["goal_id"], history, deadline, pages
                 )
                 result["independent"] = independent
                 if independent["status"] == "unknown_version":

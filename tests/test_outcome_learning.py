@@ -343,6 +343,12 @@ class OutcomeLearningTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(GoalStore(self.kernel.database).get(self.goal.goal_id).progress, 0)
         profile = evaluator.profiles(self.goal.goal_id)[0]
         shadow = self.shadow()
+        rule = shadow["independent"]
+        assert isinstance(rule, dict)
+        self.assertEqual(rule["status"], "needs_evidence")
+        self.assertEqual(shadow["goal_acceptance"], "not_assessed")
+        self.assertEqual(evaluator.profiles(self.goal.goal_id)[0], profile)
+        self.assertFalse(self.scheduler_sees_pending_outcome())
         self.assertEqual(shadow["candidate_runs"], 1)
         self.assertEqual(shadow["unique_content"], 0)
         self.assertEqual(shadow["legacy_increases"], 0)

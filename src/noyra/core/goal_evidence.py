@@ -68,6 +68,9 @@ class ReviewHistory:
     # objection. A separate rule can recognize fresh independent corroboration.
     support: dict[str, dict[str, Receipt]] = field(default_factory=dict)
     counter: dict[str, dict[str, Receipt]] = field(default_factory=dict)
+    # First citation in any committed review, even for a different belief.
+    # Later reviews cannot turn already-known material into fresh evidence.
+    first_citation: dict[str, int] = field(default_factory=dict)
     definitions: dict[str, Definition] = field(default_factory=dict)
     cursor: int = 0
     links: int = 0
@@ -144,6 +147,7 @@ class ReviewHistory:
         self.definitions.clear()
         self.support.clear()
         self.counter.clear()
+        self.first_citation.clear()
         self._owned = self.cursor = self.links = 0
         self._anchor = None
         self.complete = False
@@ -177,6 +181,7 @@ class ReviewHistory:
             raise ValueError("review reference capacity reached")
         self.links += new_links
         for target, oid, belief in pending:
+            self.first_citation.setdefault(oid, row["seq"])
             by_belief = target.setdefault(oid, {})
             # A backdated objection must also supersede earlier support in
             # commit order. Keep both high water marks for objections only.

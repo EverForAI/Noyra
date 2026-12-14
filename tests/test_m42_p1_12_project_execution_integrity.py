@@ -35,6 +35,7 @@ from noyra.cognition.execution import (
 )
 from noyra.core import Database, EventStore, IdentityStore, SubjectKernel
 from noyra.core.errors import IntegrityError
+from noyra.core.runtime_observation import RuntimeObserver
 from noyra.core.types import canonical_json, content_hash
 from noyra.mind import GoalCandidate, GoalStore
 from noyra.model import (
@@ -708,6 +709,45 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
         validator = software.acceptance["validator"]
         self.assertIn("prototype_build", validator["checks"])
         self.assertIn("prototype_tests", validator["checks"])
+        # A genuine execution is not yet a reviewed delivery. Exercise both
+        # sides of the phase transition through the production observer.
+        observer = RuntimeObserver(self.database_path, self.root, self.subject_id)
+        before = observer.snapshot(cognition_enabled=True, interval_seconds=30)["goal_shadow"]
+        self.assertEqual(before["goals"][0]["accepted_phases"], 0)
+        manager = AutonomousProjectManager(
+            self.kernel.database,
+            self.subject_id,
+            self.gateway(
+                [
+                    {
+                        "project_id": project.project_id,
+                        "phase_id": phase.phase_id,
+                        "disposition": "complete_phase",
+                        "summary": "The prototype passed its tests.",
+                        "reason": "Execution and receipt are available for review.",
+                        "evidence_event_ids": [self.event.event_id],
+                        "revised_budget": None,
+                        "help_title": None,
+                        "help_description": None,
+                        "help_public_summary": None,
+                    }
+                ]
+            ),
+            self.settings(),
+            clock=lambda: "2026-08-17T03:00:00.000+00:00",
+        )
+        self.assertEqual(await manager.run_due(), "autonomous_project_complete_phase")
+        original = GoalStore(self.kernel.database).get(self.goal.goal_id)
+        observer.invalidate()
+        after = observer.snapshot(cognition_enabled=True, interval_seconds=30)["goal_shadow"]
+        goal = after["goals"][0]
+        milestone = goal["contract"]["milestones"][0]
+        self.assertEqual((milestone["kind"], milestone["state"]), ("delivery", "supported"))
+        self.assertEqual(milestone["receipt"], str(software.result_hash)[:12])
+        self.assertEqual(goal["goal_acceptance"], "not_assessed")
+        self.assertEqual(goal["independent"]["status"], "needs_evidence")
+        self.assertEqual(goal["legacy_increases"], 0)
+        self.assertEqual(GoalStore(self.kernel.database).get(self.goal.goal_id), original)
 
     def test_vacuous_model_authored_negative_prototype_assertion_is_rejected(self: Self) -> None:
         with self.assertRaises(ProjectExecutionValidationError):

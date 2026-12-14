@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Set
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -183,8 +184,8 @@ def _evaluate(
     goal: str,
     phase: sqlite3.Row,
     proof: PhaseReceipt,
-    support: set[str],
-    counter: set[str],
+    support: Set[str],
+    counter: Set[str],
     truncated: bool,
     credited: set[str],
 ) -> str:
@@ -246,7 +247,7 @@ def _evaluate(
         for r in rows
     ):
         return "invalidated"
-    if ids & counter:
+    if any(oid in counter for oid in ids):
         return "counterevidence"
     # A prior objection can age out of the window. Silence must never restore credit.
     if truncated:
@@ -301,8 +302,8 @@ def assess_contract(
     subject: str,
     goal: str,
     receipts: dict[str, PhaseReceipt],
-    support: set[str],
-    counter: set[str],
+    support: Set[str],
+    counter: Set[str],
     *,
     reviews_truncated: bool,
     definition_since: datetime | None = None,
