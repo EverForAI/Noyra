@@ -607,6 +607,7 @@ src/noyra/core/evidence_schema.py
 src/noyra/core/export_jobs.py
 src/noyra/core/external_gates.py
 src/noyra/core/fair_scheduling.py
+src/noyra/core/goal_milestones.py
 src/noyra/core/goal_shadow.py
 src/noyra/core/http.py
 src/noyra/core/identity.py

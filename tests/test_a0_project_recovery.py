@@ -162,6 +162,14 @@ async def test_new_terminal_result_is_reviewed_without_waiting_period(
     after = observer.snapshot(cognition_enabled=True, interval_seconds=30)["goal_shadow"]
     assert after["status"] == "ok"
     assert sum(g["accepted_phases"] for g in after["goals"]) == 1
+    current = next(g["contract"] for g in after["goals"] if g["accepted_phases"])
+    assert current["status"] == "review_required" and current["supported"] == 0
+    assert current["milestones"][0]["state"] == "intent_only"
+    assert any(
+        g["contract"].get("reference") == current["reference"]
+        and g["contract"]["milestones"][0]["state"] == "pending"
+        for g in before["goals"]
+    )
     assert all(g["goal_acceptance"] == "not_assessed" for g in after["goals"])
     assert [g["legacy_progress"] for g in after["goals"]] == [
         g["legacy_progress"] for g in before["goals"]

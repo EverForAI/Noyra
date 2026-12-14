@@ -1112,6 +1112,23 @@ test("shadow panel distinguishes proxy movement, counterevidence and phase recei
   }
 });
 
+test("milestone rows keep acceptance history separate from current support", () => {
+  const {sandbox,nodes}=observationContext();
+  vm.runInContext(functionsBetween("function summaryRows(", "const integerFormatter"),sandbox);
+  const contract={reference:"<img>",criteria:2,status:"review_required",supported:0,held:2,
+    milestones:[{position:1,kind:"exploration",criteria:1,state:"counterevidence"},
+      {position:2,kind:"knowledge",criteria:1,state:"dependency_held"}]};
+  sandbox.renderRuntimeObservation({database_observation:"ok",resources:{},cognition:{},
+    goal_shadow:{status:"ok",scope:"active_goal_shadow_v1",goal_limit:6,window:32,
+      goals:[{legacy_progress:0.4,accepted_phases:2,contract}]}},null);
+  const html=nodes.get("#cognition-summary").innerHTML;
+  for (const text of ["已验收项目阶段 2 个","当前有依据 0/2","关联反证","前置条件未满足","&lt;img"]) assert.ok(html.includes(text),text);
+  assert.ok(!html.includes("<img>"));
+  assert.equal(sandbox.milestoneRows(undefined).length,0);
+  assert.match(sandbox.milestoneRows({status:"no_sampled_contract"})[0][1],/未采到/);
+  assert.match(sandbox.milestoneRows({status:"unavailable"})[0][1],/未作判断/);
+});
+
 function walletAutomationContext(automation, rejected = false) {
   const { sandbox, nodes } = context({
     walletPolicyLoadVersion: 0, renderWalletPolicy() {},

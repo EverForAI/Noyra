@@ -799,12 +799,25 @@ function runtimeExplanation(observation) {
   return reasons[observation.loop?.reason_code] || reasons.insufficient_evidence;
 }
 
+function milestoneRows(contract) {
+  if (!contract) return [];
+  if (contract.status === "no_sampled_contract") return [["里程碑", "未采到绑定项目，不从阅读次数推断达成"]];
+  if (!Array.isArray(contract.milestones)) return [["里程碑", "验收依据不可用，未作判断"]];
+  const kinds = {exploration:"探索", knowledge:"知识", prediction:"预测", delivery:"交付", request:"协作", experiment:"实验"};
+  const labels = {retired:"项目已放弃，保留历史", pending:"待完成", supported:"有依据", counterevidence:"关联反证，待复核", invalidated:"依据失效或无法核对",
+    duplicate:"内容重复", dependency_held:"前置条件未满足", missing_receipt:"未采到验收回执", incomplete_history:"复核历史不完整",
+    forecast_false:"预测命题未成立", unconfirmed:"未找到信念支持", intent_only:"仅已发起请求", measurement_only:"仅记录测量"};
+  const statuses = {planned:"已规划",paused:"已暂停",blocked:"受阻",review_required:"需复核", project_supported:"项目阶段均有依据", in_progress:"进行中", abandoned:"项目已放弃"};
+  const details = contract.milestones.map(m => `第 ${m.position} 阶段（${kinds[m.kind] || "其他"}，${m.criteria} 项条件）：${labels[m.state] || "未确认"}`);
+  return [[`里程碑 ${contract.reference}`, `${statuses[contract.status] || "未确认"} · ${contract.criteria} 项项目条件；当前有依据 ${contract.supported}/${details.length}，已完成但暂不计入 ${contract.held}。${details.join("；")}`]];
+}
+
 function goalShadowRows(shadow) {
   if (shadow?.status !== "ok" || shadow.scope !== "active_goal_shadow_v1" || !Array.isArray(shadow.goals)) {
     return [["目标影子评估", "本次未取得可靠样本，不按零处理"]];
   }
   const truncated = shadow.goals_truncated || shadow.reviews_truncated || shadow.executions_truncated || shadow.goals.some(g => g?.truncated);
-  const rows = [["目标影子评估", `只读对照，不写回进度。最多展示 ${shadow.goal_limit} 个活跃目标，每个最多 ${shadow.window} 条评估；信念复核和成功执行各取主体最近 ${shadow.window} 条${truncated ? "（样本已截断）" : ""}。信念证据和阶段验收均不代表目标达成。`]];
+  const rows = [["目标影子评估", `只读对照，不写回进度。最多展示 ${shadow.goal_limit} 个活跃目标，每个最多 ${shadow.window} 条评估；信念复核和成功执行各取主体最近 ${shadow.window} 条${truncated ? "（样本已截断）" : ""}。里程碑按当前绑定项目核对，无在途项目时取样本内最近的已结束项目；反证只触发复核，不判定目标失败。信念证据和阶段验收均不代表目标达成。`]];
   if (!shadow.goals.length) rows.push(["活跃目标", "当前没有活跃目标"]);
   for (const g of shadow.goals) {
     if (!g || !Number.isFinite(g.legacy_progress)) {
@@ -815,6 +828,7 @@ function goalShadowRows(shadow) {
       `评估 ${g.evaluations} 次，原指标上升 ${g.legacy_increases} 次；探索 ${g.sources} 个信源，去重后 ${g.unique_content} 份内容（相同内容重复 ${g.duplicates} 次），候选研究 ${g.candidate_runs} 次。` +
       `信念复核：仅支持 ${g.support_only}，仅反证 ${g.counter_only}，正反并存 ${g.mixed}，窗口内未关联 ${g.unlinked}。` +
       `已验收项目阶段 ${g.accepted_phases} 个；目标本身未独立验收。`]);
+    rows.push(...milestoneRows(g.contract));
   }
   const c = shadow.subject_calibration;
   const score = c?.resolved > 0 && Number.isFinite(c.mean_brier) && Number.isFinite(c.mean_bias);

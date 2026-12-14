@@ -6,6 +6,7 @@ import sqlite3
 import time
 from typing import Any
 
+from .goal_milestones import PhaseReceipt, assess_contract
 from .types import canonical_json, content_hash, strict_finite_float, strict_json_loads
 
 GOALS = 6
@@ -93,7 +94,7 @@ def _reviews(
 
 def _milestones(
     c: sqlite3.Connection, subject: str, goals: set[str], deadline: float
-) -> tuple[dict[str, set[str]], bool]:
+) -> tuple[dict[str, dict[str, PhaseReceipt]], bool]:
     # Sample successes BEFORE joining. Completion increments the phase attempt;
     # an old attempt or an execution still awaiting review is not acceptance.
     rows = c.execute(
@@ -114,7 +115,7 @@ def _milestones(
                 AND ph.project_id=e.project_id AND ph.subject_id=e.subject_id""",
         (_MAX_BYTES, _MAX_BYTES, subject, WINDOW + 1),
     ).fetchall()
-    accepted: dict[str, set[str]] = {g: set() for g in goals}
+    accepted: dict[str, dict[str, PhaseReceipt]] = {g: {} for g in goals}
     for row in rows[:WINDOW]:
         _checkpoint(deadline)
         if row["goal_id"] not in goals or row["phase_status"] != "completed":
@@ -183,7 +184,14 @@ def _milestones(
             or content_hash({**payload, "acceptance": receipt}) != row["result_hash"]
         ):
             raise ValueError("invalid phase receipt")
-        accepted[row["goal_id"]].add(row["phase_id"])
+        accepted[row["goal_id"]][row["phase_id"]] = PhaseReceipt(
+            row["project_id"],
+            evidence,
+            frozenset(validator["checks"]),
+            row["research_id"],
+            row["model_call_id"],
+            row["result_hash"],
+        )
     return accepted, len(rows) > WINDOW
 
 
@@ -319,8 +327,21 @@ def goal_shadow(c: sqlite3.Connection, subject: str, *, deadline: float) -> dict
         )
         for goal in selected:
             _checkpoint(deadline)
-            sample["goals"].append(
-                _goal(c, subject, goal, support, counter, len(milestones[goal["goal_id"]]))
-            )
+            receipts = milestones[goal["goal_id"]]
+            result = _goal(c, subject, goal, support, counter, len(receipts))
+            try:
+                result["contract"] = assess_contract(
+                    c,
+                    subject,
+                    goal["goal_id"],
+                    receipts,
+                    support,
+                    counter,
+                    reviews_truncated=sample["reviews_truncated"],
+                    deadline=deadline,
+                )
+            except (ValueError, TypeError, KeyError, OverflowError):
+                result["contract"] = {"status": "unavailable"}
+            sample["goals"].append(result)
     _checkpoint(deadline)
     return sample
