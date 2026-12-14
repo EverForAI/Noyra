@@ -1073,9 +1073,13 @@ test("workflow service metadata distinguishes consideration from activity and es
   sandbox.renderRuntimeObservation({database_observation:"ok",autonomy_observation:"ok",
     resources:{},cognition:{enabled:true},workflow_schedule:{turn:12,
       clock_status:"wall_clock_behind_history",workflows:{"<img>":{reason:"waiting_budget",
-        last_considered_at:null,last_progress_at:null,next_due_at:null}}}},null);
+        last_considered_at:null,last_progress_at:null,next_due_at:null,did_execute:true,
+        state_changed:true,evidence_gain:false,goal_progress:false,learning_eligible:true,
+        wait_reason:null}}}},null);
   const html=nodes.get("#cognition-summary").innerHTML;
-  assert.ok(html.includes("被考虑不代表发送请求或产生新进展"));
+  assert.ok(html.includes("流程状态变化不等于获得证据或目标进展"));
+  assert.ok(html.includes("状态变化 是") && html.includes("新增证据 否"));
+  assert.ok(html.includes("目标进展 未验证") && html.includes("可用于学习 是"));
   assert.ok(html.includes("时钟落后于历史"));
   assert.ok(html.includes("&lt;img") && !html.includes("<img>"));
 });

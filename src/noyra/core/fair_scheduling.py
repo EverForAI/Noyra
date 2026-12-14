@@ -15,6 +15,7 @@ from .deadline import monotonic_time
 from .errors import IntegrityError
 from .scheduling_clock import CooldownClock, aware_time
 from .types import canonical_json, content_hash, strict_json_loads, utc_now
+from .workflow_results import result_semantics
 
 WORKFLOWS = (
     "self_modification",
@@ -42,38 +43,33 @@ class WorkflowOutcome:
     made_progress: bool = False
     next_due_at: str | None = None
     target_id: str | None = None
+    state_changed: bool = False
+    evidence_gain: bool = False
+    goal_progress: bool = False
+    wait_reason: str | None = None
+    learning_eligible: bool = False
 
     @classmethod
     def legacy(cls, reason: str | None) -> WorkflowOutcome:
         # Adapters retain their exact old string contract. A wait/failure string
         # alone is never proof that a provider ran or useful state changed.
         text = reason or "not_due_or_no_work"
-        progress = text.endswith(
-            (
-                "_committed",
-                "_applied",
-                "_planned",
-                "_activate",
-                "_complete_phase",
-                "_phase_succeeded",
-            )
+        semantics = result_semantics(text)
+        progress = semantics.state_changed
+        return cls(
+            text,
+            did_execute=semantics.did_execute or progress,
+            made_progress=progress or semantics.state_changed,
+            state_changed=semantics.state_changed or progress,
+            evidence_gain=semantics.evidence_gain,
+            goal_progress=semantics.goal_progress,
+            wait_reason=(
+                semantics.wait_reason
+                if semantics.wait_reason is None or _SAFE_REASON.fullmatch(semantics.wait_reason)
+                else "waiting"
+            ),
+            learning_eligible=semantics.learning_eligible,
         )
-        progress = (
-            progress
-            or text
-            in {
-                "cognition_committed",
-                "world_observation_recorded",
-                "interaction_accepted",
-                "interaction_rejected",
-                "interaction_silent",
-                "interaction_deferred",
-            }
-            or text.startswith("outcome_")
-        )
-        if any(word in text for word in ("replayed", "wait", "failed", "exhausted", "unknown")):
-            progress = False
-        return cls(text, made_progress=progress)
 
 
 class ScheduleState:
@@ -137,6 +133,24 @@ class ScheduleState:
                 or not isinstance(item.get("reason"), str)
                 or not _SAFE_REASON.fullmatch(item["reason"])
                 or any(type(item.get(k)) is not bool for k in ("did_execute", "made_progress"))
+                or any(
+                    field in item and type(item[field]) is not bool
+                    for field in (
+                        "state_changed",
+                        "evidence_gain",
+                        "goal_progress",
+                        "learning_eligible",
+                    )
+                )
+                or (
+                    "wait_reason" in item
+                    and item["wait_reason"] is not None
+                    and (
+                        not isinstance(item["wait_reason"], str)
+                        or len(item["wait_reason"]) > 128
+                        or not _SAFE_REASON.fullmatch(item["wait_reason"])
+                    )
+                )
                 or (
                     item.get("target_id") is not None
                     and (not isinstance(item["target_id"], str) or len(item["target_id"]) > 256)
@@ -281,6 +295,11 @@ class FairScheduler:
                             "reason": reason[:128],
                             "did_execute": self._activity() > before,
                             "made_progress": False,
+                            "state_changed": False,
+                            "evidence_gain": False,
+                            "goal_progress": False,
+                            "wait_reason": None,
+                            "learning_eligible": False,
                             "next_due_at": delay_at,
                             "target_id": previous.get("target_id"),
                         }
@@ -309,16 +328,28 @@ class FairScheduler:
                         )
                         if delay:
                             next_due = (aware_time(now) + timedelta(seconds=delay)).isoformat()
+                    wait_reason = outcome.wait_reason
+                    if wait_reason is not None and not _SAFE_REASON.fullmatch(wait_reason):
+                        wait_reason = "waiting"
                     record = {
                         "considerations": int(previous.get("considerations", 0)) + 1,
                         "last_considered_at": considered,
                         "last_finished_at": now,
+                        # This timestamp is user-facing evidence/goal progress, not
+                        # merely a committed failure/no-change evaluation.
                         "last_progress_at": now
-                        if outcome.made_progress
+                        if outcome.evidence_gain
+                        or outcome.goal_progress
+                        or (outcome.made_progress and not outcome.state_changed)
                         else previous.get("last_progress_at"),
                         "reason": reason,
                         "did_execute": outcome.did_execute,
                         "made_progress": outcome.made_progress,
+                        "state_changed": outcome.state_changed or outcome.made_progress,
+                        "evidence_gain": outcome.evidence_gain,
+                        "goal_progress": outcome.goal_progress,
+                        "wait_reason": wait_reason,
+                        "learning_eligible": outcome.learning_eligible,
                         "next_due_at": next_due,
                         "target_id": outcome.target_id
                         if outcome.target_id is not None

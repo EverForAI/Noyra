@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, cast
@@ -630,7 +631,7 @@ class CognitionCycle:
             if self.embedding_index is None:
                 return None
             if embedding_capacity_blocked:
-                return WorkflowOutcome("embedding_evidence_capacity_wait")
+                return WorkflowOutcome.legacy("embedding_evidence_capacity_wait")
             try:
                 rebuilt = await asyncio.to_thread(
                     self.embedding_index.rebuild_missing,
@@ -641,19 +642,23 @@ class CognitionCycle:
             except OperationInvalidated:
                 raise
             except Exception:
-                return WorkflowOutcome("embedding_maintenance_failed")
-            return WorkflowOutcome(
-                "embedding_maintenance_committed" if rebuilt else "embedding_maintenance_wait",
+                return WorkflowOutcome.legacy("embedding_maintenance_failed")
+            embedding_result = (
+                "embedding_maintenance_committed" if rebuilt else "embedding_maintenance_wait"
+            )
+            return dataclass_replace(
+                WorkflowOutcome.legacy(embedding_result),
                 made_progress=bool(rebuilt),
                 did_execute=bool(rebuilt),
             )
         if name == "self_modification":
-            result = self.self_modification.run_due()
-            if result is not None:
+            modification_result = self.self_modification.run_due()
+            if modification_result is not None:
                 self._refresh_self_modification_settings()
-            return result
+            return modification_result
         if name == "outcome_evaluation":
-            return self.outcome_evaluator.run_due()
+            evaluation_result = self.outcome_evaluator.run_due()
+            return None if evaluation_result is None else WorkflowOutcome.legacy(evaluation_result)
         if name == "memory_consolidation":
             return self.memory_consolidator.run_due()
         if name == "memory_integration":
@@ -683,39 +688,38 @@ class CognitionCycle:
             project = self.autonomous_projects.get(target)
             if name == "project_execution":
                 if self.autonomous_projects.pending_dependencies(project):
-                    return WorkflowOutcome("waiting_dependencies", target_id=target)
-                result = await self._run_project_phase(project_id=target)
+                    return dataclass_replace(
+                        WorkflowOutcome.legacy("waiting_dependencies"), target_id=target
+                    )
+                project_result = await self._run_project_phase(project_id=target)
             else:
-                result = await self.autonomous_projects.run_due(project_id=target)
-            outcome = WorkflowOutcome.legacy(result)
-            if result is None:
+                project_result = await self.autonomous_projects.run_due(project_id=target)
+            outcome = WorkflowOutcome.legacy(project_result)
+            if project_result is None:
                 control = self.autonomous_projects.review_control.read(
                     self.autonomous_projects.get(target)
                 )
                 # Per-project deadlines stay with that project's coordinator;
                 # one project's budget wait must not cool the whole project lane.
-                return WorkflowOutcome(str(control["reason"]), target_id=target)
-            return WorkflowOutcome(
-                outcome.reason, made_progress=outcome.made_progress, target_id=target
-            )
+                return dataclass_replace(
+                    WorkflowOutcome.legacy(str(control["reason"])), target_id=target
+                )
+            return dataclass_replace(outcome, target_id=target)
         if name == "metacognition":
             target = self.scheduler.next_target(name, ["attention", "expression", "help"])
             if target == "help":
-                result = await self.autonomous_assistance.run_due()
-                if result is not None:
-                    return WorkflowOutcome(
-                        result,
-                        target_id="help",
-                        made_progress=result
-                        in {"assistance_published", "assistance_reply_considered"},
+                assistance_result = await self.autonomous_assistance.run_due()
+                if assistance_result is not None:
+                    return dataclass_replace(
+                        WorkflowOutcome.legacy(assistance_result), target_id="help"
                     )
             if target == "expression":
                 calls_before = self.autonomous_expression._calls_today()
-                result = await self.autonomous_expression.run_due()
+                expression_result = await self.autonomous_expression.run_due()
                 executed = self.autonomous_expression._calls_today() > calls_before
-                if result is not None and (
+                if expression_result is not None and (
                     executed
-                    or result
+                    or expression_result
                     not in {
                         "expression_wait",
                         "expression_model_wait",
@@ -727,18 +731,16 @@ class CognitionCycle:
                         "expression_review_failed",
                     }
                 ):
-                    return WorkflowOutcome(
-                        result,
-                        did_execute=executed,
-                        made_progress=result
-                        in {"expression_published", "expression_queued", "expression_withdrawn"},
+                    expression_outcome = WorkflowOutcome.legacy(expression_result)
+                    return dataclass_replace(
+                        expression_outcome,
+                        did_execute=executed or expression_outcome.did_execute,
                         target_id="expression",
                     )
-            result = await self._run_metacognitive_strategy()
-            return WorkflowOutcome(
-                result or "metacognitive_wait",
+            strategy_result = await self._run_metacognitive_strategy()
+            return dataclass_replace(
+                WorkflowOutcome.legacy(strategy_result or "metacognitive_wait"),
                 target_id=target,
-                made_progress=WorkflowOutcome.legacy(result).made_progress,
             )
         if name == "interaction":
             return await self.interaction_cognition.run_due()

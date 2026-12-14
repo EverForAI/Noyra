@@ -8,6 +8,7 @@ import pytest
 from noyra.cognition import CognitionSettings, MetacognitiveControl
 from noyra.cognition.metacognition import MetacognitiveDecisionRecord
 from noyra.core import SubjectKernel
+from noyra.core.fair_scheduling import WorkflowOutcome
 from noyra.core.types import content_hash
 
 
@@ -64,10 +65,13 @@ def test_operational_wait_is_not_failed_or_unknown_paid_work(tmp_path: Path, res
     ("result", "expected"),
     [
         ("research_waiting_reconciliation", "waiting"),
+        ("motivation_development_waiting_previous_context", "waiting"),
         ("action_deliberation_budget_exhausted", "waiting"),
         ("epistemic_review_no_change", "no_change"),
+        ("outcome_no_change", "no_change"),
         ("research_replayed", "no_change"),
         ("research_model_failed", "failed"),
+        ("outcome_failure", "failed"),
         ("relationship_social_rejected", "failed"),
         ("research_accepted", "unverified"),
         ("unknown_custom_success", "unverified"),
@@ -119,3 +123,81 @@ def test_wait_classification_commits_once_without_changing_model_accounting(tmp_
             assert row["rationale_code"] == "research_waiting_reconciliation"
         control.verify_integrity()
         EventStore(kernel.database).verify_chain(kernel.subject_id)
+
+
+@pytest.mark.parametrize(
+    (
+        "result",
+        "state_changed",
+        "evidence_gain",
+        "learning_eligible",
+        "workflow_progress",
+        "goal_progress",
+    ),
+    [
+        ("outcome_progress", True, True, True, True, True),
+        ("outcome_informative", True, True, True, True, False),
+        ("outcome_no_change", True, False, True, True, False),
+        ("outcome_failure", True, False, True, True, False),
+        ("outcome_unknown", True, False, True, True, False),
+        ("research_accepted", True, False, False, True, False),
+        ("research_no_results", True, False, False, True, False),
+        ("research_failed", True, False, False, True, False),
+        ("world_observation_recorded", True, True, False, True, False),
+        ("memory_integration_committed", True, False, False, True, False),
+        ("goal_governance_committed", True, False, False, True, False),
+        ("autonomous_project_complete_phase", True, False, False, True, False),
+        ("expression_succeeded", True, False, False, True, False),
+        ("epistemic_review_rejected", True, False, False, True, False),
+        ("self_modification_rolled_back", True, False, False, True, False),
+        ("unregistered_custom_success", False, False, False, False, False),
+        ("unregistered_custom_committed", False, False, False, False, False),
+    ],
+)
+def test_workflow_result_semantics_separate_completion_from_goal_progress(
+    result: str,
+    state_changed: bool,
+    evidence_gain: bool,
+    learning_eligible: bool,
+    workflow_progress: bool,
+    goal_progress: bool,
+) -> None:
+    outcome = WorkflowOutcome.legacy(result)
+    assert outcome.state_changed is state_changed
+    assert outcome.evidence_gain is evidence_gain
+    assert outcome.learning_eligible is learning_eligible
+    assert outcome.made_progress is workflow_progress
+    assert outcome.goal_progress is goal_progress
+    assert outcome.did_execute is state_changed
+
+
+def test_previous_context_wait_has_a_distinct_wait_reason() -> None:
+    outcome = WorkflowOutcome.legacy("motivation_development_waiting_previous_context")
+    assert outcome.wait_reason == "motivation_development_waiting_previous_context"
+    assert not outcome.state_changed
+    assert not outcome.evidence_gain
+    assert not outcome.learning_eligible
+
+
+@pytest.mark.parametrize(
+    "result", ["research_waited", "memory_integration_waited", "autonomous_project_wait"]
+)
+def test_committed_wait_is_both_a_wait_and_a_durable_state_change(result: str) -> None:
+    outcome = WorkflowOutcome.legacy(result)
+    assert outcome.wait_reason == result
+    assert outcome.did_execute
+    assert outcome.state_changed
+    assert outcome.made_progress
+    assert not outcome.evidence_gain
+    assert not outcome.goal_progress
+    assert not outcome.learning_eligible
+
+
+def test_expression_unknown_delivery_is_a_terminal_change_not_verified_progress() -> None:
+    outcome = WorkflowOutcome.legacy("expression_succeeded")
+    assert outcome.state_changed
+    assert outcome.did_execute
+    assert not outcome.evidence_gain
+    assert not outcome.goal_progress
+    assert not outcome.learning_eligible
+    assert outcome.made_progress

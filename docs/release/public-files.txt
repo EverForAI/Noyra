@@ -709,6 +709,7 @@ src/noyra/core/workflow_manifest.py
 src/noyra/core/workflow_publication_events.py
 src/noyra/core/workflow_publication_upgrade.py
 src/noyra/core/workflow_reconstruction.py
+src/noyra/core/workflow_results.py
 src/noyra/core/workflow_source_recovery.py
 src/noyra/core/xml.py
 src/noyra/deployment_setup.py

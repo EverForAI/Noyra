@@ -13,7 +13,7 @@ from noyra.core.admission import OperationInvalidated, bind_lease
 from noyra.core.errors import IntegrityError
 from noyra.core.fair_scheduling import WORKFLOWS, FairScheduler, ScheduleState, WorkflowOutcome
 from noyra.core.scheduling_clock import CooldownClock
-from noyra.core.types import content_hash
+from noyra.core.types import canonical_json, content_hash
 from noyra.model import BudgetLimits, ModelLedger
 from noyra.model.errors import BudgetExhaustedError
 
@@ -79,6 +79,65 @@ async def test_wait_replay_and_budget_results_yield_without_claiming_activity(
     state = scheduler.state.read()
     assert not any(r["did_execute"] or r["made_progress"] for r in state["workflows"].values())
     assert state["workflows"]["motivation"]["next_due_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_terminal_evaluation_persists_process_and_evidence_semantics(
+    database: Database,
+) -> None:
+    scheduler = FairScheduler(database, "one")
+
+    async def dispatch(name: str) -> str | None:
+        return "outcome_failure" if name == WORKFLOWS[0] else None
+
+    assert await scheduler.run(dispatch, active=lambda: True) == "outcome_failure"
+    state = scheduler.state.read()
+    result = state["workflows"][WORKFLOWS[0]]
+    assert result["did_execute"]
+    assert result["state_changed"]
+    assert result["made_progress"]
+    assert not result["evidence_gain"]
+    assert not result["goal_progress"]
+    assert result["learning_eligible"]
+    assert result["wait_reason"] is None
+    assert result["last_progress_at"] is None
+    assert state["cursor"] == 1
+
+
+@pytest.mark.asyncio
+async def test_schedule_state_reads_legacy_records_without_new_semantic_fields(
+    database: Database,
+) -> None:
+    scheduler = FairScheduler(database, "one")
+
+    async def dispatch(name: str) -> str | None:
+        return "outcome_no_change" if name == WORKFLOWS[0] else None
+
+    await scheduler.run(dispatch, active=lambda: True)
+    with database.transaction() as connection:
+        row = connection.execute(
+            "SELECT state_json FROM autonomy_schedule_state WHERE subject_id='one'"
+        ).fetchone()
+        from noyra.core.types import strict_json_loads
+
+        state = strict_json_loads(row["state_json"])
+        for record in state["workflows"].values():
+            for field in (
+                "state_changed",
+                "evidence_gain",
+                "goal_progress",
+                "wait_reason",
+                "learning_eligible",
+            ):
+                record.pop(field, None)
+        state_json = canonical_json(state)
+        connection.execute(
+            "UPDATE autonomy_schedule_state SET state_json=?,state_hash=? WHERE subject_id='one'",
+            (state_json, content_hash(state)),
+        )
+
+    loaded = scheduler.state.read()
+    assert "state_changed" not in loaded["workflows"][WORKFLOWS[0]]
 
 
 @pytest.mark.asyncio

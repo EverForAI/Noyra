@@ -8,35 +8,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
-ResultKind = Literal["waiting", "no_change", "failed", "unverified"]
-
-# Match complete suffixes, never arbitrary substrings. These are operational
-# results, not provider outcomes or authorization to create another request.
-WAIT_SUFFIXES = (
-    "waiting_reconciliation",
-    "waiting",
-    "waited",
-    "wait",
-    "in_progress",
-    "target_not_due",
-    "context_changed",
-    "context_unavailable",
-    "budget_exhausted",
-    "daily_retry_limit",
-    "cooldown",
-)
-NO_CHANGE_SUFFIXES = ("no_change", "unchanged", "no_results", "replayed", "target_expired")
-FAILURE_SUFFIXES = ("model_failed", "failed", "rejected", "target_missing", "target_invalid")
-
-
-def cycle_result_kind(result: str) -> ResultKind:
-    if any(result.endswith("_" + suffix) for suffix in WAIT_SUFFIXES):
-        return "waiting"
-    if any(result.endswith("_" + suffix) for suffix in NO_CHANGE_SUFFIXES):
-        return "no_change"
-    if any(result.endswith("_" + suffix) for suffix in FAILURE_SUFFIXES):
-        return "failed"
-    return "unverified"
+from noyra.core.workflow_results import WAIT_SUFFIXES
+from noyra.core.workflow_results import cycle_result_kind as cycle_result_kind
 
 
 def cycle_result_outcome(result: str) -> Literal["stagnant", "failed", "unknown"]:
