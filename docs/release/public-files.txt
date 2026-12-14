@@ -571,6 +571,7 @@ src/noyra/cognition/thought.py
 src/noyra/cognition/thought_context.py
 src/noyra/cognition/thought_rounds.py
 src/noyra/cognition/types.py
+src/noyra/cognition/work_usage.py
 src/noyra/cognitive_wait_maintenance.py
 src/noyra/core/__init__.py
 src/noyra/core/actions.py
@@ -1186,6 +1187,7 @@ tests/test_memory_lifecycle.py
 tests/test_memory_literal_search.py
 tests/test_memory_recovery_http.py
 tests/test_metacognitive_control.py
+tests/test_metacognitive_work_usage.py
 tests/test_migration_activation.py
 tests/test_migration_admin_ui.py
 tests/test_migration_agent.py

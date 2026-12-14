@@ -170,6 +170,14 @@ class MetacognitiveControl:
         )
         return result
 
+    def work_usage(self, decision_id: str) -> dict[str, Any] | None:
+        """Read model-call/attempt attribution without changing learning or budgets."""
+        from .work_usage import CognitiveWorkUsageProjection
+
+        return CognitiveWorkUsageProjection(self.database, self.subject_id).for_decision(
+            decision_id
+        )
+
     def latest(self) -> MetacognitiveDecisionRecord | None:
         with self.database.connection() as connection:
             row = connection.execute(
