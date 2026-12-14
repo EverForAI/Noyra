@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
-from noyra.core.workflow_results import WAIT_SUFFIXES
+from noyra.core.workflow_results import EXPLICIT_WAIT_RESULTS, WAIT_SUFFIXES
 from noyra.core.workflow_results import cycle_result_kind as cycle_result_kind
 
 
@@ -22,10 +22,13 @@ def cycle_result_outcome(result: str) -> Literal["stagnant", "failed", "unknown"
     return "failed" if kind == "failed" else "unknown"
 
 
-# Use the same complete-suffix predicate for historical events and new turns.
+# Use only the same source-controlled codes as cycle_result_kind, never row data.
 # Stored outcome/attempt counters retain their original operational meaning.
-QUALITY_SQL = "outcome IN ('productive','failed','stagnant') AND " + " AND ".join(
-    f"rationale_code NOT GLOB '*_{suffix}'" for suffix in WAIT_SUFFIXES
+_EXPLICIT_WAITS_SQL = ",".join(f"'{code}'" for code in sorted(EXPLICIT_WAIT_RESULTS))
+QUALITY_SQL = (
+    "outcome IN ('productive','failed','stagnant') AND "
+    f"rationale_code NOT IN ({_EXPLICIT_WAITS_SQL}) AND "
+    + " AND ".join(f"rationale_code NOT GLOB '*_{suffix}'" for suffix in WAIT_SUFFIXES)
 )
 
 

@@ -55,12 +55,11 @@ class WorkflowOutcome:
         # alone is never proof that a provider ran or useful state changed.
         text = reason or "not_due_or_no_work"
         semantics = result_semantics(text)
-        progress = semantics.state_changed
         return cls(
             text,
-            did_execute=semantics.did_execute or progress,
-            made_progress=progress or semantics.state_changed,
-            state_changed=semantics.state_changed or progress,
+            did_execute=semantics.did_execute,
+            made_progress=semantics.state_changed,
+            state_changed=semantics.state_changed,
             evidence_gain=semantics.evidence_gain,
             goal_progress=semantics.goal_progress,
             wait_reason=(
@@ -319,15 +318,23 @@ class FairScheduler:
                         else "workflow_result"
                     )
                     next_due = outcome.next_due_at
-                    if next_due is None and not outcome.made_progress:
-                        # A failed/empty dispatch yields instead of repeatedly monopolizing a turn.
-                        delay = (
-                            60
-                            if any(x in reason for x in ("failed", "exhausted", "unknown"))
-                            else 0
+                    # Project control owns per-target waits; an uncertain
+                    # help delivery must not defer unrelated projects.
+                    target_wait = (
+                        name.startswith("project_")
+                        and outcome.target_id is not None
+                        and outcome.wait_reason is not None
+                    )
+                    if (
+                        next_due is None
+                        and not outcome.made_progress
+                        and not target_wait
+                        and (
+                            reason == "world_observation_too_large"
+                            or any(x in reason for x in ("failed", "exhausted", "unknown"))
                         )
-                        if delay:
-                            next_due = (aware_time(now) + timedelta(seconds=delay)).isoformat()
+                    ):
+                        next_due = (aware_time(now) + timedelta(seconds=60)).isoformat()
                     wait_reason = outcome.wait_reason
                     if wait_reason is not None and not _SAFE_REASON.fullmatch(wait_reason):
                         wait_reason = "waiting"
@@ -338,9 +345,7 @@ class FairScheduler:
                         # This timestamp is user-facing evidence/goal progress, not
                         # merely a committed failure/no-change evaluation.
                         "last_progress_at": now
-                        if outcome.evidence_gain
-                        or outcome.goal_progress
-                        or (outcome.made_progress and not outcome.state_changed)
+                        if outcome.evidence_gain or outcome.goal_progress
                         else previous.get("last_progress_at"),
                         "reason": reason,
                         "did_execute": outcome.did_execute,

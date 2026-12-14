@@ -797,7 +797,7 @@ class MetacognitiveControl:
                         f"social_{row['disposition']}",
                         self._call_tokens(connection, row["model_call_id"]),
                     )
-        if decision.strategy == "sleep":
+        if decision.strategy == "sleep" and cycle_result_kind(result) != "waiting":
             outcome = "productive" if result == "metacognitive_sleep_requested" else "failed"
         elif decision.strategy == "wait":
             outcome = "stagnant"
