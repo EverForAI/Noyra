@@ -1104,6 +1104,8 @@ test("shadow panel distinguishes proxy movement, counterevidence and phase recei
   for (const text of ["原进度 15.0%","仅反证 1","样本已截断","已验收项目阶段 1 个",
     "目标本身未独立验收","平均 Brier 0.2500","-20.0 个百分点","&lt;img"]) assert.ok(html.includes(text),text);
   assert.ok(!html.includes("<img>"));
+  const replay=render({...shadow,review_history:"replaying"});
+  assert.ok(replay.includes("暂不显示分类计数") && !replay.includes("仅支持"));
   const empty=render({...shadow,goals:[],subject_calibration:{resolved:0,mean_brier:null,mean_bias:null}});
   assert.ok(empty.includes("当前没有活跃目标") && empty.includes("不计为零误差"));
   for (const missing of [undefined,{status:"unavailable"}]) {
@@ -1127,6 +1129,17 @@ test("milestone rows keep acceptance history separate from current support", () 
   assert.equal(sandbox.milestoneRows(undefined).length,0);
   assert.match(sandbox.milestoneRows({status:"no_sampled_contract"})[0][1],/未采到/);
   assert.match(sandbox.milestoneRows({status:"unavailable"})[0][1],/未作判断/);
+});
+
+test("independent goal terms display historical holds without claiming success", () => {
+  const {sandbox}=observationContext();
+  assert.equal(sandbox.independentGoalRows(undefined).length,0);
+  const rule={reference:"new",previous:"old",first_revision:5,status:"counterevidence",observations:4,
+    distinct_contents:3,invalid:0,excluded:1,objections:2,unresolved:1,corroborated:1};
+  const text=sandbox.independentGoalRows(rule)[0][1];
+  for (const t of ["前版 old","反证待复核","待复核 1/2","不等于目标达成"]) assert.ok(text.includes(t));
+  assert.match(sandbox.independentGoalRows({status:"replaying"})[0][1],/暂不认可/);
+  assert.match(sandbox.milestoneRows({status:"prior_version"})[0][1],/不沿用/);
 });
 
 function walletAutomationContext(automation, rejected = false) {

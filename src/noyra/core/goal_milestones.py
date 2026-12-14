@@ -10,8 +10,10 @@ from __future__ import annotations
 import sqlite3
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
+from .goal_evidence import instant
 from .types import content_hash, strict_json_loads
 
 
@@ -265,7 +267,7 @@ def _evaluate(
 def _project(c: sqlite3.Connection, subject: str, goal: str) -> sqlite3.Row | None:
     # Prefer the unique live project. Do not mix criteria or receipts across projects.
     project: sqlite3.Row | None = c.execute(
-        """SELECT project_id,status,
+        """SELECT project_id,status,created_at,
             CASE WHEN length(CAST(acceptance_criteria_json AS BLOB))<=65536
             THEN acceptance_criteria_json END AS acceptance_criteria_json FROM autonomous_projects
         WHERE subject_id=? AND goal_id=? AND status IN ('planned','active','paused','blocked')
@@ -276,7 +278,7 @@ def _project(c: sqlite3.Connection, subject: str, goal: str) -> sqlite3.Row | No
         return project
     # Limit *before* filtering by goal so that the status/time index bounds history.
     project = c.execute(
-        """SELECT project_id,status,
+        """SELECT project_id,status,created_at,
              CASE WHEN length(CAST(acceptance_criteria_json AS BLOB))<=65536
              THEN acceptance_criteria_json END AS acceptance_criteria_json
         FROM autonomous_projects WHERE subject_id=? AND goal_id=? AND project_id=(
@@ -303,12 +305,15 @@ def assess_contract(
     counter: set[str],
     *,
     reviews_truncated: bool,
+    definition_since: datetime | None = None,
     deadline: float,
 ) -> dict[str, Any]:
     """Reconcile past receipts with current support. Emit only counts, codes and opaque labels."""
     project = _project(c, subject, goal)
     if project is None:
         return {"status": "no_sampled_contract"}
+    if definition_since is not None and instant(project["created_at"]) <= definition_since:
+        return {"status": "prior_version"}
     project_id = project["project_id"]
     criteria = _strings(strict_json_loads(project["acceptance_criteria_json"]), 8)
     phases = c.execute(

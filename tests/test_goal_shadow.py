@@ -12,6 +12,8 @@ from unittest.mock import patch
 import pytest
 
 from noyra.core import Database, IdentityStore
+from noyra.core.goal_contract import LIMIT
+from noyra.core.goal_evidence import PAGE, ReviewHistory
 from noyra.core.goal_milestones import PhaseReceipt, assess_contract
 from noyra.core.goal_shadow import FORECASTS, GOALS, WINDOW, goal_shadow
 from noyra.core.runtime_observation import RuntimeObserver
@@ -41,10 +43,18 @@ def db() -> Iterator[sqlite3.Connection]:
             artifact_path,artifact_hash,result_hash,error_code,created_at,updated_at,completed_at,
             acceptance_json);
         CREATE TABLE autonomous_projects(project_id,subject_id,goal_id,status,updated_at,
-            acceptance_criteria_json);
+            acceptance_criteria_json,created_at DEFAULT '2026-07-01T00:00:00+00:00');
         CREATE TABLE autonomous_project_phases(project_id,subject_id,phase_id,status,
-            attempt_count,output_type,acceptance_criteria_json,position,phase_key,dependency_keys_json);
-        INSERT INTO goals VALUES ('one','private-goal',0.35,'active'),
+            attempt_count,output_type,acceptance_criteria_json,position,phase_key,
+            dependency_keys_json);
+        CREATE TABLE goal_revisions(goal_id,revision_number,title,description,status,priority,
+            commitment,progress,emotional_pressure,state_hash,created_at,causal_source_ids_json);
+        ALTER TABLE goals ADD COLUMN current_revision DEFAULT 1;
+        ALTER TABLE goals ADD COLUMN state_hash;
+        ALTER TABLE goals ADD COLUMN title;
+        ALTER TABLE goals ADD COLUMN description;
+        INSERT INTO goals(subject_id,goal_id,progress,status) VALUES
+            ('one','private-goal',0.35,'active'),
             ('two','foreign-goal',0.8,'active'),('one','done',1.0,'achieved');
         """)
         yield c
@@ -54,27 +64,36 @@ def db() -> Iterator[sqlite3.Connection]:
 
 def observation(c: sqlite3.Connection, index: int, content: str) -> None:
     c.execute(
-        "INSERT INTO observations VALUES ('one', ?, ?, 'analyzed', ?)",
+        "INSERT INTO observations(subject_id,observation_id,source_id,status,content_hash) "
+        "VALUES ('one', ?, ?, 'analyzed', ?)",
         (f"obs{index}", f"src{index}", content_hash(content)),
     )
     c.execute(
-        "INSERT INTO action_deliberation_runs VALUES ('one','private-goal',?,?,?,'succeeded')",
+        "INSERT INTO action_deliberation_runs(subject_id,goal_id,deliberation_id,observation_id,"
+        "source_id,status) VALUES ('one','private-goal',?,?,?,'succeeded')",
         (index, f"obs{index}", f"src{index}"),
     )
     c.execute(
-        """INSERT INTO outcome_evaluations VALUES
+        """INSERT INTO outcome_evaluations(subject_id,goal_id,source_type,source_id,source_status,
+        outcome,progress_before,progress_after,observation_id,created_at) VALUES
         ('one','private-goal','action',?,'succeeded','progress',0.1,0.15,?,?)""",
         (index, f"obs{index}", index),
     )
 
 
 def review(
-    c: sqlite3.Connection, positive: list[str], negative: list[str], subject: str = "one"
+    c: sqlite3.Connection,
+    positive: list[str],
+    negative: list[str],
+    subject: str = "one",
+    *,
+    day: int = 2,
+    belief: str = "private-belief",
 ) -> None:
     proposal = {
         "belief_revisions": [
             {
-                "belief_id": "private-belief",
+                "belief_id": belief,
                 "supporting_observation_ids": positive,
                 "counter_observation_ids": negative,
             }
@@ -84,15 +103,16 @@ def review(
         "model_call_id": "call",
         "status": "committed",
         "trigger_observation_id": "obs1",
-        "belief_ids": ["private-belief"],
+        "belief_ids": [belief],
         "prediction_ids": [],
         "summary": "private-summary",
     }
     c.execute(
         """INSERT INTO epistemic_review_runs VALUES
-        (?, 'r',1,'committed',?,?,?,'[]','private-summary','call','obs1',?)""",
+        (?, 'r',?,'committed',?,?,?,'[]','private-summary','call','obs1',?)""",
         (
             subject,
+            stamp(day),
             canonical_json(proposal),
             content_hash(proposal),
             canonical_json(state["belief_ids"]),
@@ -161,7 +181,9 @@ def test_old_attempt_is_not_a_milestone_and_invalid_current_receipt_is_unavailab
     db: sqlite3.Connection,
 ) -> None:
     db.executescript("""
-        INSERT INTO autonomous_projects VALUES ('p','one','private-goal','active',1,'["measure"]');
+        INSERT INTO autonomous_projects(project_id,subject_id,goal_id,status,
+            updated_at,acceptance_criteria_json) VALUES
+            ('p','one','private-goal','active',1,'["measure"]');
         INSERT INTO autonomous_project_phases VALUES ('p','one','f','completed',3,
             'self_experiment','["measure"]',1,'a','[]');
         INSERT INTO autonomous_project_executions
@@ -196,7 +218,8 @@ def test_rolling_windows_and_forecast_scope(db: sqlite3.Connection) -> None:
         "truncated": True,
     }
     db.executemany(
-        "INSERT INTO goals VALUES ('one',?,0,'active')", [(str(i),) for i in range(GOALS)]
+        "INSERT INTO goals(subject_id,goal_id,progress,status) VALUES ('one',?,0,'active')",
+        [(str(i),) for i in range(GOALS)],
     )
     sample = goal_shadow(db, "one", deadline=float("inf"))
     assert sample["goals_truncated"] and len(sample["goals"]) == GOALS
@@ -234,7 +257,8 @@ def contract_db(db: sqlite3.Connection) -> sqlite3.Connection:
         ALTER TABLE research_search_runs ADD COLUMN accepted_source_ids_json;
         ALTER TABLE research_search_runs ADD COLUMN result_count;
         ALTER TABLE research_search_runs ADD COLUMN rounds_json;
-        INSERT INTO autonomous_projects VALUES
+        INSERT INTO autonomous_projects(project_id,subject_id,goal_id,status,
+            updated_at,acceptance_criteria_json) VALUES
             ('p','one','private-goal','completed',1,'["private-criteria"]');
         INSERT INTO autonomous_project_phases VALUES
             ('p','one','f1','completed',2,'research_note','["find"]',1,'a','[]'),
@@ -367,7 +391,8 @@ def test_project_choice_does_not_merge_old_or_foreign_contracts(
     c = contract_db
     proofs = {"f1": reading(c, 1, "one"), "f2": reading(c, 2, "two")}
     c.execute(
-        "INSERT INTO autonomous_projects VALUES ('other','two','private-goal','active',2,'[]')"
+        "INSERT INTO autonomous_projects(project_id,subject_id,goal_id,status,"
+        "updated_at,acceptance_criteria_json) VALUES ('other','two','private-goal','active',2,'[]')"
     )
     assert assess(c, proofs)["status"] == "project_supported"
     c.execute("UPDATE autonomous_projects SET status='abandoned'")
@@ -455,3 +480,334 @@ def test_measurement_is_not_proof_of_improvement(contract_db: sqlite3.Connection
     result = assess(c, {"f1": reading(c, 1, "one"), "f2": proof})
     assert result["milestones"][1]["state"] == "measurement_only"
     assert result["held"] == 1 and result["supported"] == 1
+
+
+def stamp(day: int) -> str:
+    return f"2026-07-{day:02d}T00:00:00+00:00"
+
+
+def revision(
+    c: sqlite3.Connection,
+    number: int,
+    *,
+    title: str = "private-goal-title",
+    day: int = 1,
+    obs: int | None = None,
+) -> None:
+    state = {
+        "title": title,
+        "description": "private-goal-definition",
+        "status": "active",
+        "priority": 0.3,
+        "commitment": 0.6,
+        "progress": 0.35,
+        "emotional_pressure": 0.1,
+    }
+    digest = content_hash(state)
+    causes = [] if obs is None else [f"event{obs}", f"evaluation{obs}"]
+    c.execute(
+        "INSERT INTO goal_revisions VALUES ('private-goal',?,?,?,?,?,?,?,?,?,?,?)",
+        (number, *state.values(), digest, stamp(day), canonical_json(causes)),
+    )
+    c.execute(
+        "UPDATE goals SET current_revision=?,state_hash=?,title=?,description=? "
+        "WHERE goal_id='private-goal'",
+        (number, digest, title, state["description"]),
+    )
+
+
+def bind(c: sqlite3.Connection, n: int, day: int) -> None:
+    observation(c, n, f"material{n}")
+    c.execute("INSERT INTO world_sources VALUES ('one',?,'active')", (f"src{n}",))
+    c.execute("UPDATE observations SET event_id=? WHERE observation_id=?", (f"event{n}", f"obs{n}"))
+    c.execute(
+        "UPDATE action_deliberation_runs SET created_at=? WHERE deliberation_id=?", (stamp(day), n)
+    )
+    c.execute(
+        "UPDATE outcome_evaluations SET evidence_event_id=? WHERE source_id=?",
+        (f"evaluation{n}", n),
+    )
+    revision(c, n + 2, day=day, obs=n)
+
+
+@pytest.fixture
+def standalone(db: sqlite3.Connection) -> sqlite3.Connection:
+    db.executescript("""
+        ALTER TABLE observations ADD COLUMN injection_signals_json DEFAULT '[]';
+        ALTER TABLE observations ADD COLUMN event_id;
+        ALTER TABLE action_deliberation_runs ADD COLUMN created_at;
+        ALTER TABLE outcome_evaluations ADD COLUMN evidence_event_id;
+        CREATE TABLE world_sources(subject_id,source_id,status);
+    """)
+    revision(db, 1)
+    return db
+
+
+def independent(c: sqlite3.Connection, h: ReviewHistory | None = None) -> dict[str, Any]:
+    sample = goal_shadow(c, "one", deadline=float("inf"), history=h)
+    goal = sample["goals"][0]
+    assert goal["goal_acceptance"] == "not_assessed" and goal["legacy_progress"] == 0.35
+    assert "private-" not in json.dumps(goal)
+    return dict(goal["independent"])
+
+
+def test_long_history_restart_and_same_belief_recovery(standalone: sqlite3.Connection) -> None:
+    c = standalone
+    h = ReviewHistory()
+    bind(c, 0, 1)
+    review(c, [], ["obs0"])
+    for _ in range(2 * PAGE):
+        review(c, ["unrelated"], [], day=3)
+    assert independent(c, h)["status"] == "replaying"
+    assert independent(c, h)["status"] == "replaying"
+    held = independent(c, h)
+    assert held["status"] == "counterevidence" and held["unresolved"] == 1
+    bind(c, 1, 4)
+    bind(c, 2, 5)
+    review(c, ["obs1", "obs2"], [], day=6, belief="elsewhere")
+    assert independent(c, h)["status"] == "counterevidence"
+    review(c, ["obs1"], [], day=6)
+    assert independent(c, h)["status"] == "counterevidence"
+    review(c, ["obs2"], [], day=6)
+    restored = independent(c, h)
+    assert restored["status"] == "corroborated_again" and restored["objections"] == 1
+    assert held["reference"] == restored["reference"]
+    c.execute("PRAGMA query_only=ON")
+    before = c.total_changes
+    restarted = ReviewHistory()
+    for _ in range(3):
+        replay = independent(c, restarted)
+    assert replay == restored and c.total_changes == before
+
+
+def test_redefinition_and_revert_never_reuse_previous_credit(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    bind(c, 0, 1)
+    bind(c, 1, 1)
+    review(c, ["obs0", "obs1"], [])
+    first = independent(c)
+    assert first["status"] == "corroborated"
+    revision(c, 4, day=3)
+    assert independent(c) == first
+    revision(c, 5, title="different", day=4)
+    second = independent(c)
+    assert second["previous"] == first["reference"] and second["status"] == "needs_evidence"
+    revision(c, 6, day=5)
+    third = independent(c)
+    assert third["previous"] == second["reference"] and third["reference"] != first["reference"]
+    assert third["excluded"] == 2 and third["first_revision"] == 6
+
+
+def test_replayed_material_and_invalid_source_do_not_restore(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    for n, day in enumerate((1, 3, 4)):
+        bind(c, n, day)
+    review(c, [], ["obs0"])
+    review(c, ["obs1", "obs2"], [], day=5)
+    c.execute(
+        "UPDATE observations SET content_hash=? WHERE observation_id='obs2'",
+        (content_hash("material1"),),
+    )
+    assert independent(c)["status"] == "counterevidence"
+    c.execute(
+        "UPDATE observations SET content_hash=? WHERE observation_id='obs2'",
+        (content_hash("material2"),),
+    )
+    c.execute("UPDATE world_sources SET status='blocked' WHERE source_id='src1'")
+    assert independent(c)["invalid"] == 1 and independent(c)["unresolved"] == 1
+    c.execute("UPDATE goal_revisions SET state_hash='wrong' WHERE revision_number=2")
+    assert independent(c)["status"] == "unavailable"
+
+
+def test_superseded_project_is_not_bound_to_new_definition(contract_db: sqlite3.Connection) -> None:
+    from noyra.core.goal_evidence import instant
+
+    result = assess_contract(
+        contract_db,
+        "one",
+        "private-goal",
+        {},
+        {"obs2"},
+        set(),
+        reviews_truncated=False,
+        definition_since=instant(stamp(2)),
+        deadline=float("inf"),
+    )
+    assert result == {"status": "prior_version"}
+
+
+def test_backdated_review_and_replay_are_subject_scoped(standalone: sqlite3.Connection) -> None:
+    c = standalone
+    bind(c, 0, 1)
+    bind(c, 1, 1)
+    review(c, ["obs0", "obs1"], [], day=5)
+    h = ReviewHistory()
+    assert independent(c, h)["status"] == "corroborated"
+    for _ in range(2 * PAGE):
+        review(c, [], ["obs1"], "two")
+    assert independent(c, h)["status"] == "replaying"
+    assert independent(c, h)["status"] == "corroborated"
+    review(c, [], ["obs1"], day=4)
+    assert independent(c, h)["status"] == "counterevidence"
+    assert h.links == 3
+
+
+def test_repeated_updates_cannot_silently_truncate_evidence(standalone: sqlite3.Connection) -> None:
+    c = standalone
+    for n in range(2, LIMIT * 3 + 2):
+        revision(c, n)
+    h = ReviewHistory()
+    assert independent(c, h)["status"] == "unknown_version"
+    assert independent(c, h)["status"] == "unknown_version"
+    assert independent(c, h)["status"] == "needs_evidence"
+
+
+def test_partial_history_cannot_credit_support_and_timeout_resumes(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    h = ReviewHistory()
+    bind(c, 0, 1)
+    bind(c, 1, 1)
+    review(c, ["obs0", "obs1"], [])
+    for _ in range(PAGE):
+        review(c, ["other"], [])
+    review(c, [], ["obs0"], day=3)
+    with (
+        patch("noyra.core.goal_evidence.time.monotonic", side_effect=[1.0, 3.0]),
+        pytest.raises(TimeoutError),
+    ):
+        h.advance(c, "one", 2.0)
+    assert not h.complete and h.cursor == 1 and h.links == 2
+    sample = goal_shadow(c, "one", deadline=float("inf"), history=h)
+    assert sample["review_history"] == "replaying"
+    assert sample["goals"][0]["support_only"] == 0
+    assert sample["goals"][0]["independent"]["status"] == "replaying"
+    assert independent(c, h)["status"] == "counterevidence"
+    assert h.links == 4
+    h.advance(c, "two", float("inf"))
+    assert not h.definitions and not h.support and not h.counter
+
+
+def test_late_backdated_objection_cannot_use_earlier_reviews_for_recovery(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    for n, day in enumerate((1, 4, 5)):
+        bind(c, n, day)
+    review(c, ["obs1", "obs2"], [], day=6)
+    h = ReviewHistory()
+    assert independent(c, h)["status"] == "corroborated"
+    review(c, [], ["obs0"], day=2)
+    assert independent(c, h)["status"] == "counterevidence"
+    assert independent(c) == independent(c, h)
+
+
+def test_republished_old_material_is_not_fresh_after_objection(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    for n, day in enumerate((1, 1, 4, 5)):
+        bind(c, n, day)
+    review(c, [], ["obs0"], day=2)
+    c.execute(
+        "UPDATE observations SET content_hash=? WHERE observation_id='obs2'",
+        (content_hash("material1"),),
+    )
+    review(c, ["obs2", "obs3"], [], day=6)
+    assert independent(c)["status"] == "counterevidence"
+
+
+def test_revision_pairs_survive_separate_references_but_not_split_proof(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    bind(c, 0, 1)
+    bind(c, 1, 1)
+    revision(c, 4, obs=1)
+    c.execute(
+        "UPDATE goal_revisions SET causal_source_ids_json=? WHERE revision_number=3",
+        (canonical_json(["event1"]),),
+    )
+    review(c, ["obs0", "obs1"], [])
+    assert independent(c)["status"] == "corroborated"
+    c.execute(
+        "UPDATE goal_revisions SET causal_source_ids_json=? WHERE revision_number=4",
+        (canonical_json(["evaluation1"]),),
+    )
+    assert independent(c)["status"] == "incomplete_evaluations"
+
+
+def test_previous_version_does_not_spend_new_version_capacity(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    h = ReviewHistory()
+    for n in range(LIMIT + 1):
+        bind(c, n, 1)
+    assert independent(c, h)["status"] == "unknown_version"
+    assert independent(c, h)["status"] == "replaying"
+    assert independent(c, h)["status"] == "incomplete_evaluations"
+    revision(c, LIMIT + 3, title="new terms", day=2)
+    revision(c, LIMIT + 4, day=3)
+    bind(c, LIMIT + 3, 4)
+    bind(c, LIMIT + 4, 5)
+    review(c, [f"obs{LIMIT + 3}", f"obs{LIMIT + 4}"], [], day=6)
+    assert independent(c, h)["status"] == "replaying"
+    result = independent(c, h)
+    assert result["status"] == "corroborated" and result["excluded"] == LIMIT + 1
+    assert result["observations"] == 2 and independent(c, h) == result
+
+
+def test_long_unrelated_evaluation_tail_converges_on_reopen(
+    standalone: sqlite3.Connection, tmp_path: Path
+) -> None:
+    c = standalone
+    bind(c, 0, 1)
+    bind(c, 1, 1)
+    review(c, ["obs0", "obs1"], [])
+    c.executemany(
+        "INSERT INTO outcome_evaluations(subject_id,goal_id,outcome,source_id) "
+        "VALUES ('two','foreign-goal','failure',?)",
+        [(i,) for i in range(3 * LIMIT)],
+    )
+    c.execute("CREATE INDEX goal_time ON outcome_evaluations(subject_id,goal_id,created_at DESC)")
+    c.commit()
+    path = tmp_path / "shadow.sqlite3"
+    disk = sqlite3.connect(path)
+    try:
+        c.backup(disk)
+    finally:
+        disk.close()
+    h = ReviewHistory()
+    for page in range(4):
+        ro = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        ro.row_factory = sqlite3.Row
+        try:
+            ro.execute("PRAGMA query_only=ON")
+            result = independent(ro, h)
+            assert result["status"] == ("replaying" if page < 3 else "corroborated")
+            assert ro.total_changes == 0
+        finally:
+            ro.close()
+    assert len(h.definitions["private-goal"].evaluations) == 2
+    c.execute("UPDATE world_sources SET status='blocked' WHERE source_id='src1'")
+    assert independent(c, h)["status"] == "invalidated"
+
+
+def test_backdated_action_linked_to_new_version_holds_judgment(
+    standalone: sqlite3.Connection,
+) -> None:
+    c = standalone
+    revision(c, 2, title="changed", day=2)
+    revision(c, 3, day=3)
+    bind(c, 2, 2)
+    bind(c, 3, 4)
+    bind(c, 4, 5)
+    review(c, ["obs3", "obs4"], [], day=6)
+    review(c, [], ["obs2"], day=7)
+    assert independent(c)["status"] == "incomplete_evaluations"

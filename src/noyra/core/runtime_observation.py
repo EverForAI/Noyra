@@ -17,6 +17,7 @@ from .delivery_state import delivery_attention_sample
 from .errors import IntegrityError
 from .evidence_capacity import evidence_capacity_status
 from .fair_scheduling import ScheduleState
+from .goal_evidence import ReviewHistory
 from .goal_shadow import goal_shadow
 from .recovery_budget import (
     RECOVERY_DAILY_ATTEMPTS,
@@ -398,6 +399,8 @@ class RuntimeObserver:
         self._cached_at = 0.0
         self._revision = object()
         self._cached_revision: object | None = None
+        self._review_history = ReviewHistory()
+        self._review_file: tuple[int, int] | None = None
 
     def invalidate(self) -> None:
         # The scheduler must not wait for a reader to finish collecting.
@@ -792,10 +795,17 @@ class RuntimeObserver:
             # Optional, last and within the original query budget. Missing legacy
             # tables, invalid receipts or timeouts must not erase loop health.
             try:
-                result["goal_shadow"] = goal_shadow(connection, self.subject_id, deadline=deadline)
+                stat = self.database.stat()
+                identity = (stat.st_dev, stat.st_ino)
+                if identity != self._review_file:
+                    self._review_history.reset()
+                    self._review_file = identity
+                result["goal_shadow"] = goal_shadow(
+                    connection, self.subject_id, deadline=deadline, history=self._review_history
+                )
             except (
                 sqlite3.Error,
-                TimeoutError,
+                OSError,
                 KeyError,
                 TypeError,
                 ValueError,

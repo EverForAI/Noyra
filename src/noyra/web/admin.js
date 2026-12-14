@@ -799,8 +799,22 @@ function runtimeExplanation(observation) {
   return reasons[observation.loop?.reason_code] || reasons.insufficient_evidence;
 }
 
+function independentGoalRows(rule) {
+  if (!rule) return [];
+  const labels = {unknown_version:"版本历史不足，暂停判断", unavailable:"无法核对版本或证据",
+    replaying:"正在重建证据历史，暂不认可", incomplete_evaluations:"评估关联不完整或超出容量，暂停判断",
+    needs_evidence:"缺少当前版本的关联证据", needs_review:"尚无信念支持", needs_second_source:"仍需不同信源与内容",
+    corroborated:"已交叉支持", corroborated_again:"反证后获得新支持（保留异议记录）",
+    counterevidence:"反证待复核", invalidated:"证据失效，待复核"};
+  const version = rule.reference ? `版本 ${rule.reference}（自修订 ${rule.first_revision} 起）` : "版本未知";
+  const previous = rule.previous ? `；前版 ${rule.previous}` : "";
+  const counts = Number.isInteger(rule.observations) ? `。有效观察 ${rule.observations}，去重 ${rule.distinct_contents}，未归入本版 ${rule.excluded}，失效 ${rule.invalid}；交叉支持 ${rule.corroborated} 项信念，待复核 ${rule.unresolved}/${rule.objections} 项异议` : "";
+  return [["独立证据条件", `${version}${previous}：${labels[rule.status] || "未判断"}${counts}。同一信念需不同信源且内容不同；不等于目标达成。`]];
+}
+
 function milestoneRows(contract) {
   if (!contract) return [];
+  if (contract.status === "prior_version") return [["里程碑", "项目早于本次目标调整，不沿用旧验收"]];
   if (contract.status === "no_sampled_contract") return [["里程碑", "未采到绑定项目，不从阅读次数推断达成"]];
   if (!Array.isArray(contract.milestones)) return [["里程碑", "验收依据不可用，未作判断"]];
   const kinds = {exploration:"探索", knowledge:"知识", prediction:"预测", delivery:"交付", request:"协作", experiment:"实验"};
@@ -817,7 +831,7 @@ function goalShadowRows(shadow) {
     return [["目标影子评估", "本次未取得可靠样本，不按零处理"]];
   }
   const truncated = shadow.goals_truncated || shadow.reviews_truncated || shadow.executions_truncated || shadow.goals.some(g => g?.truncated);
-  const rows = [["目标影子评估", `只读对照，不写回进度。最多展示 ${shadow.goal_limit} 个活跃目标，每个最多 ${shadow.window} 条评估；信念复核和成功执行各取主体最近 ${shadow.window} 条${truncated ? "（样本已截断）" : ""}。里程碑按当前绑定项目核对，无在途项目时取样本内最近的已结束项目；反证只触发复核，不判定目标失败。信念证据和阶段验收均不代表目标达成。`]];
+  const rows = [["目标影子评估", `只读对照，不写回进度。最多展示 ${shadow.goal_limit} 个活跃目标，每个最多 ${shadow.window} 条评估；成功执行取最近 ${shadow.window} 条；信念复核${shadow.review_history === "complete" ? "已追至当前快照" : shadow.review_history === "replaying" ? "正在分批重建" : "以当前样本为准"}${truncated ? "（样本已截断）" : ""}。里程碑按当前绑定项目核对，无在途项目时取样本内最近的已结束项目；反证只触发复核，不判定目标失败。信念证据和阶段验收均不代表目标达成。`]];
   if (!shadow.goals.length) rows.push(["活跃目标", "当前没有活跃目标"]);
   for (const g of shadow.goals) {
     if (!g || !Number.isFinite(g.legacy_progress)) {
@@ -826,9 +840,10 @@ function goalShadowRows(shadow) {
     }
     rows.push([`目标 ${g.reference} · 原进度 ${(g.legacy_progress * 100).toFixed(1)}%`,
       `评估 ${g.evaluations} 次，原指标上升 ${g.legacy_increases} 次；探索 ${g.sources} 个信源，去重后 ${g.unique_content} 份内容（相同内容重复 ${g.duplicates} 次），候选研究 ${g.candidate_runs} 次。` +
-      `信念复核：仅支持 ${g.support_only}，仅反证 ${g.counter_only}，正反并存 ${g.mixed}，窗口内未关联 ${g.unlinked}。` +
+      (shadow.review_history === "replaying" ? "信念复核：历史重建中，暂不显示分类计数。" :
+        `信念复核：仅支持 ${g.support_only}，仅反证 ${g.counter_only}，正反并存 ${g.mixed}，窗口内未关联 ${g.unlinked}。`) +
       `已验收项目阶段 ${g.accepted_phases} 个；目标本身未独立验收。`]);
-    rows.push(...milestoneRows(g.contract));
+    rows.push(...independentGoalRows(g.independent), ...milestoneRows(g.contract));
   }
   const c = shadow.subject_calibration;
   const score = c?.resolved > 0 && Number.isFinite(c.mean_brier) && Number.isFinite(c.mean_bias);

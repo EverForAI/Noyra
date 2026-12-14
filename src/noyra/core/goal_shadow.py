@@ -6,6 +6,8 @@ import sqlite3
 import time
 from typing import Any
 
+from .goal_contract import evaluate_goal
+from .goal_evidence import ReviewHistory
 from .goal_milestones import PhaseReceipt, assess_contract
 from .types import canonical_json, content_hash, strict_finite_float, strict_json_loads
 
@@ -32,64 +34,13 @@ def _checkpoint(deadline: float) -> None:
 def _reviews(
     c: sqlite3.Connection, subject: str, deadline: float
 ) -> tuple[set[str], set[str], bool]:
-    rows = c.execute(
-        """SELECT status, proposal_hash, model_call_id, trigger_observation_id, state_hash,
-                  CASE WHEN length(CAST(applied_belief_ids_json AS BLOB)) <= 4096
-                       THEN applied_belief_ids_json END AS applied_belief_ids_json,
-                  CASE WHEN length(CAST(resolved_prediction_ids_json AS BLOB)) <= 4096
-                       THEN resolved_prediction_ids_json END AS resolved_prediction_ids_json,
-                  CASE WHEN length(CAST(summary AS BLOB)) <= 80000 THEN summary END AS summary,
-                  CASE WHEN length(CAST(proposal_json AS BLOB)) <= ? THEN proposal_json END AS body
-           FROM epistemic_review_runs WHERE subject_id=?
-           ORDER BY created_at DESC, review_id DESC LIMIT ?""",
-        (_MAX_BYTES, subject, WINDOW + 1),
-    ).fetchall()
-    support: set[str] = set()
-    counter: set[str] = set()
-    for row in rows[:WINDOW]:
-        _checkpoint(deadline)
-        if row["status"] != "committed":
-            continue
-        proposal = strict_json_loads(row["body"])
-        if not isinstance(proposal, dict) or content_hash(proposal) != row["proposal_hash"]:
-            raise ValueError("invalid proposal")
-        changes = proposal["belief_revisions"]
-        if (
-            not isinstance(changes, list)
-            or len(changes) > 8
-            or not all(isinstance(r, dict) for r in changes)
-        ):
-            raise ValueError("invalid revisions")
-        beliefs = [r["belief_id"] for r in changes]
-        if not all(isinstance(i, str) and i for i in beliefs) or len(set(beliefs)) != len(beliefs):
-            raise ValueError("invalid belief ids")
-        state = {
-            "model_call_id": row["model_call_id"],
-            "status": row["status"],
-            "trigger_observation_id": row["trigger_observation_id"],
-            "belief_ids": beliefs,
-            "prediction_ids": strict_json_loads(row["resolved_prediction_ids_json"]),
-            "summary": row["summary"],
-        }
-        if (
-            content_hash(state) != row["state_hash"]
-            or canonical_json(beliefs) != row["applied_belief_ids_json"]
-        ):
-            raise ValueError("unapplied revisions")
-        for change in changes:
-            for field, target in (
-                ("supporting_observation_ids", support),
-                ("counter_observation_ids", counter),
-            ):
-                ids = change[field]
-                if (
-                    not isinstance(ids, list)
-                    or len(ids) > 16
-                    or not all(isinstance(i, str) and i for i in ids)
-                ):
-                    raise ValueError("invalid references")
-                target.update(ids)
-    return support, counter, len(rows) > WINDOW
+    history = ReviewHistory()
+    history.advance(c, subject, deadline)
+    return (
+        set(history.support) if history.complete else set(),
+        set(history.counter),
+        not history.complete,
+    )
 
 
 def _milestones(
@@ -300,7 +251,9 @@ def _goal(
     }
 
 
-def goal_shadow(c: sqlite3.Connection, subject: str, *, deadline: float) -> dict[str, Any]:
+def goal_shadow(
+    c: sqlite3.Connection, subject: str, *, deadline: float, history: ReviewHistory | None = None
+) -> dict[str, Any]:
     """Use the caller's existing read-only snapshot, budget and subject scope."""
     _checkpoint(deadline)
     goals = c.execute(
@@ -321,7 +274,14 @@ def goal_shadow(c: sqlite3.Connection, subject: str, *, deadline: float) -> dict
         "executions_truncated": False,
     }
     if selected:
-        support, counter, sample["reviews_truncated"] = _reviews(c, subject, deadline)
+        history = history or ReviewHistory()
+        history.advance(c, subject, deadline)
+        active = {g["goal_id"] for g in selected}
+        history.definitions = {g: d for g, d in history.definitions.items() if g in active}
+        support = set(history.support) if history.complete else set()
+        counter = set(history.counter)
+        sample["reviews_truncated"] = not history.complete
+        sample["review_history"] = "complete" if history.complete else "replaying"
         milestones, sample["executions_truncated"] = _milestones(
             c, subject, {g["goal_id"] for g in selected}, deadline
         )
@@ -330,6 +290,12 @@ def goal_shadow(c: sqlite3.Connection, subject: str, *, deadline: float) -> dict
             receipts = milestones[goal["goal_id"]]
             result = _goal(c, subject, goal, support, counter, len(receipts))
             try:
+                independent, boundary = evaluate_goal(
+                    c, subject, goal["goal_id"], history, deadline
+                )
+                result["independent"] = independent
+                if independent["status"] == "unknown_version":
+                    raise ValueError("unknown goal definition")
                 result["contract"] = assess_contract(
                     c,
                     subject,
@@ -338,9 +304,11 @@ def goal_shadow(c: sqlite3.Connection, subject: str, *, deadline: float) -> dict
                     support,
                     counter,
                     reviews_truncated=sample["reviews_truncated"],
+                    definition_since=boundary,
                     deadline=deadline,
                 )
             except (ValueError, TypeError, KeyError, OverflowError):
+                result.setdefault("independent", {"status": "unavailable"})
                 result["contract"] = {"status": "unavailable"}
             sample["goals"].append(result)
     _checkpoint(deadline)
