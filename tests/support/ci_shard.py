@@ -29,6 +29,25 @@ _skipped: set[str] = set()
 _active_since: float | None = None
 
 
+def _replace_progress(temporary: Path, target: Path) -> None:
+    import os
+    import time
+
+    # The parent runner reads this file while polling. On Windows an open reader
+    # can briefly deny replacement; progress is telemetry, not a test outcome.
+    # Retry short sharing violations, then retain the last valid snapshot rather
+    # than aborting the shard and losing its final test/coverage results.
+    delays = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32)
+    for attempt, delay in enumerate(delays):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if attempt == len(delays) - 1:
+                return
+            time.sleep(delay)
+
+
 def _write_progress() -> None:
     if _manifest is None:
         return
@@ -50,7 +69,18 @@ def _write_progress() -> None:
     temporary = _manifest.with_suffix(".progress.tmp")
     target = _manifest.with_suffix(".progress.json")
     temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    os.replace(temporary, target)
+    # The parent runner reads this file while polling. On Windows an open reader
+    # can briefly deny replacement; progress is telemetry, not a test outcome.
+    # Retry short sharing violations, then keep the last valid snapshot rather
+    # than aborting the shard and discarding coverage/results.
+    for attempt, delay in enumerate((0.01, 0.02, 0.04, 0.08, 0.16, 0.32)):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if attempt == 5:
+                return
+            time.sleep(delay)
 
 
 @pytest.hookimpl(trylast=True)

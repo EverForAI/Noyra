@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -170,3 +171,93 @@ def test_ci_job_keeps_matrix_and_runs_fast_quality_checks_before_full_suite() ->
     assert sum("-f cyclonedx-json" in step for step in audit_steps) == 1
     assert "name: sbom-${{ matrix.os }}-${{ matrix.python-version }}" in test_job
     assert "fail-fast: false" in test_job
+
+
+def test_incomplete_host_git_environment_is_removed_from_test_workers() -> None:
+    environment = {
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "credential.helper",
+        "GIT_CONFIG_VALUE_0": "",
+        "GIT_CONFIG_KEY_1": "core.autocrlf",
+        "GIT_CONFIG_VALUE_1": "false",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    load_runner().sanitize_git_config_environment(environment)
+    assert not any(
+        key == "GIT_CONFIG_COUNT"
+        or key.startswith("GIT_CONFIG_KEY_")
+        or key.startswith("GIT_CONFIG_VALUE_")
+        for key in environment
+    )
+    assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
+
+
+def test_complete_host_git_environment_is_preserved_for_test_workers() -> None:
+    environment = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.autocrlf",
+        "GIT_CONFIG_VALUE_0": "false",
+    }
+    load_runner().sanitize_git_config_environment(environment)
+    assert environment == {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.autocrlf",
+        "GIT_CONFIG_VALUE_0": "false",
+    }
+
+
+def test_ci_progress_replace_retries_windows_reader_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import support.ci_shard as shard
+
+    temporary = tmp_path / "progress.tmp"
+    target = tmp_path / "progress.json"
+    temporary.write_text("new", encoding="utf-8")
+    target.write_text("old", encoding="utf-8")
+    real_replace = os.replace
+    calls = 0
+
+    def replace_with_transient_lock(
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        destination: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise PermissionError("simulated Windows sharing violation")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace_with_transient_lock)
+    monkeypatch.setattr(time, "sleep", lambda _delay: None)
+    shard._replace_progress(temporary, target)
+    assert calls == 3
+    assert target.read_text(encoding="utf-8") == "new"
+    assert not temporary.exists()
+
+
+def test_ci_progress_replace_failure_keeps_valid_snapshot_and_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import support.ci_shard as shard
+
+    temporary = tmp_path / "progress.tmp"
+    target = tmp_path / "progress.json"
+    temporary.write_text("new", encoding="utf-8")
+    target.write_text("old", encoding="utf-8")
+    attempts = 0
+
+    def permanently_locked(
+        _source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        _destination: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError("simulated persistent Windows sharing violation")
+
+    monkeypatch.setattr(os, "replace", permanently_locked)
+    monkeypatch.setattr(time, "sleep", lambda _delay: None)
+    shard._replace_progress(temporary, target)
+    assert attempts == 6
+    assert target.read_text(encoding="utf-8") == "old"
+    assert temporary.exists()

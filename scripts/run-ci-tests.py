@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,37 @@ from pathlib import Path
 from typing import TextIO
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def sanitize_git_config_environment(environment: dict[str, str]) -> None:
+    """Drop indexed Git overrides that cannot survive Windows env serialization.
+
+    Desktop hosts can inject GIT_CONFIG_COUNT/KEY_n/VALUE_n for their own Git
+    traffic. Windows may expose an empty VALUE_n to Python but omit it from the
+    child process environment, making every spawned Git command fail before it
+    can use its own repository configuration. Test workers are hermetic and do
+    not need host credential helpers, so remove the malformed indexed block.
+    """
+    raw_count = environment.get("GIT_CONFIG_COUNT")
+    if raw_count is None:
+        return
+    try:
+        count = int(raw_count)
+    except ValueError:
+        return
+    if not 0 <= count <= 256:
+        return
+    malformed = any(
+        not environment.get(f"GIT_CONFIG_KEY_{index}")
+        or not environment.get(f"GIT_CONFIG_VALUE_{index}")
+        for index in range(count)
+    )
+    if not malformed:
+        return
+    environment.pop("GIT_CONFIG_COUNT", None)
+    for name in tuple(environment):
+        if re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_\d+", name):
+            environment.pop(name, None)
 
 
 def verify_manifests(folder: Path, count: int) -> int:
@@ -114,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
             scratch = scratch_run / f"tmp-{index}"
             scratch.mkdir()
             environment = dict(os.environ)
+            sanitize_git_config_environment(environment)
             environment.update(
                 PYTHONPATH=os.pathsep.join(
                     (str(ROOT / "tests"), str(ROOT / "src"), environment.get("PYTHONPATH", ""))
