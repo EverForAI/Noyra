@@ -86,6 +86,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, choices=(1, 2), default=2)
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--temp-root",
+        type=Path,
+        help="short, isolated parent for worker temp/bytecode (useful on Windows)",
+    )
     parser.add_argument("pytest_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     pytest_args = args.pytest_args
@@ -95,12 +100,18 @@ def main(argv: list[str] | None = None) -> int:
     parent.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="noyra-ci-", dir=parent)).resolve()
     print(f"CI test evidence: {folder}", flush=True)
+    scratch_parent = folder
+    if args.temp_root is not None:
+        scratch_parent = args.temp_root.expanduser().resolve()
+        scratch_parent.mkdir(parents=True, exist_ok=True)
+    scratch_run = Path(tempfile.mkdtemp(prefix="noyra-ci-workers-", dir=scratch_parent))
+    print(f"CI test scratch: {scratch_run}", flush=True)
     processes: list[subprocess.Popen[bytes]] = []
     logs: list[TextIO] = []
     codes: list[int] = []
     try:
         for index in range(args.workers):
-            scratch = folder / f"tmp-{index}"
+            scratch = scratch_run / f"tmp-{index}"
             scratch.mkdir()
             environment = dict(os.environ)
             environment.update(

@@ -83,7 +83,9 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
             "--workers",
             "2",
             "--output-dir",
-            str(tmp_path / "evidence"),
+            str(tmp_path / "nested" / "evidence"),
+            "--temp-root",
+            str(tmp_path / "short scratch"),
             "--",
             str(sample),
             "--rootdir",
@@ -100,8 +102,13 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
     )
     assert result.returncode == int(fail), result.stdout + result.stderr
     assert f"=== CI shard 0: exit {int(fail)} ===" in result.stdout
+    scratch_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("CI test scratch:")
+    )
+    scratch = Path(scratch_line.removeprefix("CI test scratch: ")).resolve()
+    assert scratch.is_relative_to((tmp_path / "short scratch").resolve())
     assert "=== CI shard 1: exit 0 ===" in result.stdout
-    evidence = next((tmp_path / "evidence").glob("noyra-ci-*"))
+    evidence = next((tmp_path / "nested" / "evidence").glob("noyra-ci-*"))
     assert load_runner().verify_manifests(evidence, 2) == 4
     for index in range(2):
         progress = json.loads(
