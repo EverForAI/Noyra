@@ -791,6 +791,10 @@ _OWNERSHIP_GRAPHS[123] = {
 _OWNERSHIP_GRAPHS[124] = _OWNERSHIP_GRAPHS[123]
 # Schema 125 adds guarded entity graph redaction without changing ownership.
 _OWNERSHIP_GRAPHS[125] = _OWNERSHIP_GRAPHS[124]
+_OWNERSHIP_GRAPHS[126] = {
+    **_OWNERSHIP_GRAPHS[125],
+    "memory_fts_locator": _OWNERSHIP_GRAPHS[125]["memory_fts"],
+}
 
 
 @dataclass(frozen=True)

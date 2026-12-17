@@ -349,6 +349,23 @@ function formatTimestamp(value) { if (!value) return "无"; const parsed = new D
 function shortFingerprint(value) { const fingerprint = String(value || ""); return fingerprint ? `${fingerprint.slice(0, 12)}…` : "未知"; }
 
 let upgradeTaskMismatchSince = null;
+let upgradeSubmitting = false;
+let upgradeConfirmedTarget = null;
+async function expectedUpgradeId(target, key) {
+  // Same public request identity as UpgradeManager.start. No persisted key.
+  async function digest(text) {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return (await digest(`${target}:${await digest(key)}`)).slice(0, 32);
+}
+function matchesUpgradeTask(state) {
+  if (!state || !Object.hasOwn(upgradeStatusLabels, state.status)) return false;
+  if (state.status === "idle") return !upgradeTaskId;
+  if (typeof state.task_id !== "string" || !state.task_id) return false;
+  return !upgradeTaskId || (state.task_id === upgradeTaskId &&
+    (!upgradeConfirmedTarget || state.target_sha === upgradeConfirmedTarget));
+}
 const UPGRADE_TASK_MISMATCH_TIMEOUT_MS = 10 * 60 * 1000;
 const upgradeActiveStatuses = new Set(["queued", "running", "rolling_back"]);
 const upgradeStatusLabels = { idle: "空闲", queued: "等待服务器开始", running: "正在升级", rolling_back: "正在恢复旧版本", completed: "升级完成", failed: "升级失败", interrupted: "升级中断" };
@@ -368,7 +385,7 @@ function scheduleUpgradePoll() {
 function renderUpgradeCheck(result) {
   upgradeCheckResult = result;
   const latest = result.latest || {};
-  const busy = upgradeTaskId !== null;
+  const busy = upgradeSubmitting || upgradeTaskId !== null;
   $("#upgrade-current-version").textContent = result.current_sha
     ? `${result.current_release} · ${String(result.current_sha).slice(0, 12)}`
     : result.current_release || "未知";
@@ -414,11 +431,12 @@ function renderUpgradeStatus(result) {
     $("#start-upgrade").disabled = true;
   } else {
     upgradeTaskId = null;
+    upgradeConfirmedTarget = null;
     $("#start-upgrade").disabled = !upgradeCheckResult?.update_available || !upgradeStatusAvailable;
   }
 }
 async function pollUpgradeStatus() {
-  if (!csrfToken) return;
+  if (upgradeSubmitting || !csrfToken) return;
   const current = beginAdminRead("upgrade-poll");
   const controller = new AbortController();
   upgradePollController = controller;
@@ -426,12 +444,14 @@ async function pollUpgradeStatus() {
     const result = await request("/api/v1/admin/upgrade/status", { signal: controller.signal });
     if (!current() || controller.signal.aborted) return;
     upgradeStatusAvailable = true;
-    if (upgradeTaskId && result.task_id !== upgradeTaskId) {
+    if (!matchesUpgradeTask(result)) {
+      upgradeStatusAvailable = false;
+      $("#start-upgrade").disabled = true;
       upgradeTaskMismatchSince ??= Date.now();
       if (Date.now() - upgradeTaskMismatchSince >= UPGRADE_TASK_MISMATCH_TIMEOUT_MS) {
         stopUpgradePolling();
         $("#upgrade-status-label").textContent = "任务状态未知";
-        $("#upgrade-status").textContent = "服务器返回了不同任务编号；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
+        $("#upgrade-status").textContent = "服务器返回的任务编号或目标版本不匹配；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
         $("#start-upgrade").disabled = true;
       } else {
         $("#upgrade-status-label").textContent = "等待服务器开始";
@@ -441,7 +461,11 @@ async function pollUpgradeStatus() {
       return;
     }
     upgradeTaskMismatchSince = null;
-    if (!upgradeTaskId && upgradeActiveStatuses.has(result.status)) upgradeTaskId = result.task_id;
+    if (!upgradeTaskId && upgradeActiveStatuses.has(result.status)) {
+      upgradeTaskId = result.task_id;
+      upgradeConfirmedTarget = result.target_sha || null;
+    }
+    beginAdminRead("upgrade-panel");
     renderUpgradeStatus(result);
     if (upgradeActiveStatuses.has(result.status)) {
       upgradePollDelay = 3000;
@@ -475,7 +499,7 @@ async function loadUpgradeCheck(quiet = false) {
     const result = await request("/api/v1/admin/upgrade/check");
     if (!current()) return null;
     renderUpgradeCheck(result);
-    if (!quiet) setStatus("#upgrade-status", result.update_available ? "已找到可升级版本，请核对信息后手动确认。" : "当前已经是最新版本。");
+    if (!quiet && !upgradeTaskId && !upgradeSubmitting) setStatus("#upgrade-status", result.update_available ? "已找到可升级版本，请核对信息后手动确认。" : "当前已经是最新版本。");
     return result;
   } catch (error) {
     if (!current()) return null;
@@ -495,6 +519,7 @@ async function loadUpgradeCheck(quiet = false) {
   }
 }
 async function loadUpgradePanel() {
+  if (upgradeSubmitting) return;
   const current = beginAdminRead("upgrade-panel");
   try {
     const installed = await request("/api/v1/admin/upgrade/installed");
@@ -522,18 +547,24 @@ async function loadUpgradePanel() {
   if (statusResult.status === "fulfilled") {
     upgradeStatusAvailable = true;
     const state = statusResult.value;
-    if (upgradeTaskId && state.task_id !== upgradeTaskId) {
+    if (!matchesUpgradeTask(state)) {
+      upgradeStatusAvailable = false;
       upgradeTaskMismatchSince ??= Date.now();
       if (Date.now() - upgradeTaskMismatchSince >= UPGRADE_TASK_MISMATCH_TIMEOUT_MS) {
         stopUpgradePolling();
         $("#upgrade-status-label").textContent = "任务状态未知";
-        $("#upgrade-status").textContent = "服务器返回了不同任务编号；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
+        $("#upgrade-status").textContent = "服务器返回的任务编号或目标版本不匹配；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
       } else startUpgradePolling();
       $("#start-upgrade").disabled = true;
       return;
     }
     upgradeTaskMismatchSince = null;
-    if (upgradeActiveStatuses.has(state.status)) upgradeTaskId = state.task_id;
+    if (!upgradeTaskId && upgradeActiveStatuses.has(state.status)) {
+      upgradeTaskId = state.task_id;
+      upgradeConfirmedTarget = state.target_sha || null;
+    }
+    beginAdminRead("upgrade-poll");
+    stopUpgradePolling();
     renderUpgradeStatus(state);
     if (upgradeActiveStatuses.has(state.status)) {
       upgradePollDelay = 3000;
@@ -564,39 +595,63 @@ async function checkUpgradeVersion() {
   }
 }
 function requestUpgradeConfirmation() {
-  if (!upgradeCheckResult?.update_available) return;
-  $("#upgrade-confirmation-sha").textContent = upgradeCheckResult.latest.short_sha || upgradeCheckResult.latest.sha;
+  if (!upgradeCheckResult?.update_available || upgradeSubmitting || upgradeTaskId || !upgradeStatusAvailable) return;
+  upgradeConfirmedTarget = upgradeCheckResult.latest.sha;
+  $("#upgrade-confirmation-sha").textContent = upgradeCheckResult.latest.short_sha || upgradeConfirmedTarget;
   $("#upgrade-confirmation").showModal();
 }
 async function confirmUpgrade() {
   const current = beginAdminAction();
   const button = $("#confirm-upgrade");
-  if (!upgradeCheckResult?.update_available || !csrfToken) return;
+  const target = upgradeConfirmedTarget;
+  if (upgradeSubmitting || upgradeTaskId || !upgradeStatusAvailable || !csrfToken) return;
+  if (!target || !upgradeCheckResult?.update_available || upgradeCheckResult.latest.sha !== target) {
+    $("#upgrade-confirmation").close();
+    setStatus("#upgrade-status", "目标版本已变化，请重新检查并确认。", true);
+    return;
+  }
+  upgradeSubmitting = true;
   button.disabled = true;
+  $("#start-upgrade").disabled = true;
+  stopUpgradePolling();
+  beginAdminRead("upgrade-poll");
+  beginAdminRead("upgrade-panel");
+  beginAdminRead("upgrade-check");
+  let expected = null;
   try {
+    const key = crypto.randomUUID();
+    expected = await expectedUpgradeId(target, key);
+    if (!current()) return;
     const result = await request("/api/v1/admin/upgrade", {
       method: "POST",
-      body: JSON.stringify({
-        target_sha: upgradeCheckResult.latest.sha,
-        reason: "管理员已确认升级",
-        idempotency_key: crypto.randomUUID(),
-      }),
+      body: JSON.stringify({target_sha: target, reason: "管理员已确认升级", idempotency_key: key}),
     });
     if (!current()) return;
-    $("#upgrade-confirmation").close();
-    upgradeTaskId = result.task_id;
+    if (result?.task_id !== expected || result.target_sha !== target) throw new Error("upgrade_receipt_unknown");
     setStatus("#upgrade-status", "升级任务已提交。服务器会在后台继续运行，页面关闭后不会取消。请勿再次发起升级。");
     $("#upgrade-status-label").textContent = upgradeStatusLabels[result.status] || "等待后台任务";
-    $("#start-upgrade").disabled = true;
-    upgradePollDelay = 1500;
-    startUpgradePolling();
   } catch (error) {
     if (!current()) return;
-    if (error.status === 401) await logout();
-    else setStatus("#upgrade-status", errorText(error), true);
+    if (error.status === 401) { await logout(); return; }
+    if (!expected || [400, 403, 409, 422].includes(error.status)) {
+      $("#upgrade-confirmation").close();
+      upgradeConfirmedTarget = null;
+      upgradeStatusAvailable = false;
+      setStatus("#upgrade-status", errorText(error), true);
+      startUpgradePolling();
+      return;
+    }
+    setStatus("#upgrade-status", "未能确认提交结果，正在按原任务编号核对。请勿重复提交。", true);
+    $("#upgrade-status-label").textContent = "任务状态未知";
   } finally {
-    if (current()) button.disabled = false;
+    if (current()) { upgradeSubmitting = false; button.disabled = false; }
   }
+  if (!current()) return;
+  $("#upgrade-confirmation").close();
+  upgradeTaskId = expected;
+  upgradeTaskMismatchSince = null;
+  upgradePollDelay = 1500;
+  startUpgradePolling();
 }
 
 function renderModelKey(item, key) {
@@ -620,7 +675,7 @@ async function login(event) {
     const result = await request("/admin/session", { method: "POST", body: JSON.stringify({ token }) });
     if (activeLoginAttempt !== attempt || attempt.session !== adminSessionGeneration) return;
     attempt.session = ++adminSessionGeneration;
-    stopUpgradePolling(); upgradeTaskId = null; upgradeStatusAvailable = false; upgradeCheckResult = null;
+    stopUpgradePolling(); upgradeSubmitting = false; upgradeConfirmedTarget = null; upgradeTaskMismatchSince = null; upgradeTaskId = null; upgradeStatusAvailable = false; upgradeCheckResult = null;
     csrfToken = result.csrf_token;
     $("#login-token").value = "";
     $("#login-shell").hidden = true; $("#admin-shell").hidden = false;
@@ -643,7 +698,7 @@ async function logout() {
   const previousToken=csrfToken;csrfToken="";
   stopUpgradePolling();stopRuntimeLogPolling();clearChat();clearWallet();clearPublicPublications();overviewLoadVersion++;modelLoadVersion++;
   renderedModels.clear();projectRecoveryRecords.clear();projectRecoveryPending.clear();
-  runtimeLogCursor=null;runtimeLogBrowsingHistory=false;upgradeTaskId=null;upgradeStatusAvailable=false;upgradeCheckResult=null;
+  runtimeLogCursor=null;runtimeLogBrowsingHistory=false;upgradeSubmitting=false;upgradeConfirmedTarget=null;upgradeTaskMismatchSince=null;upgradeTaskId=null;upgradeStatusAvailable=false;upgradeCheckResult=null;
   publicPostCursor="";publicPostRows=[];publicPostActionKeys.clear();publicPostLoadVersion++;
   channelBindings=[]; modelPageOffset=0; usageResourcePage=0; usageLoadVersion++; usageResourceVersion++; healthLoadVersion++; healthPages.model=0; healthPages.search=0; renderedModelQuery=null;
   for(const id of ["world-acquisition-summary","world-acquisition-status","model-list","runtime-log-list","lifecycle-summary","lifecycle-timeline","public-post-review-list","overview-attention","overview-observation","overview-events","overview-lifecycle","overview-metrics","cognition-summary","storage-summary","search-provider-list","capability-list","channel-list","binding-list","migration-policy-summary","migration-target-list","migration-proposal-list","migration-task-list","runtime-summary","project-recovery-list","public-post-usage","setup-guide-list","model-observability-summary","model-provider-health-list","search-provider-health-list","retention-summary","upgrade-log-summary","upgrade-confirmation-sha"])$("#"+id).replaceChildren();
@@ -822,8 +877,121 @@ function milestoneRows(contract) {
     duplicate:"内容重复", dependency_held:"前置条件未满足", missing_receipt:"未采到验收回执", incomplete_history:"复核历史不完整",
     forecast_false:"预测命题未成立", unconfirmed:"未找到信念支持", intent_only:"仅已发起请求", measurement_only:"仅记录测量"};
   const statuses = {planned:"已规划",paused:"已暂停",blocked:"受阻",review_required:"需复核", project_supported:"项目阶段均有依据", in_progress:"进行中", abandoned:"项目已放弃"};
-  const details = contract.milestones.map(m => `第 ${m.position} 阶段（${kinds[m.kind] || "其他"}，${m.criteria} 项条件）：${labels[m.state] || "未确认"}`);
+  const details = contract.milestones.map(m => {
+    const label = `第 ${m.position} 阶段（${kinds[m.kind] || "其他"}，${m.criteria} 项条件）：${labels[m.state] || "未确认"}`;
+    const r = m.research;
+    if (!r || !["knowledge", "exploration"].includes(m.kind)) return label;
+    const valid = n => Number.isSafeInteger(n) && n >= 0 && n <= r.reads;
+    if (!valid(r.reads) || !r.reads || r.reads > 12 || !valid(r.sources) || !valid(r.distinct) ||
+        !valid(r.repeated) || r.repeated > r.distinct) return `${label}，研究证据不可用`;
+    const links = valid(r.support) && valid(r.counter) ? `支持引用 ${r.support}、反证引用 ${r.counter}` : "复核历史未就绪";
+    return `${label}，核对阅读 ${r.reads} 次、来源 ${r.sources} 个、去重材料 ${r.distinct} 份，其中前序已计入 ${r.repeated} 份；${links}（可重叠，不证明目标修订）`;
+  });
   return [[`里程碑 ${contract.reference}`, `${statuses[contract.status] || "未确认"} · ${contract.criteria} 项项目条件；当前有依据 ${contract.supported}/${details.length}，已完成但暂不计入 ${contract.held}。${details.join("；")}`]];
+}
+
+function researchTrendRows(observation) {
+  if (!observation.exploration?.truncated) return [];
+  const t = observation.research_trend;
+  const missing = [["较长研究窗口", "本次未核全较早记录，不能据此排除积压"]];
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (t?.status !== "ok" || t.limit !== 32 || !count(t.runs) || t.runs <= 8 || t.runs > 32 ||
+      ![t.clean,t.distinct,t.unprocessed,t.unverified,t.waiting,t.pending].every(count) ||
+      t.distinct > t.clean || t.unprocessed > t.clean || t.pending + t.waiting > t.runs ||
+      t.unverified > t.runs || !Array.isArray(t.coverage) || t.coverage.length > t.runs * 2 ||
+      !Number.isFinite(Date.parse(t.since)) || !(Date.parse(t.since) <= Date.parse(t.until))) return missing;
+  const refs = new Set(), gaps = [];
+  let suggested = 0, selected = 0;
+  for (const g of t.coverage) {
+    if (typeof g?.reference !== "string" || !/^[a-f0-9]{10}$/.test(g.reference) || refs.has(g.reference) ||
+        !count(g.suggested) || !count(g.selected) || !(g.suggested || g.selected)) return missing;
+    refs.add(g.reference);
+    suggested += g.suggested; selected += g.selected;
+    if (!g.selected) gaps.push(`${g.reference}（建议 ${g.suggested} 次）`);
+  }
+  if (suggested !== selected || selected + t.waiting > t.runs) return missing;
+  const now = Date.parse(observation.observed_at), first = Date.parse(t.oldest_pending_at);
+  const age = t.pending && first >= Date.parse(t.since) && first <= Date.parse(t.until) && first <= now
+    ? `，最早待评研究距今 ${Math.floor((now-first)/60000)} 分钟` : t.pending ? "，时长未知" : "";
+  return [["较长研究窗口", `最近 ${t.runs} 轮独立研究${t.truncated ? "（已截断）" : ""}，${formatTimestamp(t.since)} 至 ${formatTimestamp(t.until)}。含最近 8 轮，不重复相加。等待 ${t.waiting} 轮，待评 ${t.pending} 轮${age}；阅读未核全 ${t.unverified} 轮，已核对干净阅读 ${t.clean} 次、去重 ${t.distinct} 份，仍待分析 ${t.unprocessed} 次。`],
+    ["建议与选择", `窗口内仅建议未选 ${gaps.length} 个目标${gaps.length ? "：" + gaps.slice(0,4).join("、") : ""}。按目标编号统计，可能跨修订；不判断是否应当选择。`]];
+}
+
+function researchUsageText(usage, tokens) {
+  const fields = ["planner_tokens", "auxiliary_tokens", "reserved_tokens", "provider_microusd",
+    "estimated_microusd", "legacy_microusd", "reserved_microusd"];
+  if (!usage || !fields.every(k => typeof usage[k] === "string" && /^\d{1,24}$/.test(usage[k])) ||
+      !Number.isSafeInteger(usage.external_actions) || usage.external_actions < 0 ||
+      typeof usage.partial !== "boolean" || typeof usage.cost_complete !== "boolean" ||
+      BigInt(usage.planner_tokens) + BigInt(usage.auxiliary_tokens) !== BigInt(tokens)) return "费用归属未取得";
+  const usd = k => formatMicroUsd(usage[k]);
+  const external = usage.external_actions ? `；外部搜索 ${usage.external_actions} 次，费用另计` : "";
+  const gap = usage.partial || !usage.cost_complete || usage.external_actions ? "；费用不完整" : "";
+  return `规划 ${usage.planner_tokens}、辅助 ${usage.auxiliary_tokens} Tokens；模型 USD：供应商记录 ${usd("provider_microusd")}、估算 ${usd("estimated_microusd")}、旧记录 ${usd("legacy_microusd")}；未决预留 ${usage.reserved_tokens} Tokens / ${usd("reserved_microusd")} USD（不计为已消费）${external}${gap}`;
+}
+
+function explorationWindowRows(sample, observation) {
+  const w = sample.window, runs = sample.runs;
+  const unknown = [["探索成效", "窗口证据不足，不能判断成效"]];
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (!w || !Array.isArray(w.coverage) || w.coverage.length > 2 * runs.length ||
+      ![w.pending,w.waiting,w.distinct,w.analyzed_distinct].every(count) ||
+      w.pending !== runs.filter(r => r.benefit === "pending_evaluation").length ||
+      w.pending + w.waiting > runs.length || w.analyzed_distinct > w.distinct ||
+      w.distinct > runs.reduce((sum,r) => sum + r.clean,0)) return unknown;
+  const rows = [], refs = new Set();
+  let suggested = 0, selected = 0, missed = 0;
+  const goals = observation?.goal_shadow;
+  const active = goals?.status === "ok" && goals.scope === "active_goal_shadow_v1" && Array.isArray(goals.goals) ? goals.goals : [];
+  for (const g of w.coverage) {
+    if (typeof g?.reference !== "string" || !/^[a-f0-9]{10}$/.test(g.reference) || refs.has(g.reference) ||
+        !count(g.suggested) || !count(g.selected) || (!g.selected && !g.suggested) ||
+        (g.distinct !== null && (!count(g.distinct) || g.distinct > w.distinct || !g.selected))) return unknown;
+    refs.add(g.reference);
+    suggested += g.suggested; selected += g.selected;
+    if (!g.selected) missed++;
+    const matches = active.filter(item => item?.reference === g.reference);
+    const goal = matches.length === 1 ? matches[0] : null;
+    const comparison = new Map([["review_evidence","反证或失效，需复核"],["different_scope","范围不同，不比较"],
+      ["corroborated","进度上升且有交叉支持"],["support_without_increase","有支持但未见进度上升"],
+      ["increase_without_corroboration","进度上升但缺少佐证"],["insufficient","佐证不足"]]);
+    const phases = count(goal?.accepted_phases) ? `，已验收阶段 ${goal.accepted_phases}` : "";
+    rows.push([`探索覆盖 ${g.reference}`, `建议 ${g.suggested} 次，实际选择 ${g.selected} 次（不含等待）；${!g.selected ? "窗口内未选，不等于长期失访" : g.distinct === null ? "材料未核全" : `去重材料 ${g.distinct} 份`}。目标侧：${comparison.get(goal?.progress_comparison) || "无可比证据"}${phases}。不同窗口，不归因于本轮研究。`]);
+  }
+  if (suggested !== selected || selected + w.waiting > runs.length || missed !== sample.suggested_only) return unknown;
+  const since = Date.parse(w.oldest_pending_at), observed = Date.parse(observation?.observed_at);
+  const age = w.pending && Number.isFinite(since) && observed >= since ? `，最早待评研究已过去 ${Math.floor((observed-since)/60000)} 分钟` : w.pending ? "，时长未知" : "";
+  const complete = runs.every(r => r.verified === true);
+  const signal = !complete ? "阅读回执不完整" : !w.distinct ? "未见可核对的干净材料" :
+    w.analyzed_distinct < w.distinct ? "有材料尚未确认分析" : "已见分析记录，不能据此认定目标达成";
+  const repeat = complete && w.distinct > 0 && runs.filter(r => r.clean > 0).length >= 3 && w.distinct === 1 ? "；多轮仅见同一份材料，建议复核来源" : "";
+  const runtime = new Map([["planned_sleep","计划休息"],["waiting","计划等待"],["blocked","运行受阻"],["paused","人工暂停"],["running","近期循环成功"]]);
+  rows.unshift(["探索成效", `${runtime.get(observation?.autonomy?.status) || "运行状态另见概览"}。独立研究窗口：${signal}${repeat}；已核对去重材料 ${w.distinct} 份，其中已分析 ${w.analyzed_distinct} 份；等待 ${w.waiting} 轮，待评价 ${w.pending} 轮${age}。不是全历史统计。`]);
+  return rows;
+}
+
+function explorationRows(sample, observation) {
+  const missing = [["自主探索追踪", "未取得完整样本，不按零处理"]];
+  if (sample?.status !== "ok" || sample.limit !== 8 || !Array.isArray(sample.runs) || sample.runs.length > 8 ||
+      !Number.isInteger(sample.suggested_only) || sample.suggested_only < 0 || sample.suggested_only > sample.runs.length) return missing;
+  if (!sample.runs.length) return [["自主探索追踪", "未采到有关联回执的独立研究，不代表没有其他探索活动"]];
+  const labels = new Map([["pending_evaluation","等待评价"],["candidate_sources_only","发现候选信源"],
+    ["no_new_sources","未发现新信源"],["failed","研究失败"],["ignored","未参与学习"],["not_evaluated","暂无正式评价"]]);
+  const rows = [["自主探索追踪", `按提交顺序展示最近 ${sample.runs.length} 次有关联回执的独立研究${sample.truncated ? "（已截断）" : ""}。窗口内有 ${sample.suggested_only} 个目标仅被建议、未见实际选择。信念引用可以重叠，预测结算不代表预测正确或目标达成。`]];
+  const ref = value => typeof value === "string" && /^[a-f0-9]{10}$/.test(value);
+  for (const [index, run] of sample.runs.entries()) {
+    if (!run || !ref(run.suggested) || (run.actual !== null && !ref(run.actual)) || typeof run.tokens !== "string" || !/^\d{1,24}$/.test(run.tokens) ||
+        ![run.reads,run.clean,run.distinct,run.analyzed,run.forecasts,run.resolved,run.missing_receipts,run.unsettled].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        run.clean > run.reads || run.distinct > run.clean || run.analyzed > run.clean || run.resolved > run.forecasts || run.missing_receipts > run.analyzed) return missing;
+    const links = [run.support,run.counter].every(n => Number.isInteger(n) && n >= 0 && n <= run.analyzed)
+      ? `支持引用 ${run.support}、反证引用 ${run.counter}` : "信念历史未就绪";
+    const evidence = run.verified === true
+      ? `阅读 ${run.reads}，无注入信号 ${run.clean}，本轮去重 ${run.distinct}${Number.isInteger(run.also_in_newer_runs) && run.also_in_newer_runs > 0 && run.also_in_newer_runs <= run.distinct ? `（其中 ${run.also_in_newer_runs} 份也见于同目标较新轮次）` : ""}，已分析 ${run.analyzed}；${links}；可核对预测 ${run.forecasts}，已结算 ${run.resolved}${run.missing_receipts ? `，另有 ${run.missing_receipts} 条观察缺少创建回执` : ""}`
+      : "缺少可核对的阅读回执，不推断后续收益";
+    const cost = run.usage_complete === true ? `${run.tokens} Tokens` : `已知 ${run.tokens} Tokens（用量不完整）`;
+    rows.push([`研究 ${index+1} · ${labels.get(run.benefit) || "未确认"}`,`建议 ${run.suggested} → 实际 ${run.actual || "未绑定"}。${evidence}。${cost}，未决尝试 ${run.unsettled}；非账单。${researchUsageText(run.usage, run.tokens)}`]);
+  }
+  return [rows[0], ...explorationWindowRows(sample, observation), ...rows.slice(1)];
 }
 
 function cognitionQueueRows(sample) {
@@ -860,6 +1028,15 @@ function goalShadowRows(shadow) {
         `信念复核：仅支持 ${g.support_only}，仅反证 ${g.counter_only}，正反并存 ${g.mixed}，窗口内未关联 ${g.unlinked}。`) +
       `已验收项目阶段 ${g.accepted_phases} 个；目标本身未独立验收。`]);
     rows.push(...independentGoalRows(g.independent), ...milestoneRows(g.contract));
+    const comparison = new Map([
+      ["review_evidence", "存在反证或失效材料，先复核，不自动下调进度"],
+      ["different_scope", "目标版本已变化或窗口被截断，不直接比较"],
+      ["corroborated", "进度有上升，关联信念也有交叉支持；不证明目标已完成"],
+      ["support_without_increase", "有关联信念获得交叉支持，窗口内未见进度上升"],
+      ["increase_without_corroboration", "进度有上升，尚未见关联信念获得交叉支持"],
+      ["insufficient", "暂无足够证据作比较"],
+    ]);
+    rows.push(["进度与证据对照",comparison.get(g.progress_comparison) || "证据历史不完整，暂不判断"]);
   }
   const c = shadow.subject_calibration;
   const score = c?.resolved > 0 && Number.isFinite(c.mean_brier) && Number.isFinite(c.mean_bias);
@@ -902,6 +1079,8 @@ function renderRuntimeObservation(observation,state) {
     ["临时恢复保护",observation.autonomy_observation !== "ok" ? "未取得有效恢复观测，不按正常处理" : !recovery ? "未触发，按正常资源预算运行" : recovery.active ? `恢复中：近 24 小时保守预留 ${recovery.reserved_attempts_rolling_day} 次尝试；稳定恢复后自动退出，非供应商账单` : "稳定恢复条件已满足，已自动退出临时限额"],
     ["工作流服务",observation.autonomy_observation !== "ok" || !observation.workflow_schedule ? "未取得有效调度观测" : `调度轮次 ${observation.workflow_schedule.turn}；${observation.workflow_schedule.clock_status === "wall_clock_behind_history" ? "时钟落后于历史，历史时间与预算保持原口径" : "时钟无已记录回拨"}；${Object.entries(observation.workflow_schedule.workflows || {}).map(([name,row])=>`${name}：最近考虑 ${formatTimestamp(row.last_considered_at)} / 最近有效进展 ${formatTimestamp(row.last_progress_at)}；执行 ${row.did_execute === true ? "已确认" : "未确认"}；状态变化 ${row.state_changed === true ? "是" : row.state_changed === false ? "否" : "未知"}；新增证据 ${row.evidence_gain === true ? "是" : row.evidence_gain === false ? "否" : "未知"}；目标进度指标 ${row.goal_progress === true ? "有增长信号（非目标验收）" : row.goal_progress === false ? "无增长信号" : "未知"}；可用于学习 ${row.learning_eligible === true ? "是" : row.learning_eligible === false ? "否" : "未知"}${row.wait_reason ? `；等待原因 ${row.wait_reason}` : ""}；${row.reason}${row.next_due_at ? `；下次 ${formatTimestamp(row.next_due_at)}` : ""}`).join("；") || "暂无服务样本"}；被考虑本身不代表已执行；流程状态变化不等于获得证据或目标进展`],
     ...cognitionQueueRows(observation.queue_sample),
+    ...researchTrendRows(observation),
+    ...explorationRows(observation.exploration, observation),
     ...goalShadowRows(observation.goal_shadow),
     ["恢复退出条件", recovery ? recoveryExit : "未触发临时恢复保护"],
     ["恢复健康核验", recovery?.last_health_evaluated_at ? `${formatTimestamp(recovery.last_health_evaluated_at)}；${recovery.clock_status === "wall_clock_behind_history" ? "墙钟落后，连续健康计时已重置；不重开预算" : "按保守预留与连续健康证据判断"}` : "未记录"],

@@ -121,6 +121,26 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
             ),
             [baseline[-1]],
         )
+        with patch.object(GoalStore, "_materialize", wraps=GoalStore._materialize) as build:
+            self.assertEqual(
+                goal_store.top_ranked(self.subject_id, limit=2, statuses=statuses), baseline[:2]
+            )
+            self.assertEqual(build.call_count, 2)
+        # A non-winning row must still go through the same integrity checks.
+        original = GoalStore._verified_values
+
+        def check(row: sqlite3.Row) -> tuple[float, float, float, float, int]:
+            if row["goal_id"] == baseline[-1].goal_id:
+                raise IntegrityError("low ranked goal")
+            return original(row)
+
+        with (
+            patch.object(GoalStore, "_verified_values", side_effect=check),
+            self.assertRaisesRegex(IntegrityError, "low ranked goal"),
+        ):
+            goal_store.top_ranked(
+                self.subject_id, limit=1, statuses=statuses, goal_id=baseline[0].goal_id
+            )
         legacy_query = " ".join(f"{goal.title} {goal.description}" for goal in goals)
         self.assertGreater(len(legacy_query), MAX_RECALL_QUERY_CHARS)
         query = governance._memory_recall_query(goals)

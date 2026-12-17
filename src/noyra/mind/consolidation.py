@@ -4,26 +4,70 @@ import json
 import sqlite3
 from bisect import insort
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from noyra.core.admission import current_commit_scope
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
+from noyra.core.private_sources import assert_private_inputs_available
 from noyra.core.source_provenance import MAX_SOURCE_EVENT_IDS
 from noyra.core.types import canonical_json, content_hash, new_id, utc_now
 
 from .memory import MemoryStore
 from .types import MemoryConsolidationRecord, MemoryRecord
 
+_PAGE_SIZE = 64
+_OPTIMISTIC_MIN_ROWS = 1024
 
-@dataclass(frozen=True)
-class _ConsolidationCandidate:
-    memory: MemoryRecord
-    source_event_ids: tuple[str, ...]
+
+class _SnapshotChanged(Exception):
+    """The selected plan no longer describes the active memory set."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    memory_id: str
+    fingerprint: bytes
     access_count: int
-    last_accessed_at: str | None
+    keeper: str
+
+
+class _Plan:
+    """Disposable private metadata only. No source text, no persistent sidecar."""
+
+    def __init__(self, key: str):
+        self.key = key
+        self.cursor: int | None = None
+        self.db = sqlite3.connect(":memory:", check_same_thread=False)
+        self.db.execute("PRAGMA temp_store=MEMORY")
+        self.db.execute("""CREATE TABLE plan (
+            id TEXT PRIMARY KEY, kind TEXT, digest BLOB, fingerprint BLOB,
+            confidence REAL, salience REAL, uses INTEGER, created TEXT, updated TEXT
+        ) WITHOUT ROWID""")
+
+    def __len__(self) -> int:
+        return int(self.db.execute("SELECT COUNT(*) FROM plan").fetchone()[0])
+
+    def finish(self) -> None:
+        # Rank globally before acquiring the subject write lock. Store only
+        # non-identity mappings so the common all-unique case stays small.
+        self.db.execute("""CREATE TABLE duplicates AS SELECT id,keeper FROM (
+            SELECT id,first_value(id) OVER (PARTITION BY kind,digest ORDER BY
+                confidence DESC,salience DESC,uses DESC,created,id) keeper FROM plan
+        ) WHERE id!=keeper""")
+        self.db.execute("CREATE UNIQUE INDEX duplicate_ids ON duplicates(id)")
+        self.db.execute("CREATE INDEX plan_order ON plan(updated,id)")
+        self.db.commit()
+
+    def pages(self) -> Iterator[list[_Entry]]:
+        cursor = self.db.execute("""SELECT p.id,p.fingerprint,p.uses,coalesce(d.keeper,p.id)
+            FROM plan p LEFT JOIN duplicates d ON d.id=p.id ORDER BY p.updated,p.id""")
+        while rows := cursor.fetchmany(_PAGE_SIZE):
+            yield [_Entry(*row) for row in rows]
 
 
 class MemoryConsolidator:
@@ -39,6 +83,7 @@ class MemoryConsolidator:
         stale_after_days: float = 30,
         archive_after_days: float = 180,
         minimum_active_memories: int = 24,
+        planning_batch: int | None = None,
     ):
         self.database = database
         self.subject_id = subject_id
@@ -49,13 +94,48 @@ class MemoryConsolidator:
         self.minimum_active_memories = minimum_active_memories
         self.memories = MemoryStore(database, clock=clock)
         self.events = EventStore(database)
+        self.planning_batch = planning_batch
+        self._plan: _Plan | None = None
+        self._retry_whole = False
+
+    def discard_plan(self) -> None:
+        if self._plan is not None:
+            self._plan.db.close()
+            self._plan = None
+        self._retry_whole = False
 
     def run_due(self) -> str | None:
         latest = self.latest()
-        if not self._due_after(latest, self.clock()):
+        key = self._round_key(latest)
+        due = self._due_after(latest, self.clock())
+        if self._plan is not None and (not due or self._plan.key != key):
+            self.discard_plan()
+        if not due:
             return None
-        candidates = self._candidates()
-        return self._commit(self._round_key(latest), candidates)
+        if self.planning_batch is None or self._retry_whole:
+            plan = self._candidates()
+        else:
+            plan = self._plan if self._plan is not None else _Plan(key)
+            self._plan = None
+            try:
+                if not self._extend(plan, max(1, self.planning_batch)):
+                    self._plan = plan
+                    return None
+                plan.finish()
+            except BaseException:
+                plan.db.close()
+                raise
+        try:
+            result = self._commit(key, plan)
+            self._retry_whole = False
+            return result
+        except _SnapshotChanged:
+            # On a busy subject a multi-tick snapshot may never stabilize.
+            # Retry from one fresh snapshot next time, never in a tight loop.
+            self._retry_whole = True
+            return None
+        finally:
+            plan.db.close()
 
     @staticmethod
     def _round_key(previous: MemoryConsolidationRecord | None) -> str:
@@ -98,67 +178,197 @@ class MemoryConsolidator:
         elapsed = self._parse_time(now) - self._parse_time(latest.created_at)
         return elapsed.total_seconds() >= self.interval_seconds
 
-    def _candidates(self) -> list[_ConsolidationCandidate]:
-        with self.database.connection() as connection:
-            rows = connection.execute(
-                """SELECT m.*, COALESCE(SUM(a.access_count), 0) AS total_access_count,
-                          MAX(a.last_accessed_at) AS last_accessed_at,
-                          r.source_event_ids_json
-                   FROM memories m LEFT JOIN memory_accesses a ON a.memory_id = m.memory_id
-                   LEFT JOIN memory_revisions r
-                     ON r.memory_id = m.memory_id AND r.revision_number = m.current_revision
-                   WHERE m.subject_id = ? AND m.status = 'active'
-                   GROUP BY m.memory_id, r.source_event_ids_json
-                   ORDER BY m.updated_at, m.memory_id""",
-                (self.subject_id,),
-            )
-            candidates = []
-            for row in rows:
-                if row["source_event_ids_json"] is None:
-                    raise IntegrityError(f"memory revision is missing: {row['memory_id']}")
-                sources = json.loads(row["source_event_ids_json"])
-                if not isinstance(sources, list) or not all(
-                    isinstance(item, str) for item in sources
-                ):
-                    raise IntegrityError(f"memory sources are invalid: {row['memory_id']}")
-                candidates.append(
-                    _ConsolidationCandidate(
-                        MemoryStore._from_row(row),
-                        tuple(sources),
+    def _rows(
+        self,
+        connection: sqlite3.Connection,
+        ids: list[str] | None = None,
+        *,
+        after: int | None = None,
+        limit: int | None = None,
+    ) -> sqlite3.Cursor:
+        clause = ""
+        args: list[str | int] = [self.subject_id]
+        if ids is not None:
+            # SQLite can prefer the subject/status index for a 64-ID IN list,
+            # rescanning the entire active set for every page. Resolve only the
+            # requested primary keys, then seek those rowids in this statement.
+            markers = ",".join("?" for _ in ids)
+            clause = f" AND m.rowid IN (SELECT rowid FROM memories WHERE memory_id IN ({markers}))"
+            args.extend(ids)
+        if after is not None:
+            clause += " AND m.rowid>?"
+            args.append(after)
+        if limit is not None:
+            clause += " ORDER BY m.rowid LIMIT ?"
+            args.append(limit + 1)
+        # A rowid range scan avoids re-sorting the whole active set per tick.
+        scan = " NOT INDEXED" if limit is not None or ids is not None else ""
+        return connection.execute(
+            f"""SELECT m.rowid AS position,m.*,
+                   COALESCE((SELECT SUM(a.access_count) FROM memory_accesses a
+                   WHERE a.memory_id=m.memory_id),0) AS total_access_count,
+                   r.source_event_ids_json
+               FROM memories m{scan} LEFT JOIN memory_revisions r
+                 ON r.memory_id=m.memory_id AND r.revision_number=m.current_revision
+               WHERE m.subject_id=? AND m.status='active'"""
+            + clause,
+            args,
+        )
+
+    @staticmethod
+    def _decode(row: sqlite3.Row) -> tuple[MemoryRecord, tuple[str, ...]]:
+        memory = MemoryStore._from_row(row)
+        if row["source_event_ids_json"] is None:
+            raise IntegrityError(f"memory revision is missing: {memory.memory_id}")
+        sources = json.loads(row["source_event_ids_json"])
+        if not isinstance(sources, list) or not all(isinstance(item, str) for item in sources):
+            raise IntegrityError(f"memory sources are invalid: {memory.memory_id}")
+        return memory, tuple(sources)
+
+    @staticmethod
+    def _fingerprint(row: sqlite3.Row) -> bytes:
+        # Include raw content, stored hashes, provenance and access count.
+        # Ignore only the transient SQLite row position.
+        return bytes.fromhex(content_hash(tuple(row)[1:]))
+
+    def _extend(self, plan: _Plan, limit: int | None) -> bool:
+        with self.database.read_transaction() as connection:
+            for index, row in enumerate(self._rows(connection, after=plan.cursor, limit=limit)):
+                if index == limit:
+                    return False
+                m, _ = self._decode(row)
+                digest = bytes.fromhex(content_hash(" ".join(m.content.casefold().split())))
+                plan.db.execute(
+                    "INSERT INTO plan VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        m.memory_id,
+                        m.memory_type,
+                        digest,
+                        self._fingerprint(row),
+                        m.confidence,
+                        m.salience,
                         int(row["total_access_count"]),
-                        row["last_accessed_at"],
-                    )
+                        m.created_at,
+                        m.updated_at,
+                    ),
                 )
-        return candidates
+                plan.cursor = row["position"]
+        return True
 
-    def _commit(self, key: str, candidates: list[_ConsolidationCandidate]) -> str | None:
-        by_hash: dict[tuple[str, str], list[_ConsolidationCandidate]] = defaultdict(list)
-        for candidate in candidates:
-            normalized = " ".join(candidate.memory.content.casefold().split())
-            by_hash[(candidate.memory.memory_type, content_hash(normalized))].append(candidate)
-        duplicate_losers: dict[str, str] = {}
-        for group in by_hash.values():
-            if len(group) < 2:
-                continue
-            group.sort(
-                key=lambda item: (
-                    -item.memory.confidence,
-                    -item.memory.salience,
-                    -item.access_count,
-                    item.memory.created_at,
-                    item.memory.memory_id,
-                )
-            )
-            keeper = group[0].memory.memory_id
-            for duplicate in group[1:]:
-                duplicate_losers[duplicate.memory.memory_id] = keeper
+    def _candidates(self) -> _Plan:
+        plan = _Plan("")
+        try:
+            self._extend(plan, None)
+            plan.finish()
+            return plan
+        except BaseException:
+            plan.db.close()
+            raise
 
+    def _recheck_pages(
+        self, connection: sqlite3.Connection, candidates: _Plan
+    ) -> Iterator[tuple[_Entry, sqlite3.Row]]:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM memories WHERE subject_id=? AND status='active'",
+            (self.subject_id,),
+        ).fetchone()[0]
+        if count != len(candidates):
+            raise _SnapshotChanged
+        for page in candidates.pages():
+            rows = {
+                row["memory_id"]: row
+                for row in self._rows(connection, [item.memory_id for item in page])
+            }
+            for item in page:
+                row = rows.get(item.memory_id)
+                if row is None or self._fingerprint(row) != item.fingerprint:
+                    raise _SnapshotChanged
+                yield item, row
+            rows.clear()
+
+    @contextmanager
+    def _apply_snapshot(
+        self, candidates: _Plan
+    ) -> Iterator[tuple[sqlite3.Connection, list[tuple[str, str | None]] | None]]:
+        # A WAL read transaction can become a writer only if the snapshot is
+        # still current. Keep the same connection and transaction throughout.
+        # Never infer freshness from timestamps, a count, or a different reader.
+        if len(candidates) >= _OPTIMISTIC_MIN_ROWS:
+            with self.database.connection() as db:
+                db.execute("BEGIN")
+                try:
+                    assert_private_inputs_available(db)
+                    prepared = []
+                    for item, row in self._recheck_pages(db, candidates):
+                        # Even if the clock advances, these rows cannot be
+                        # archived or strengthened. Defer all other decisions.
+                        retained = (
+                            item.keeper == item.memory_id
+                            and (item.access_count < 3 or row["salience"] >= 0.95)
+                            and (
+                                row["memory_type"] not in {"episodic", "reflection", "prediction"}
+                                or item.access_count > 0
+                                or row["salience"] >= 0.3
+                                or row["confidence"] >= 0.55
+                            )
+                        )
+                        if retained:
+                            self._parse_time(row["updated_at"])
+                        prepared.append(
+                            (item.memory_id, new_id("mconmember") if retained else None)
+                        )
+                    with current_commit_scope():
+                        try:
+                            # Acquire the writer without changing a single row.
+                            db.execute("UPDATE memories SET salience=salience WHERE 0")
+                        except sqlite3.OperationalError as exc:
+                            if getattr(exc, "sqlite_errorcode", 0) & 255 != sqlite3.SQLITE_BUSY:
+                                raise
+                        else:
+                            assert_private_inputs_available(db)
+                            yield db, prepared
+                            db.commit()
+                            return
+                finally:
+                    if db.in_transaction:
+                        db.rollback()
+            # A competing commit invalidated the optimistic read. Drop all
+            # shortcuts and use the original serialized validation exactly once.
+            prepared.clear()
+        with self.database.transaction() as db:
+            yield db, None
+
+    def _apply_rows(
+        self,
+        db: sqlite3.Connection,
+        candidates: _Plan,
+        prepared: list[tuple[str, str | None]] | None,
+    ) -> Iterator[tuple[_Entry, sqlite3.Row | None]]:
+        if prepared is None:
+            yield from self._recheck_pages(db, candidates)
+            return
+        positions = iter(prepared)
+        for page in candidates.pages():
+            changed = []
+            for item in page:
+                identifier, receipt = next(positions)
+                if identifier != item.memory_id:
+                    raise IntegrityError("consolidation plan order changed")
+                if receipt is None:
+                    changed.append(identifier)
+            rows = {row["memory_id"]: row for row in self._rows(db, changed)} if changed else {}
+            if len(rows) != len(changed):
+                raise _SnapshotChanged
+            for item in page:
+                yield item, rows.get(item.memory_id)
+
+    def _commit(self, key: str, candidates: _Plan) -> str | None:
         archived: list[str] = []
         strengthened: list[str] = []
         summary_ids: list[str] = []
         active_count = len(candidates)
         reviewed_count = len(candidates)
-        with self.database.transaction() as connection:
+        with self._apply_snapshot(candidates) as (connection, prepared):
             if (
                 connection.execute(
                     "SELECT 1 FROM memory_consolidation_runs WHERE subject_id = ? "
@@ -179,16 +389,15 @@ class MemoryConsolidator:
             # Clusters describe the original snapshot, not the shrinking set
             # of active rows. Preserve the eight smallest IDs across all pages.
             clusters: dict[str, list[str]] = defaultdict(list)
-            for item in candidates:
-                m = item.memory
-                if item.access_count or m.salience >= 0.3 or m.confidence >= 0.55:
-                    continue
+            for kind, identifier, updated in candidates.db.execute(
+                "SELECT kind,id,updated FROM plan WHERE uses=0 AND salience<0.3 AND confidence<0.55"
+            ):
                 if (
-                    max(0.0, (current - self._parse_time(m.updated_at)).total_seconds() / 86400)
+                    max(0.0, (current - self._parse_time(updated)).total_seconds() / 86400)
                     >= self.stale_after_days
                 ):
-                    group_ids = clusters[m.memory_type]
-                    insort(group_ids, m.memory_id)
+                    group_ids = clusters[kind]
+                    insort(group_ids, identifier)
                     del group_ids[8:]
             summaries: dict[str, str] = {}
             event = self.events._append_connection(
@@ -203,18 +412,37 @@ class MemoryConsolidator:
                 event_id=None,
             )
             dispositions: list[tuple[str, str | None, str, str]] = []
-            for candidate in candidates:
-                memory = candidate.memory
-                revision_sources = candidate.source_event_ids
+            for candidate, row in self._apply_rows(connection, candidates, prepared):
+                if row is None:
+                    dispositions.append(
+                        (candidate.memory_id, candidate.memory_id, "retained", "retained")
+                    )
+                    continue
+                # The fingerprint proves equality with the validated snapshot.
+                # Do not rebuild a full record for an unchanged member.
+                age_days = max(
+                    0.0, (current - self._parse_time(row["updated_at"])).total_seconds() / 86400
+                )
+                duplicate_keeper = candidate.keeper
+                strengthen = candidate.access_count >= 3 and row["salience"] < 0.95
+                archive = (
+                    row["memory_type"] in {"episodic", "reflection", "prediction"}
+                    and age_days >= self.archive_after_days
+                    and candidate.access_count == 0
+                    and row["salience"] < 0.3
+                    and row["confidence"] < 0.55
+                    and active_count > self.minimum_active_memories
+                )
+                if duplicate_keeper == candidate.memory_id and not strengthen and not archive:
+                    dispositions.append(
+                        (candidate.memory_id, candidate.memory_id, "retained", "retained")
+                    )
+                    continue
+                memory, revision_sources = self._decode(row)
                 if len(revision_sources) < MAX_SOURCE_EVENT_IDS:
                     revision_sources = (*revision_sources, event.event_id)
                 # At capacity the consolidation run and member still record the operation.
-                age_days = max(
-                    0.0,
-                    (current - self._parse_time(memory.updated_at)).total_seconds() / 86_400,
-                )
-                duplicate_keeper = duplicate_losers.get(memory.memory_id)
-                if duplicate_keeper is not None:
+                if duplicate_keeper != memory.memory_id:
                     self.memories._revise_connection(
                         connection,
                         memory.memory_id,
@@ -237,7 +465,7 @@ class MemoryConsolidator:
                         )
                     )
                     continue
-                if candidate.access_count >= 3 and memory.salience < 0.95:
+                if strengthen:
                     revised = self.memories._revise_connection(
                         connection,
                         memory.memory_id,
@@ -256,10 +484,7 @@ class MemoryConsolidator:
                         (memory.memory_id, memory.memory_id, "strengthened", "repeated recall")
                     )
                     continue
-                forgettable = memory.memory_type in {"episodic", "reflection", "prediction"}
-                stale = age_days >= self.archive_after_days and candidate.access_count == 0
-                weak = memory.salience < 0.3 and memory.confidence < 0.55
-                if forgettable and stale and weak and active_count > self.minimum_active_memories:
+                if archive:
                     cluster = clusters[memory.memory_type]
                     summary_memory_id = summaries.get(memory.memory_type)
                     if len(cluster) >= 2 and summary_memory_id is None:
@@ -306,10 +531,6 @@ class MemoryConsolidator:
                             "archived without deleting history",
                         )
                     )
-                else:
-                    dispositions.append(
-                        (memory.memory_id, memory.memory_id, "retained", "retained")
-                    )
             status = "committed" if archived or strengthened or summary_ids else "no_change"
             summary = (
                 f"Reviewed {reviewed_count} memories; archived {len(archived)}, "
@@ -345,32 +566,38 @@ class MemoryConsolidator:
                     now,
                 ),
             )
-            for source_id, result_id, disposition, reason in dispositions:
-                member_hash = content_hash(
-                    {
-                        "source_memory_id": source_id,
-                        "result_memory_id": result_id,
-                        "disposition": disposition,
-                        "reason": reason,
-                        "created_at": now,
-                    }
-                )
-                connection.execute(
-                    """INSERT INTO memory_consolidation_members(
-                        member_id, consolidation_id, source_memory_id, result_memory_id,
-                        disposition, reason, state_hash, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            # Stream members in the original order. A failed insert rolls back
+            # all prior rows, the parent receipt and every memory revision.
+            connection.executemany(
+                """INSERT INTO memory_consolidation_members(
+                    member_id, consolidation_id, source_memory_id, result_memory_id,
+                    disposition, reason, state_hash, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
                     (
-                        new_id("mconmember"),
+                        (prepared[index][1] if prepared is not None else None)
+                        or new_id("mconmember"),
                         consolidation_id,
                         source_id,
                         result_id,
                         disposition,
                         reason,
-                        member_hash,
+                        content_hash(
+                            {
+                                "source_memory_id": source_id,
+                                "result_memory_id": result_id,
+                                "disposition": disposition,
+                                "reason": reason,
+                                "created_at": now,
+                            }
+                        ),
                         now,
-                    ),
-                )
+                    )
+                    for index, (source_id, result_id, disposition, reason) in enumerate(
+                        dispositions
+                    )
+                ),
+            )
         return f"memory_consolidation_{status}"
 
     @staticmethod

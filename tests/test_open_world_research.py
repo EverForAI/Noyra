@@ -625,6 +625,218 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(research.eligible)
         self.assertFalse(next(item for item in candidates if item.strategy == "action").eligible)
 
+    async def test_exploration_trace_survives_reopen_and_exposes_no_private_data(self) -> None:
+        from noyra.cognition.exploration_trace import exploration_trace
+        from noyra.cognition.result_kinds import track_decision
+        from noyra.core.runtime_observation import RuntimeObserver
+
+        self.grant()
+        research, provider = self.researcher()
+        control = MetacognitiveControl(self.db, self.subject, CognitionSettings(enabled=False))
+        candidate = next(c for c in control._candidates()[0] if c.strategy == "research")
+        decision = control._commit_decision(candidate, 0.5, 0.0)
+        with track_decision(decision.decision_id):
+            result = await research.run_due()
+            assert result == "research_accepted"
+            control.record_result(result)
+        record = research.latest()
+        assert record is not None
+        before = (len(self.requests), len(provider.requests))
+        with self.db.read_transaction() as db:
+            db.execute("PRAGMA query_only=ON")
+            sample = exploration_trace(db, self.subject, None, float("inf"))
+            assert db.total_changes == 0
+            assert exploration_trace(db, "other", None, float("inf"))["runs"] == []
+            with self.assertRaises(TimeoutError):
+                exploration_trace(db, self.subject, None, 0)
+        trace = sample["runs"][0]
+        assert trace["suggested"] == trace["actual"] and trace["verified"]
+        assert trace["reads"] == trace["distinct"] == 1 and trace["analyzed"] == 0
+        assert trace["support"] is None and trace["counter"] is None
+        assert trace["benefit"] == "pending_evaluation"
+        assert sample["window"]["pending"] == 1
+        assert datetime.fromisoformat(
+            sample["window"]["oldest_pending_at"]
+        ) == datetime.fromisoformat(record.created_at)
+        assert sample["window"]["analyzed_distinct"] == 0
+        assert set(trace["usage"]) == {
+            "planner_tokens",
+            "auxiliary_tokens",
+            "reserved_tokens",
+            "provider_microusd",
+            "estimated_microusd",
+            "legacy_microusd",
+            "reserved_microusd",
+            "cost_complete",
+            "external_actions",
+            "partial",
+        }
+        assert int(trace["usage"]["planner_tokens"]) + int(
+            trace["usage"]["auxiliary_tokens"]
+        ) == int(trace["tokens"])
+        for private in (
+            self.subject,
+            record.research_id,
+            self.goal.goal_id,
+            decision.decision_id,
+            "first.example",
+            self.goal.title,
+        ):
+            assert private not in json.dumps(sample)
+        observed = RuntimeObserver(self.db.path, self.root, self.subject).snapshot(
+            cognition_enabled=True, interval_seconds=30
+        )
+        assert observed["exploration"]["runs"][0]["reads"] == 1
+        from noyra.core.goal_evidence import Receipt, ReviewHistory
+
+        oid = self.rounds()[-1]["readings"][0]["observation_id"]
+        ObservationStore(self.db).mark(oid, "analyzed", subject_id=self.subject)
+        history = ReviewHistory(complete=True)
+        citation = Receipt(datetime.fromisoformat(record.created_at), 1)
+        history.support[oid] = {"belief": citation}
+        history.counter[oid] = {"belief": citation}
+        reopened = Database(self.db.path, initialize=False)
+        with reopened.read_transaction() as db:
+            after = exploration_trace(db, self.subject, history, float("inf"))["runs"][0]
+            assert after["support"] == after["counter"] == after["analyzed"] == 1
+            assert after["missing_receipts"] == 1 and after["forecasts"] == 0
+            assert after["tokens"] == trace["tokens"]
+        with patch.object(
+            AutonomousResearch, "verified_readings", side_effect=IntegrityError("fixture")
+        ):
+            degraded = RuntimeObserver(self.db.path, self.root, self.subject).snapshot(
+                cognition_enabled=True, interval_seconds=30
+            )
+            assert degraded["database_observation"] == "ok"
+            assert degraded["exploration"] == {"status": "unavailable"}
+        assert (len(self.requests), len(provider.requests)) == before
+
+    async def test_three_day_rotating_research_trace_with_reopens_and_repeated_material(
+        self,
+    ) -> None:
+        await self._rotating_trace(10, 8)
+
+    async def test_two_week_research_trend_with_reopens(self) -> None:
+        await self._rotating_trace(14, 24)
+
+    async def _rotating_trace(self, steps: int, hours: int) -> None:
+        from noyra.cognition.exploration_trace import exploration_trace, research_trend
+        from noyra.cognition.result_kinds import track_decision
+        from noyra.core.types import utc_now
+        from noyra.learning import OutcomeEvaluator
+
+        self.grant()
+        goals = GoalStore(self.db)
+        candidate = goals.create_candidate(
+            self.subject,
+            GoalCandidate(
+                title="Second direction",
+                description="Compare evidence",
+                origin="self",
+                priority=0.1,
+                commitment=0.2,
+                motive_emotion="curiosity",
+            ),
+            causal_source_ids=(self.event.event_id,),
+            reason="test",
+        )
+        second = goals.activate(
+            candidate.goal_id, rationale="test", causal_source_ids=(self.event.event_id,)
+        )
+        start = datetime.fromisoformat(utc_now())
+        suggestions = []
+        receipts = []
+        for step in range(steps):
+            now = (start + timedelta(hours=step * hours)).isoformat()
+
+            def clock(value: str = now) -> str:
+                return value
+
+            db = Database(self.db.path, initialize=False)
+            control = MetacognitiveControl(
+                db, self.subject, CognitionSettings(enabled=False), clock=clock
+            )
+            choice = next(c for c in control._candidates()[0] if c.strategy == "research")
+            assert choice.eligible
+            suggestions.append(choice.target_id)
+            decision = control._commit_decision(choice, 0.5, 0.0)
+            research, provider = self.researcher()
+            research.clock = clock
+            research.reading.clock = clock
+            provider.plan["query"] = f"unique question {step}"
+            provider.plan["evidence_event_ids"] = [
+                EventStore(db).append(self.subject, "interest", "self", {"step": step}).event_id
+            ]
+
+            async def search(request: httpx.Request, index: int = step) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    content=(
+                        f"<rss><channel><item><title>Report</title><link>https://source{index}.example/report</link><description>Result</description></item></channel></rss>"
+                    ).encode(),
+                )
+
+            async def read(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/html"},
+                    text="<title>Report</title><p>Same published material across domains.</p>",
+                )
+
+            async with (
+                httpx.AsyncClient(transport=httpx.MockTransport(search)) as sc,
+                httpx.AsyncClient(transport=httpx.MockTransport(read)) as rc,
+            ):
+                research.browser_search = BrowserSearchExecutor(db, client=sc, clock=clock)
+                research.explorer.reader = SafeWebReader(
+                    client=rc, resolver=self.resolve, verify_peer_address=False
+                )
+                with (
+                    track_decision(decision.decision_id),
+                    patch("noyra.model.ledger.utc_now", clock),
+                ):
+                    result = await research.run_due(suggested_goal_id=choice.target_id)
+                    assert result == "research_accepted", (step, result)
+                    control.record_result(result)
+            assert (
+                OutcomeEvaluator(db, self.subject, clock=clock, interval_seconds=0).run_due()
+                == "outcome_informative"
+            )
+            usage = control.work_usage(decision.decision_id)
+            assert usage and usage["actual_goal_id"] == self.goal.goal_id
+            assert usage["research_benefit"] == "candidate_sources_only"
+            receipts.append(usage["research_id"])
+        assert suggestions == [self.goal.goal_id, second.goal_id] * (steps // 2)
+        assert len(set(receipts)) == steps
+        assert goals.get(self.goal.goal_id).progress == goals.get(second.goal_id).progress == 0
+        with db.read_transaction() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            trace = exploration_trace(conn, self.subject, None, float("inf"))
+            assert trace["truncated"] and trace["suggested_only"] == 1
+            window = trace["window"]
+            assert window["pending"] == window["waiting"] == 0
+            assert window["oldest_pending_at"] is None and window["distinct"] == 1
+            assert sorted(
+                (g["suggested"], g["selected"], g["distinct"]) for g in window["coverage"]
+            ) == [(4, 0, None), (4, 8, 1)]
+            assert [r["also_in_newer_runs"] for r in trace["runs"]] == [0] + [1] * 7
+            assert all(r["reads"] == 1 and r["tokens"] == "300" for r in trace["runs"])
+            trend = research_trend(conn, self.subject, float("inf"))
+            assert trend["runs"] == trend["clean"] == steps and trend["distinct"] == 1
+            assert not trend["truncated"] and trend["pending"] == 0
+            assert datetime.fromisoformat(trend["until"]) - datetime.fromisoformat(
+                trend["since"]
+            ) == timedelta(hours=(steps - 1) * hours)
+            assert sorted((g["suggested"], g["selected"]) for g in trend["coverage"]) == [
+                (steps // 2, 0),
+                (steps // 2, steps),
+            ]
+            assert self.goal.goal_id not in json.dumps(trend)
+            assert research_trend(conn, "other", float("inf"))["runs"] == 0
+            with self.assertRaises(TimeoutError):
+                research_trend(conn, self.subject, 0)
+            assert conn.total_changes == 0
+
     async def test_read_evidence_survives_database_reopen_and_runtime_export(self) -> None:
         self.grant()
         research, _ = self.researcher()

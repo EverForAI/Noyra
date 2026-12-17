@@ -173,6 +173,8 @@ def evaluate_goal(
     history: ReviewHistory,
     deadline: float,
     pages: dict[int, EvaluationPage],
+    *,
+    linked_beliefs: set[str] | None = None,
 ) -> tuple[dict[str, Any], datetime | None]:
     definition = _definition(c, subject, goal, deadline, history)
     if definition is None:
@@ -289,6 +291,8 @@ def evaluate_goal(
             ):
                 continue
             by_belief.setdefault(belief, set()).add((source, digest))
+    if linked_beliefs is not None:
+        linked_beliefs.update(by_belief)
     confirmed = {b for b, items in by_belief.items() if _independent(items)}
     unresolved = objections.keys() - confirmed
     # This is evidence readiness only, never proof of the goal's natural-language predicate.
@@ -317,3 +321,47 @@ def evaluate_goal(
         corroborated=len(confirmed),
     )
     return result, boundary
+
+
+def goal_evidence_gap(
+    c: sqlite3.Connection, subject: str, goal: str, history: ReviewHistory, deadline: float
+) -> float:
+    """Scheduling hint only. Missing history is neutral, not a negative result."""
+    from noyra.mind.belief import BeliefStore
+
+    history.advance(c, subject, deadline)
+    # Rotating between goals must not restart every multi-page replay.
+    if goal in history.definitions:
+        history.definitions[goal] = history.definitions.pop(goal)
+    elif len(history.definitions) >= 8:
+        history.definitions.pop(next(iter(history.definitions)))
+    linked: set[str] = set()
+    evidence, _ = evaluate_goal(c, subject, goal, history, deadline, {}, linked_beliefs=linked)
+    state = evidence["status"]
+    if state == "counterevidence":
+        return 0.85
+    if state == "invalidated":
+        return 0.75
+    if state == "needs_review":
+        return 0.65
+    if (
+        state not in {"needs_second_source", "corroborated", "corroborated_again"}
+        or not linked
+        or len(linked) > LIMIT
+    ):
+        return 0.5
+    marks = ",".join("?" for _ in linked)
+    confidence = []
+    for row in c.execute(
+        "SELECT * FROM beliefs WHERE subject_id=? "
+        f"AND belief_id IN ({marks}) AND status!='retracted'",
+        (subject, *sorted(linked)),
+    ):
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        confidence.append(BeliefStore._from_row(row).confidence)
+    if len(confidence) != len(linked):
+        return 0.5
+    # Evidence breadth limits confidence even for a very confident belief.
+    floor = 0.6 if state == "needs_second_source" else 0.2
+    return max(floor, min(0.85, 1 - sum(confidence) / len(confidence)))

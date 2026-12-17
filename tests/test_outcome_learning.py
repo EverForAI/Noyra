@@ -336,9 +336,29 @@ class OutcomeLearningTestCase(unittest.IsolatedAsyncioTestCase):
                     now,
                 ),
             )
+        from noyra.cognition.metacognition import _Candidate
+        from noyra.cognition.result_kinds import committed_result, track_decision
+
+        control = MetacognitiveControl(
+            self.kernel.database,
+            self.subject_id,
+            CognitionSettings(),
+            clock=lambda: self.clock_value,
+        )
+        decision = control._commit_decision(
+            _Candidate("research", "goal", self.goal.goal_id, "test", 0.5, 0.5, 0.0), 0.5, 0.0
+        )
+        with track_decision(decision.decision_id):
+            control.record_result(committed_result("research_accepted", model_call_id))
+        pending = control.work_usage(decision.decision_id)
+        assert pending is not None and pending["research_benefit"] == "pending_evaluation"
         evaluator = self.evaluator()
         self.assertTrue(self.scheduler_sees_pending_outcome())
         self.assertEqual(evaluator.run_due(), "outcome_informative")
+        evaluated = control.work_usage(decision.decision_id)
+        assert evaluated is not None and evaluated["research_benefit"] == "candidate_sources_only"
+        assert evaluated["goal_acceptance"] == "not_assessed"
+        assert evaluated["known_total_tokens"] == pending["known_total_tokens"]
         self.assertFalse(self.scheduler_sees_pending_outcome())
         self.assertEqual(GoalStore(self.kernel.database).get(self.goal.goal_id).progress, 0)
         profile = evaluator.profiles(self.goal.goal_id)[0]

@@ -429,9 +429,13 @@ class UpgradeManager:
             task_id = hashlib.sha256(f"{requested_sha}:{key_hash}".encode()).hexdigest()[:32]
             current = self._read_status_unlocked()
             if current and current.get("task_id") == task_id:
+                if current.get("target_sha") != requested_sha:
+                    raise UpgradeError("upgrade_unavailable")
                 return self._public_status(current)
             pending = self._read_pending_unlocked()
             if pending and pending.get("task_id") == task_id:
+                if pending.get("target_sha") != requested_sha:
+                    raise UpgradeError("upgrade_unavailable")
                 return self._public_status(
                     {
                         "task_id": task_id,

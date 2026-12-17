@@ -252,6 +252,29 @@ def _goal(
     }
 
 
+def _progress_comparison(goal: dict[str, Any]) -> str:
+    """Compare signals, never certify goal completion or overwrite a revision."""
+    evidence = goal["independent"]
+    state = evidence["status"]
+    if state in {"counterevidence", "invalidated"}:
+        return "review_evidence"
+    if state not in {
+        "needs_evidence",
+        "needs_review",
+        "needs_second_source",
+        "corroborated",
+        "corroborated_again",
+    }:
+        return "unknown"
+    # Historical increases use a rolling window, not a definition-scoped ledger.
+    # Never attribute them to a revised goal, even if it reverted to old wording.
+    if evidence.get("previous") or goal["truncated"]:
+        return "different_scope"
+    if state in {"corroborated", "corroborated_again"}:
+        return "corroborated" if goal["legacy_increases"] else "support_without_increase"
+    return "increase_without_corroboration" if goal["legacy_increases"] else "insufficient"
+
+
 def goal_shadow(
     c: sqlite3.Connection, subject: str, *, deadline: float, history: ReviewHistory | None = None
 ) -> dict[str, Any]:
@@ -314,6 +337,7 @@ def goal_shadow(
             except (ValueError, TypeError, KeyError, OverflowError):
                 result.setdefault("independent", {"status": "unavailable"})
                 result["contract"] = {"status": "unavailable"}
+            result["progress_comparison"] = _progress_comparison(result)
             sample["goals"].append(result)
     _checkpoint(deadline)
     return sample

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from heapq import nlargest
+from heapq import heappush, heapreplace
 from typing import Any
 
 from noyra.core.database import Database, goal_origin_evidence_hash
@@ -15,7 +15,7 @@ from noyra.core.types import (
 )
 
 from .errors import MindStateConflictError
-from .types import GoalCandidate, GoalRecord
+from .types import GoalCandidate, GoalRecord, goal_selection_score
 from .validation import validate_causal_source_ids
 
 GOAL_STATUSES = frozenset(
@@ -354,22 +354,30 @@ class GoalStore:
                 f"SELECT * FROM goals WHERE subject_id=? AND status IN ({markers})",
                 (subject_id, *statuses),
             )
-            records = (self._from_row(row) for row in rows)
-            return nlargest(
-                limit,
-                (
-                    g
-                    for g in records
-                    if (not autonomous or g.origin != "human_proposal")
-                    and (goal_id is None or g.goal_id == goal_id)
-                ),
-                key=lambda g: (
-                    active_first and g.status == "active",
-                    g.selection_score,
-                    g.updated_at,
-                    g.goal_id,
-                ),
-            )
+            # Verify even filtered and losing rows. The final tie-breaker is
+            # the unique goal ID so heap comparisons never reach SQLite rows.
+            winners: list[
+                tuple[tuple[bool, float, str, str], Any, tuple[float, float, float, float, int]]
+            ] = []
+            for row in rows:
+                values = self._verified_values(row)
+                if autonomous and row["origin"] == "human_proposal":
+                    continue
+                if goal_id is not None and row["goal_id"] != goal_id:
+                    continue
+                key = (
+                    active_first and row["status"] == "active",
+                    goal_selection_score(*values[:4]),
+                    row["updated_at"],
+                    row["goal_id"],
+                )
+                if len(winners) < limit:
+                    heappush(winners, (key, row, values))
+                elif key > winners[0][0]:
+                    heapreplace(winners, (key, row, values))
+            return [
+                self._materialize(row, values) for _, row, values in sorted(winners, reverse=True)
+            ]
 
     def revisions(self, goal_id: str) -> list[dict[str, Any]]:
         with self.database.connection() as connection:
@@ -441,6 +449,10 @@ class GoalStore:
 
     @staticmethod
     def _from_row(row: Any) -> GoalRecord:
+        return GoalStore._materialize(row, GoalStore._verified_values(row))
+
+    @staticmethod
+    def _verified_values(row: Any) -> tuple[float, float, float, float, int]:
         goal_id = row["goal_id"]
         try:
             priority = strict_finite_float(row["priority"])
@@ -483,13 +495,18 @@ class GoalStore:
         )
         if expected_hash != row["state_hash"]:
             raise IntegrityError(f"goal state hash mismatch: {goal_id}")
+        return priority, commitment, progress, emotional_pressure, current_revision
+
+    @staticmethod
+    def _materialize(row: Any, values: tuple[float, float, float, float, int]) -> GoalRecord:
+        priority, commitment, progress, emotional_pressure, current_revision = values
         return GoalRecord(
-            goal_id=goal_id,
+            goal_id=row["goal_id"],
             subject_id=row["subject_id"],
             title=row["title"],
             description=row["description"],
             origin=row["origin"],
-            status=status,
+            status=row["status"],
             priority=priority,
             commitment=commitment,
             progress=progress,
@@ -497,7 +514,7 @@ class GoalStore:
             current_revision=current_revision,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
-            origin_evidence=evidence,
+            origin_evidence=row["origin_evidence"],
         )
 
     @staticmethod

@@ -5213,3 +5213,128 @@ def test_schema87_migration_installs_job_guards_without_changing_receipts(
         )
     with pytest.raises(sqlite3.IntegrityError), migrated.transaction() as connection:
         connection.execute("UPDATE private_erasure_jobs SET status='running'")
+
+
+def test_capacity_preflight_includes_missing_jobs_before_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = Database(tmp_path / "noyra.sqlite3")
+    window, message, _ = _private_message(db)
+    erasure = ConversationErasure(db)
+    erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+    lost = next(erasure.root.iterdir())
+    lost.unlink()
+    monkeypatch.setattr(erasure_module, "MAX_RECOVERY_HISTORY", 5)
+    for index in range(3):
+        erasure._write_marker("other", f"absent-{index}", new_id("erase"))
+    readonly = RecoveryErasure(Database(db.path, initialize=False, read_only=True))
+    assert readonly.recovery_capacity() == {
+        "files": 3,
+        "jobs": 1,
+        "completed_jobs": 0,
+        "missing_files": 1,
+        "required_slots": 4,
+        "remaining_slots": 1,
+        "near_limit": True,
+    }
+    assert not lost.exists()
+    assert erasure.resume("other") == []
+    assert "required=4 limit=5" in caplog.text and window["conversation_id"] not in caplog.text
+    erasure._write_marker("other", "absent-3", new_id("erase"))
+    assert readonly.recovery_capacity()["remaining_slots"] == 0
+    erasure._write_marker("other", "absent-4", new_id("erase"))
+    with pytest.raises(IntegrityError, match="exceeds recovery limit"):
+        erasure.recover_boot("owner")
+    assert not lost.exists()
+    assert InteractionStore(db).get(message).content == "private original"
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_restore_retains_database_intent_when_current_marker_is_missing(
+    tmp_path: Path, completed: bool
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    window, message, _ = _private_message(db)
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    backup = tmp_path / "old.noyra-backup"
+    manager.create(backup)
+    erasure = ConversationErasure(db)
+    job = erasure.request("owner", window["conversation_id"], expected_revision=1, confirmed=True)
+    if completed:
+        assert erasure.run("owner", window["conversation_id"])["status"] == "completed"
+    next(erasure.root.iterdir()).unlink()
+    destination = tmp_path / "restored"
+    manager.restore(backup, destination)
+    assert not list(erasure.root.iterdir())
+    restored = Database(destination / "noyra.sqlite3")
+    assert InteractionStore(restored).get(message).content == ERASED
+    recovered = RecoveryErasure(restored)
+    assert _read_marker(next(recovered.root.iterdir()))["job_id"] == job["job_id"]
+    assert recovered.recovery_capacity()["completed_jobs"] == 1
+    assert recovered.resume("owner") == []
+
+
+def test_restore_checks_combined_capacity_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current = tmp_path / "current"
+    db = Database(current / "noyra.sqlite3")
+    _private_message(db)
+    keyring = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keyring)
+    manager = EncryptedBackupManager(current, keyring)
+    backup = tmp_path / "different.noyra-backup"
+    store = RecoveryErasure(db)
+    store._write_marker("owner", "first", new_id("erase"))
+    manager.create(backup)
+    next(store.root.iterdir()).unlink()
+    store._write_marker("owner", "second", new_id("erase"))
+    monkeypatch.setattr(erasure_module, "MAX_RECOVERY_HISTORY", 1)
+    destination = tmp_path / "restored"
+    with pytest.raises(IntegrityError, match="exceeds recovery limit"):
+        manager.restore(backup, destination)
+    assert not destination.exists() and not list(tmp_path.glob(".noyra-restore-*"))
+    monkeypatch.setattr(erasure_module, "MAX_RECOVERY_HISTORY", 2)
+    manager.restore(backup, destination)
+    assert len(list((destination / "privacy-deletions").iterdir())) == 2
+
+
+def test_boot_checks_inventory_twice_across_multiple_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "noyra.sqlite3")
+    IdentityStore(db).ensure("owner", content_hash("owner"))
+    store = RecoveryErasure(db)
+    windows = [
+        ConversationStore(db).create("owner", f"title {i}")["conversation_id"] for i in range(17)
+    ]
+    for window in windows:
+        store._write_marker("owner", window, new_id("erase"))
+    scans = []
+    original = erasure_module._journal_markers
+
+    def counted(root: Path) -> dict[tuple[str, str], dict[str, str]]:
+        scans.append(root)
+        return original(root)
+
+    monkeypatch.setattr(erasure_module, "_journal_markers", counted)
+    store.recover_boot("owner")
+    assert scans == [store.root, store.root]
+    assert store.recovery_capacity()["completed_jobs"] == 17
+    assert store.resume("owner") == []
+
+
+def test_recovery_rejects_reused_job_before_any_work(tmp_path: Path) -> None:
+    db = Database(tmp_path / "noyra.sqlite3")
+    window, message, _ = _private_message(db)
+    store = RecoveryErasure(db)
+    job = new_id("erase")
+    store._write_marker("owner", window["conversation_id"], job)
+    store._write_marker("other", "orphan", job)
+    with pytest.raises(IntegrityError, match="job identity reused"):
+        store.recover_boot("owner")
+    assert store.get("owner", window["conversation_id"]) is None
+    assert InteractionStore(db).get(message).content == "private original"

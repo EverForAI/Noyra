@@ -109,6 +109,15 @@ _REVIEWED_SCHEMA_PAIRS: tuple[RecoverySchemaPair, ...] = (
         "831e5e2019db93adbd8f48f3d21c0c0d4fed98d185a2158c478f0020f89eca5e",
         "712899cb5719568a995418cd14be9e497769cd0d7d8807dae815e6f1f6a1e333",
     ),
+    # v126 adds only rebuildable search metadata and maintenance triggers.
+    RecoverySchemaPair(
+        125,
+        "1aba05bf9fe7352da25714062ef8653795fd34a85b648b955c9e8f03153118a6",
+        126,
+        "24f8d4d11561a80c93883d7d66f19c0d493f21f55fdbd91cede32ba12f181bf1",
+        "712899cb5719568a995418cd14be9e497769cd0d7d8807dae815e6f1f6a1e333",
+        "316358abc7056f95e1ceebe9801f306bc978452f01328943208643eca6ec7d01",
+    ),
 )
 
 

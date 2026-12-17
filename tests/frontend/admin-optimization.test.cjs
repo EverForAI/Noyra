@@ -1456,3 +1456,120 @@ test("runtime queue distinguishes sample, ledger holds, genesis and missing evid
     assert.ok(render(invalid).includes("未取得可靠队列样本"));
   }
 });
+
+
+test("goal progress comparison is conservative and uses fixed display labels", () => {
+  const {sandbox}=observationContext();
+  const render = progress_comparison => JSON.stringify(sandbox.goalShadowRows({status:"ok",scope:"active_goal_shadow_v1",goals:[{legacy_progress:0.8,progress_comparison}]}));
+  assert.ok(render("increase_without_corroboration").includes("尚未见关联信念"));
+  assert.ok(render("different_scope").includes("不直接比较"));
+  assert.ok(render("review_evidence").includes("不自动下调"));
+  assert.ok(!render("<private>").includes("<private>"));
+});
+
+
+test("exploration separates verified reads, review links, settlement and unknown usage", () => {
+  const {sandbox}=observationContext();
+  const run={suggested:"aaaaaaaaaa",actual:"bbbbbbbbbb",benefit:"candidate_sources_only",verified:true,
+    reads:4,clean:3,distinct:2,also_in_newer_runs:1,analyzed:2,support:1,counter:1,forecasts:2,resolved:1,missing_receipts:1,tokens:"590",usage_complete:false,unsettled:1};
+  const render = r => JSON.stringify(sandbox.explorationRows({status:"ok",runs:[r],limit:8,suggested_only:1,truncated:true}));
+  for (const text of ["已截断","发现候选信源","同目标较新轮次","支持引用 1、反证引用 1","已结算 1","用量不完整","不代表预测正确"]) assert.ok(render(run).includes(text),text);
+  assert.ok(render({...run,verified:false}).includes("不推断后续收益"));
+  assert.ok(render({...run,support:null}).includes("信念历史未就绪"));
+  assert.ok(render({...run,resolved:9}).includes("不按零处理"));
+  assert.ok(!render({...run,actual:"private text"}).includes("private text"));
+});
+
+function upgradeSubmissionContext(request) {
+  const { sandbox, nodes } = context({
+    crypto: { randomUUID: () => "request-1", subtle: require("node:crypto").webcrypto.subtle },
+    TextEncoder, AbortController, request, upgradeTaskId: null, upgradeStatusAvailable: true,
+    upgradeCheckResult: {update_available: true, latest: {sha: "a".repeat(40)}},
+    upgradePollController: null, upgradePollTimer: null, upgradePollDelay: 3000,
+    setTimeout: () => 1, clearTimeout: () => {},
+  });
+  vm.runInContext(functionsBetween("let upgradeTaskMismatchSince = null;", "function renderModelKey("), sandbox);
+  Object.assign(sandbox.$("#upgrade-confirmation"), {showModal() {}, close() {}});
+  sandbox.requestUpgradeConfirmation();
+  return {sandbox,nodes};
+}
+
+test("lost upgrade receipt reconciles only the pinned target and never resubmits", async () => {
+  const expected = "348f5a8d9e0b2c1722503f92f9f6812d";
+  let writes = 0, target = "b".repeat(40);
+  const {sandbox,nodes} = upgradeSubmissionContext(async (path, options) => {
+    if (options?.method === "POST") {
+      writes++;
+      assert.equal(JSON.parse(options.body).idempotency_key, "request-1");
+      throw new Error("lost receipt");
+    }
+    return {status:"failed", task_id:expected, target_sha:target};
+  });
+  await Promise.all([sandbox.confirmUpgrade(),sandbox.confirmUpgrade()]);
+  assert.equal(sandbox.upgradeTaskId, expected);
+  assert.match(nodes.get("#upgrade-status-label").textContent, /未知/);
+  await sandbox.pollUpgradeStatus();
+  assert.equal(sandbox.upgradeTaskId, expected);
+  assert.equal(nodes.get("#start-upgrade").disabled,true);
+  await sandbox.confirmUpgrade();
+  target = "a".repeat(40);
+  await sandbox.pollUpgradeStatus();
+  assert.equal(sandbox.upgradeTaskId,null);
+  assert.equal(writes,1);
+});
+
+test("changed upgrade target or expired session cannot submit a stale confirmation", async () => {
+  let writes = 0;
+  const {sandbox,nodes} = upgradeSubmissionContext(async () => {writes++;});
+  sandbox.upgradeCheckResult.latest.sha = "b".repeat(40);
+  await sandbox.confirmUpgrade();
+  assert.match(nodes.get("#upgrade-status").textContent,/重新检查/);
+  sandbox.requestUpgradeConfirmation();
+  const submitting = sandbox.confirmUpgrade();
+  sandbox.adminSessionGeneration++;
+  await submitting;
+  assert.equal(writes,0);
+});
+
+test("research window separates planned rest, repeated material, evidence and incomplete fees", () => {
+  const {sandbox} = observationContext();
+  const usage = {planner_tokens:"200", auxiliary_tokens:"100", reserved_tokens:"70",
+    provider_microusd:"1234567", estimated_microusd:"2300", legacy_microusd:"0",
+    reserved_microusd:"900000", cost_complete:false, external_actions:1, partial:false};
+  const run = {suggested:"aaaaaaaaaa",actual:"bbbbbbbbbb",benefit:"pending_evaluation",verified:true,
+    reads:1,clean:1,distinct:1,analyzed:0,support:null,counter:null,forecasts:0,resolved:0,
+    missing_receipts:0,tokens:"300",usage_complete:false,unsettled:1,usage};
+  const coverage = [{reference:run.suggested,suggested:3,selected:0,distinct:null},
+    {reference:run.actual,suggested:0,selected:3,distinct:1}];
+  const sample = {status:"ok",runs:[run,run,run],limit:8,suggested_only:1,truncated:false,
+    window:{coverage,waiting:0,pending:3,oldest_pending_at:"2026-01-01T00:00:00Z",distinct:1,analyzed_distinct:0}};
+  const observation = {observed_at:"2026-01-01T02:00:00Z",autonomy:{status:"planned_sleep"},
+    goal_shadow:{status:"ok",scope:"active_goal_shadow_v1",goals:[{reference:run.actual,progress_comparison:"review_evidence",accepted_phases:2}]}};
+  const show = () => JSON.stringify(sandbox.explorationRows(sample,observation));
+  for (const text of ["计划休息","最早待评研究已过去 120 分钟","多轮仅见同一份材料","实际选择 3 次","未选，不等于长期失访","反证或失效","已验收阶段 2","不归因于本轮研究","1.234567","0.002300","0.900000","不计为已消费","费用不完整"]) assert.ok(show().includes(text),text);
+  observation.autonomy.status = "blocked";
+  observation.observed_at = "2025-12-31T00:00:00Z";
+  usage.provider_microusd = "private-value";
+  assert.match(show(),/运行受阻.*时长未知/);
+  assert.ok(!show().includes("private-value"));
+  coverage[1].reference = coverage[0].reference;
+  assert.match(show(),/窗口证据不足/);
+  assert.ok(!show().includes("已验收阶段 2"));
+});
+
+test("longer research view does not add overlapping windows or infer missing evidence", () => {
+  const {sandbox} = observationContext();
+  const trend = {status:"ok",limit:32,runs:14,waiting:0,pending:1,unprocessed:3,clean:14,distinct:1,
+    since:"2026-01-01T00:00:00Z",until:"2026-01-14T00:00:00Z",unverified:0,oldest_pending_at:"2026-01-02T00:00:00Z",
+    coverage:[{reference:"aaaaaaaaaa",suggested:7,selected:14},{reference:"bbbbbbbbbb",suggested:7,selected:0}]};
+  const show = () => JSON.stringify(sandbox.researchTrendRows({exploration:{truncated:true},research_trend:trend,observed_at:trend.until}));
+  assert.match(show(),/14 轮独立研究.*不重复相加.*17280 分钟.*去重 1 份.*bbbbbbbbbb/);
+  trend.coverage[0].reference="private-label";
+  assert.match(show(),/不能据此排除积压/);
+  assert.ok(!show().includes("private-label"));
+  const research = {reads:2,sources:2,distinct:1,repeated:1,support:1,counter:1};
+  const render = () => JSON.stringify(sandbox.milestoneRows({milestones:[{position:1,kind:"knowledge",criteria:1,state:"counterevidence",research}]}));
+  assert.match(render(),/前序已计入 1 份.*反证引用 1.*不证明目标修订/);
+  research.counter = null;
+  assert.match(render(),/复核历史未就绪/);
+});

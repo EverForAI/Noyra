@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from noyra.core.database import Database
-from noyra.core.errors import IntegrityError, NotFoundError
+from noyra.core.errors import IntegrityError, InvalidTransitionError, NotFoundError
 from noyra.core.types import (
     canonical_json,
     content_hash,
@@ -32,6 +32,19 @@ MEMORY_INTEGRATION_OPERATIONS = frozenset({"merge", "supersede", "contradict"})
 MEMORY_INTEGRATION_STATUSES = frozenset({"active", "reverted"})
 _OWNED_ID_SELECTORS = frozenset({("memories", "memory_id"), ("events", "event_id")})
 TOKEN_PATTERN = re.compile(r"[\w]+", re.UNICODE)
+# Local ranking hints only: never expand FTS, evidence or embedding requests.
+# Replace Han terms, not Latin substrings (e.g. AI inside RAID).
+_LOCAL_TERMS = {
+    "人工智能": "ai",
+    "中央处理器": "cpu",
+    "显卡": "gpu",
+    "图形处理器": "gpu",
+    "固态硬盘": "ssd",
+    "随机存取存储器": "ram",
+    "故障": "故障",
+    "失灵": "故障",
+}
+_LOCAL_TERM_PATTERN = re.compile("|".join(_LOCAL_TERMS))
 RETRIEVAL_MEMORY_TYPES = (
     "episodic",
     "autobiographical",
@@ -206,23 +219,33 @@ class MemoryStore:
             sources,
             now,
         )
-        connection.execute(
-            """UPDATE memories SET
-                content = ?, content_hash = ?, state_hash = ?, salience = ?, confidence = ?,
-                status = ?, current_revision = ?, updated_at = ?
-                WHERE memory_id = ?""",
-            (
-                content,
-                digest,
-                state_hash,
-                salience,
-                confidence,
-                status,
-                revision,
-                now,
-                memory_id,
-            ),
-        )
+        # SQLite UPDATE OF triggers fire even when a column keeps its value.
+        # Avoid an unindexed FTS delete/reinsert on metadata-only revisions.
+        # Content changes and every lifecycle transition still update FTS.
+        if content == row["content"] and status == row["status"] and digest == row["content_hash"]:
+            connection.execute(
+                "UPDATE memories SET state_hash=?,salience=?,confidence=?,"
+                "current_revision=?,updated_at=? WHERE memory_id=?",
+                (state_hash, salience, confidence, revision, now, memory_id),
+            )
+        else:
+            connection.execute(
+                """UPDATE memories SET
+                    content = ?, content_hash = ?, state_hash = ?, salience = ?, confidence = ?,
+                    status = ?, current_revision = ?, updated_at = ?
+                    WHERE memory_id = ?""",
+                (
+                    content,
+                    digest,
+                    state_hash,
+                    salience,
+                    confidence,
+                    status,
+                    revision,
+                    now,
+                    memory_id,
+                ),
+            )
         return self._load_connection(connection, memory_id)
 
     def get(self, memory_id: str) -> MemoryRecord:
@@ -287,32 +310,46 @@ class MemoryStore:
         bounded = max(1, min(limit, 32))
         now = self._parse_time(self.clock())
         query_tokens = self._tokens(normalized_query)
+        local_query = self._local_terms(normalized_query, query_tokens)
         # Limit FTS expressions independently of local overlap features.
         # The existing Unicode index contains whole words, not Han bigrams.
         fts_terms = self._word_tokens(normalized_query)
         fts_scores = self._fts_scores(subject_id, fts_terms, allowed_types, diagnostics)
         candidate_ids = self._candidate_memory_ids(subject_id, fts_scores, allowed_types)
         if diagnostics is not None:
-            diagnostics["semantic"] = "disabled" if self.embedding_index is None else "empty"
-            diagnostics["ranking"] = "hybrid-han-overlap-v1"
+            diagnostics["semantic"] = (
+                "disabled" if self.embedding_index is None else "no_candidates"
+            )
+            diagnostics["ranking"] = "hybrid-local-phrase-v4"
+            diagnostics["candidate_count"] = str(len(candidate_ids))
+            diagnostics["fallback_count"] = str(len(candidate_ids) - len(fts_scores))
+        if not candidate_ids:
+            return []
         semantic_scores: dict[str, float] = {}
         if self.embedding_index is not None:
+            from noyra.model.errors import (
+                EmbeddingBudgetExhaustedError,
+                EmbeddingCircuitOpenError,
+                EmbeddingProviderError,
+            )
+
             try:
                 semantic_scores = self.embedding_index.similarities(
-                    subject_id,
-                    normalized_query,
-                    candidate_ids,
+                    subject_id, normalized_query, candidate_ids
                 )
-                if diagnostics is not None and semantic_scores:
-                    diagnostics["semantic"] = "matched"
-            except IntegrityError:
-                raise
-            except Exception:
-                # Optional embedding backends can fail with provider-specific
-                # exceptions. Never propagate their text into diagnostics.
-                if diagnostics is not None:
-                    diagnostics["semantic"] = "unavailable"
-                semantic_scores = {}
+                state = "matched" if semantic_scores else "empty"
+            except EmbeddingBudgetExhaustedError:
+                state = "budget_exhausted"
+            except EmbeddingCircuitOpenError:
+                state = "circuit_open"
+            except InvalidTransitionError as error:
+                if str(error) != "evidence_capacity_reached":
+                    raise
+                state = "capacity_blocked"
+            except (EmbeddingProviderError, TimeoutError, ConnectionError):
+                state = "provider_unavailable"
+            if diagnostics is not None:
+                diagnostics["semantic"] = state
         entity_scores = self._entity_scores(subject_id, fts_terms, candidate_ids)
         causal_scores = self._causal_scores(subject_id, fts_terms, candidate_ids)
         candidate_ids = self._rank_candidate_ids(
@@ -348,10 +385,20 @@ class MemoryStore:
         for row in rows:
             memory = self._from_row(row)
             memory_tokens = self._tokens(memory.content)
-            lexical = max(
-                self._lexical_score(query_tokens, memory_tokens, normalized_query, memory.content),
-                fts_scores.get(memory.memory_id, 0.0),
+            lexical = self._lexical_score(
+                query_tokens, memory_tokens, normalized_query, memory.content
             )
+            if lexical < 1 and local_query:
+                local_content = self._local_terms(memory.content, memory_tokens)
+                if local_query != query_tokens or local_content != memory_tokens:
+                    # Keep exact spelling preferable to approximate equivalence.
+                    lexical = max(
+                        lexical, 0.9 * len(local_query & local_content) / len(local_query)
+                    )
+            # BM25 rank is relative to this batch. A sole partial hit should
+            # not receive the same lexical credit as a complete match.
+            fts = fts_scores.get(memory.memory_id, 0.0)
+            lexical = max(lexical, fts if len(fts_terms) == 1 else fts * (0.5 + 0.5 * lexical))
             age_days = max(
                 0.0, (now - self._parse_time(memory.updated_at)).total_seconds() / 86_400
             )
@@ -391,11 +438,15 @@ class MemoryStore:
                     causal,
                 )
             )
+        # Only resolve ties. A closer phrase is not a verdict on which
+        # statement is true; keep counterevidence and all original scores.
+        phrase = self._phrase_pattern(normalized_query)
         recalls.sort(
             key=lambda item: (
                 -item.relevance,
                 -item.memory.salience,
                 -item.memory.confidence,
+                not bool(phrase and phrase.search(item.memory.content[:MAX_RECALL_QUERY_CHARS])),
                 item.memory.memory_id,
             )
         )
@@ -430,6 +481,9 @@ class MemoryStore:
         )
         if remaining <= 0:
             return ranked
+        # Exclude existing hits before each per-type LIMIT. This keeps the
+        # round-robin mix without expanding the embedding or fallback budgets.
+        exclude = " AND memory_id NOT IN (" + ",".join("?" for _ in ranked) + ")" if ranked else ""
         buckets: list[list[str]] = []
         with self.database.connection() as connection:
             for memory_type in RETRIEVAL_MEMORY_TYPES:
@@ -438,8 +492,9 @@ class MemoryStore:
                 rows = connection.execute(
                     "SELECT memory_id FROM memories INDEXED BY idx_memories_subject_type "
                     "WHERE subject_id = ? AND memory_type = ? AND status = 'active' "
-                    "ORDER BY rowid DESC LIMIT ?",
-                    (subject_id, memory_type, remaining),
+                    + exclude
+                    + " ORDER BY rowid DESC LIMIT ?",
+                    (subject_id, memory_type, *ranked, remaining),
                 ).fetchall()
                 buckets.append([str(row["memory_id"]) for row in rows])
         fallback_ids: list[str] = []
@@ -451,7 +506,7 @@ class MemoryStore:
                         break
             if len(fallback_ids) >= remaining:
                 break
-        return list(dict.fromkeys([*ranked, *fallback_ids]))[: config.candidate_limit]
+        return [*ranked, *fallback_ids]
 
     def _rank_candidate_ids(
         self, candidate_ids: list[str], *score_maps: dict[str, float]
@@ -503,7 +558,9 @@ class MemoryStore:
                 rows = connection.execute(
                     sql + "ORDER BY rank LIMIT ?", (*params, limit)
                 ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as error:
+            if str(error) not in {"no such table: memory_fts", "no such module: fts5"}:
+                raise
             if diagnostics is not None:
                 diagnostics["fts"] = "unavailable"
             return {}
@@ -909,6 +966,13 @@ class MemoryStore:
         # Local lexical ranking only. Keep entity / causal matching exact and
         # avoid sending generated fragments to the embedding or FTS backend.
         fragments: set[str] = set()
+        # Split script boundaries locally, never rewrite FTS or provider input.
+        for word in TOKEN_PATTERN.findall(value[:MAX_RECALL_QUERY_CHARS].casefold()):
+            if re.search(r"[\u3400-\u9fff]", word) and re.search(r"[a-z0-9]", word):
+                for part in re.findall(r"[a-z0-9]{2,}|[\u3400-\u9fff]{2,}", word):
+                    fragments.add(part)
+                    if len(fragments) >= 128:
+                        return words.union(fragments)
         for match in re.finditer(r"[\u3400-\u9fff]{3,}", value[:MAX_RECALL_QUERY_CHARS]):
             text = match[0]
             for index in range(len(text) - 1):
@@ -918,10 +982,34 @@ class MemoryStore:
         return words.union(fragments)
 
     @staticmethod
+    def _local_terms(value: str, original: frozenset[str]) -> frozenset[str]:
+        if value.isascii():
+            return original
+        normalized, count = _LOCAL_TERM_PATTERN.subn(
+            lambda match: f" {_LOCAL_TERMS[match[0]]} ", value[:MAX_RECALL_QUERY_CHARS]
+        )
+        return MemoryStore._tokens(normalized) if count else original
+
+    @staticmethod
     def _word_tokens(value: str) -> frozenset[str]:
         return frozenset(
             token.casefold() for token in TOKEN_PATTERN.findall(value) if len(token) > 1
         )
+
+    @staticmethod
+    def _phrase_pattern(query: str) -> re.Pattern[str] | None:
+        # Short literal queries only. Permit a single aspect marker between
+        # Han words, never arbitrary gaps or negation inside the phrase.
+        if not 2 <= len(query) <= 48:
+            return None
+        if re.fullmatch(r"[\u3400-\u9fff]+", query):
+            forms = [query]
+            if len(query) >= 4:
+                forms.extend(query[:i] + "已" + query[i:] for i in range(2, len(query) - 1))
+            return re.compile(r"(?<![不未非无勿禁])(?<!暂停)(?<!禁止)(?:" + "|".join(forms) + ")")
+        if re.fullmatch(r"[a-zA-Z0-9]+(?: [a-zA-Z0-9]+)+", query):
+            return re.compile(r"(?<!not )(?<!no )\b" + re.escape(query) + r"\b", re.IGNORECASE)
+        return None
 
     @staticmethod
     def _lexical_score(
@@ -930,7 +1018,9 @@ class MemoryStore:
         query: str,
         content: str,
     ) -> float:
-        if query.casefold() in content.casefold():
+        if query.casefold() in content.casefold() and (
+            query_tokens <= memory_tokens or (not query[:1].isascii() and not query[-1:].isascii())
+        ):
             return 1.0
         if not query_tokens or not memory_tokens:
             return 0.0
