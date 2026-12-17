@@ -282,3 +282,49 @@ def test_cognition_receives_only_non_private_advisory_context() -> None:
         finally:
             reader_kernel.close()
             publisher_kernel.close()
+
+
+def test_advice_continues_past_incompatible_pages_and_rechecks_trust(tmp_path: Path) -> None:
+    from noyra.core.fair_scheduling import ScheduleState
+
+    publisher_kernel, publisher = make_store(tmp_path / "publisher", "Noyra-pages-publisher")
+    reader_kernel, reader = make_store(tmp_path / "reader", "Noyra-pages-reader")
+    try:
+        reader.trust_key(
+            publisher.public_key,
+            publisher_subject_id=publisher.subject_id,
+            label="publisher",
+            actor="operator",
+        )
+        reader.compatibility = frozenset({"noyra/v1", "legacy/v1"})
+        for i in range(33):
+            if i == 0:
+                publisher.clock = lambda: "2026-01-01T00:00:00+00:00"
+            else:
+                publisher.clock = lambda: "2026-01-02T00:00:00+00:00"
+            package = publish_protocol(
+                publisher, title=f"Advice {i}", compatibility="legacy/v1" if i else "noyra/v1"
+            )
+            reader.import_package(package)
+            reader.accept(package["package_id"], reason="validated")
+        reader.compatibility = frozenset({"noyra/v1"})
+        assert reader.round_advice(8, "round-1", False) == []
+        state = ScheduleState(reader.database, reader.subject_id)
+        before = state.read()
+        assert reader.round_advice(8, "round-1", False) == []
+        assert len(reader.usable()) == 1
+        assert reader.usable(scope="skill", limit=1) == []
+        assert state.read() == before
+        reopened = CommonKnowledgeStore(
+            reader.database, reader.subject_id, reader.key_dir, compatibility={"noyra/v1"}
+        )
+        resumed = reopened.round_advice(8, "round-2", False)
+        assert [record["title"] for record in resumed] == ["Advice 0"]
+        assert reopened.round_advice(8, "round-3", False) == []
+        assert reopened.round_advice(8, "round-2", True) == resumed
+        assert reopened.round_advice(8, "round-1", True) == []
+        reopened.revoke_trusted_key(publisher.key_id, reason="retired", actor="operator")
+        assert reopened.round_advice(8, "round-2", True) == []
+    finally:
+        publisher_kernel.close()
+        reader_kernel.close()

@@ -188,6 +188,30 @@ class ScheduleState:
             (self.subject_id, canonical_json(state), content_hash(state), now),
         )
 
+    def save_rotation(self, lane: str, expected: Any, value: Any, now: str) -> None:
+        """CAS a scheduling hint, never a business receipt or a clock observation."""
+        if lane not in ("world_rotation", "advice_rotation"):
+            raise ValueError("unknown rotation lane")
+        if expected == value:
+            return
+        with self.database.transaction() as c:
+            state = self.read_connection(c, self.subject_id)
+            if state.get(lane) != expected:
+                return  # A concurrent newer selection owns the next turn.
+            state[lane] = value
+            updated = c.execute(
+                "UPDATE autonomy_schedule_state SET revision=revision+1,"
+                "state_json=?,state_hash=? WHERE subject_id=?",
+                (canonical_json(state), content_hash(state), self.subject_id),
+            )
+            if not updated.rowcount:
+                aware_time(now)
+                c.execute(
+                    "INSERT INTO autonomy_schedule_state(subject_id,revision,"
+                    "state_json,state_hash,updated_at) VALUES(?,1,?,?,?)",
+                    (self.subject_id, canonical_json(state), content_hash(state), now),
+                )
+
     def begin(self, now: str) -> tuple[dict[str, Any], int]:
         with self.database.transaction() as c:
             state = self.read_connection(c, self.subject_id)

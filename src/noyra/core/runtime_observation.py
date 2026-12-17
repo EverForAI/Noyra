@@ -626,6 +626,8 @@ class RuntimeObserver:
                 recovery = read_recovery(connection, self.subject_id)
                 try:
                     schedule = ScheduleState.read_connection(connection, self.subject_id)
+                    schedule.pop("world_rotation", None)
+                    schedule.pop("advice_rotation", None)
                 except sqlite3.OperationalError:
                     # A pre-upgrade observation can still show valid A0 data;
                     # missing scheduling evidence is explicitly unknown.

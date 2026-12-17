@@ -19,7 +19,7 @@ from noyra.core.admission import (
 )
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
-from noyra.core.fair_scheduling import FairScheduler, WorkflowOutcome
+from noyra.core.fair_scheduling import FairScheduler, ScheduleState, WorkflowOutcome
 from noyra.core.runtime import SubjectKernel
 from noyra.core.scheduling_clock import CooldownClock
 from noyra.core.types import canonical_json, content_hash, utc_now
@@ -140,10 +140,6 @@ class CognitionCycle:
         self.clock = clock
         self.scheduler = FairScheduler(kernel.database, self.subject_id, clock=clock)
         self._poll_clock = CooldownClock()
-        # Only preference is process-local. Eligibility and ownership always
-        # come from durable evidence; no extra writes per scheduling tick.
-        self._world_turns = 0
-        self._last_world_replay: tuple[str, str] | None = None
         self.recovery = AutonomyRecovery(
             kernel.database,
             self.subject_id,
@@ -286,6 +282,7 @@ class CognitionCycle:
             advisory_provider=(
                 None if common_knowledge is None else common_knowledge.advisory_context
             ),
+            round_advice=None if common_knowledge is None else common_knowledge.round_advice,
             clock=clock,
         )
         self.autonomous_expression = AutonomousExpression(
@@ -1156,11 +1153,29 @@ class CognitionCycle:
     def _runnable_observation(self, owner: str | None = None) -> ObservationRecord | None:
         ordinary = cooling = None
         first = following = None
-        turns = getattr(self, "_world_turns", 0)
-        cursor = getattr(self, "_last_world_replay", None)
-        prefer_replay = owner is None and turns >= _WORLD_REPLAY_INTERVAL - 1
         held_sources: set[str] = set()
         with self.kernel.database.connection() as connection:
+            previous = (
+                None
+                if owner
+                else ScheduleState.read_connection(connection, self.subject_id).get(
+                    "world_rotation"
+                )
+            )
+            turns, cursor = 0, None
+            if previous is not None:
+                if (
+                    not isinstance(previous, list)
+                    or len(previous) != 3
+                    or type(previous[0]) is not int
+                    or not 0 <= previous[0] < _WORLD_REPLAY_INTERVAL
+                    or not all(isinstance(v, str) and len(v) <= 256 for v in previous[1:])
+                ):
+                    raise IntegrityError("invalid world rotation")
+                turns = previous[0]
+                if previous[1]:
+                    cursor = (previous[1], previous[2])
+            prefer_replay = owner is None and turns >= _WORLD_REPLAY_INTERVAL - 1
             rows = connection.execute(
                 "SELECT o.observation_id,o.source_id,e.event_id,o.fetched_at FROM observations o "
                 "LEFT JOIN events e ON e.event_id='evt_world_deferred_'||o.observation_id "
@@ -1213,16 +1228,20 @@ class CognitionCycle:
         selected = ordinary or cooling
         if replay and (prefer_replay or ordinary is None):
             selected = replay[1]
-            if owner is None:
-                self._last_world_replay = replay
-                self._world_turns = 0
+            cursor = replay
+            turns = 0
         elif ordinary:
-            self._world_turns = (turns + 1) % _WORLD_REPLAY_INTERVAL
-        return (
-            None
-            if selected is None
-            else self.observations.get(selected, subject_id=self.subject_id)
-        )
+            turns = (turns + 1) % _WORLD_REPLAY_INTERVAL
+        if selected is None:
+            return None
+        record = self.observations.get(selected, subject_id=self.subject_id)
+        # Selection, not success, consumes a turn. Owner-pinned genesis and
+        # cooling-only probes must not disturb the independent queue.
+        if owner is None and (ordinary or replay):
+            ScheduleState(self.kernel.database, self.subject_id).save_rotation(
+                "world_rotation", previous, [turns, *(cursor or ("", ""))], self.clock()
+            )
+        return record
 
     async def _proposal_for(
         self,

@@ -478,3 +478,22 @@ async def test_turn_budget_yields_between_callbacks_without_hiding_next_slot(
     await scheduler.run(idle, active=lambda: True)
     await scheduler.run(idle, active=lambda: True)
     assert seen == list(WORKFLOWS[:2])
+
+
+def test_rotation_hints_preserve_clock_lanes_and_subjects(database: Database) -> None:
+    schedule = ScheduleState(database, "one")
+    now = "2026-12-01T01:00:00+00:00"
+    earlier = "2026-11-30T01:00:00+00:00"
+    schedule.begin(now)
+    before = schedule.read()
+    first = [1, "", ""]
+    schedule.save_rotation("world_rotation", None, first, earlier)
+    schedule.save_rotation("world_rotation", None, [2, "", ""], earlier)
+    advice = {"pins": [], "next": [now, "example"]}
+    schedule.save_rotation("advice_rotation", None, advice, earlier)
+    assert schedule.read() == {**before, "world_rotation": first, "advice_rotation": advice}
+    schedule.finish({}, 2, now)
+    reopened = ScheduleState(Database(database.path), "one").read()
+    assert reopened["cursor"] == 2 and reopened["world_rotation"] == first
+    assert reopened["advice_rotation"] == advice
+    assert ScheduleState(database, "two").read() == ScheduleState.empty("two")

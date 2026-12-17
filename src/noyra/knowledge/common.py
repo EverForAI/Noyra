@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from noyra.core.admission import assert_current_lease
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError, NotFoundError
+from noyra.core.fair_scheduling import ScheduleState
 from noyra.core.identity import validate_subject_id
 from noyra.core.types import (
     canonical_json,
@@ -880,9 +881,13 @@ class CommonKnowledgeStore:
         self, *, scope: str | None = None, limit: int | None = None
     ) -> list[CommonKnowledgePackage]:
         """Return verified imports; limit bounds foreground advice, not full audits."""
+        return self._scan_usable(scope, limit, None)[0]
+
+    def _scan_usable(
+        self, scope: str | None, limit: int | None, cursor: tuple[str, str] | None
+    ) -> tuple[list[CommonKnowledgePackage], tuple[str, str] | None]:
         bounded = None if limit is None else max(1, min(limit, 100))
         usable: list[CommonKnowledgePackage] = []
-        cursor: tuple[str, str] | None = None
         # Limit verified candidates as well as output. Unbounded integrity
         # callers still traverse every page. One lookahead detects truncation.
         remaining = None if bounded is None else max(32, 4 * bounded)
@@ -934,15 +939,21 @@ class CommonKnowledgeStore:
                         logging.getLogger(__name__).info(
                             "Knowledge advisory sample incomplete: scan budget reached"
                         )
+                        return usable, cursor
                     break
-        return usable
+        return usable, None
 
     def advisories(
         self, *, scope: str | None = None, limit: int = 20
     ) -> list[CommonKnowledgeAdvisory]:
         bounded = max(1, min(limit, 100))
+        return self._advice_records(self.usable(scope=scope, limit=bounded))
+
+    def _advice_records(
+        self, records: list[CommonKnowledgePackage]
+    ) -> list[CommonKnowledgeAdvisory]:
         advisories: list[CommonKnowledgeAdvisory] = []
-        for record in self.usable(scope=scope, limit=bounded):
+        for record in records:
             with self.database.connection() as connection:
                 provenance = connection.execute(
                     "SELECT envelope_hash FROM common_knowledge_import_provenance "
@@ -966,6 +977,52 @@ class CommonKnowledgeStore:
                 )
             )
         return advisories
+
+    def round_advice(self, limit: int, purpose: str, recovering: bool) -> list[dict[str, Any]]:
+        """Pin a scan start across context rechecks. Never cache trust decisions."""
+        state = ScheduleState(self.database, self.subject_id)
+        previous = state.read().get("advice_rotation")
+        key = content_hash([purpose, limit])
+        # Interleaved agendas can resume a prepared call after another round.
+        # Keep only bounded ordering keys; they convey no authority to read.
+        pins: list[list[Any]] = []
+        next_start = None
+        if previous is not None:
+            if (
+                not isinstance(previous, dict)
+                or not isinstance(previous.get("pins"), list)
+                or len(previous["pins"]) > 16
+            ):
+                raise IntegrityError("invalid advisory rotation")
+            pins = previous["pins"]
+            next_start = previous.get("next")
+            for pin in pins:
+                if (
+                    not isinstance(pin, list)
+                    or len(pin) != 2
+                    or not isinstance(pin[0], str)
+                    or len(pin[0]) != 64
+                ):
+                    raise IntegrityError("invalid advisory round")
+            for pair in [next_start, *(pin[1] for pin in pins)]:
+                if pair is not None and (
+                    not isinstance(pair, list)
+                    or len(pair) != 2
+                    or not all(isinstance(v, str) and 0 < len(v) <= 256 for v in pair)
+                ):
+                    raise IntegrityError("invalid advisory position")
+        starts = dict(pins)
+        start = starts.get(key, None if recovering else next_start)
+        cursor = (start[0], start[1]) if start else None
+        records, following = self._scan_usable(None, limit, cursor)
+        result = [item.as_context() for item in self._advice_records(records)]
+        if not recovering and key not in starts and (cursor or following):
+            value = {
+                "pins": [*pins[-15:], [key, start]],
+                "next": list(following) if following else None,
+            }
+            state.save_rotation("advice_rotation", previous, value, self.clock())
+        return result
 
     def advisory_context(self, limit: int = 20) -> list[dict[str, Any]]:
         return [advisory.as_context() for advisory in self.advisories(limit=limit)]

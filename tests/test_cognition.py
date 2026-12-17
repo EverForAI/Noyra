@@ -1205,7 +1205,7 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         # A continuously available independent source must not starve local replay.
         for hour in range(72):
             self.clock_value = (origin + timedelta(hours=hour)).isoformat()
-            if hour in (24, 48):
+            if hour in (3, 11, 24, 46, 48):
                 self._restart_world_kernel()
                 resumed = self.cycle(provider)
             expected = original if hour % 8 == 7 else independent
@@ -1248,6 +1248,9 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         attempts = self._world_attempts()
         held.sort(key=lambda o: (o.fetched_at, o.observation_id))
         for expected in held * 3:
+            self._restart_world_kernel()
+            cycle = self.cycle(provider)
+            self.assertEqual(cycle._runnable_observation(held[0].observation_id), held[0])
             selected = cycle._runnable_observation()
             self.assertEqual(selected, expected)
             source = cycle.sources.get(expected.source_id, subject_id=self.subject_id)
@@ -1772,7 +1775,14 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
                 cycle.metacognitive_control,
                 "run_due",
                 return_value=type(
-                    "Decision", (), {"decision_id": "test-meta-research", "strategy": "research"}
+                    "Decision",
+                    (),
+                    {
+                        "decision_id": "test-meta-research",
+                        "strategy": "research",
+                        "target_type": "goal",
+                        "target_id": "test-goal",
+                    },
                 )(),
             ),
             patch.object(cycle.metacognitive_control, "record_result"),
@@ -1792,6 +1802,10 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
             strategy_result = await cycle._dispatch_workflow("metacognition")
             assert isinstance(strategy_result, WorkflowOutcome)
             self.assertEqual(strategy_result.reason, "action_deliberation_waited")
+            assert isinstance(cycle.autonomous_research.run_due, AsyncMock)
+            cycle.autonomous_research.run_due.assert_awaited_once_with(
+                suggested_goal_id="test-goal"
+            )
         with (
             patch.object(cycle.outcome_evaluator, "run_due", return_value=None),
             patch.object(cycle.memory_consolidator, "run_due", return_value=None),

@@ -156,6 +156,7 @@ class IntrinsicThought:
         settings: CognitionSettings,
         *,
         advisory_provider: Callable[[int], list[dict[str, Any]]] | None = None,
+        round_advice: Callable[[int, str, bool], list[dict[str, Any]]] | None = None,
         clock: Callable[[], str] = utc_now,
     ):
         self.database = database
@@ -163,6 +164,7 @@ class IntrinsicThought:
         self.gateway = gateway
         self.settings = settings
         self.advisory_provider = advisory_provider
+        self.round_advice = round_advice
         self.clock = clock
         self.events = EventStore(database)
         self.goals = GoalStore(database)
@@ -264,7 +266,7 @@ class IntrinsicThought:
         if calls and all(call.status == "failed" for call in calls):
             self._close_round(agenda.agenda_id, number, "model_failed")
             return "intrinsic_thought_model_failed"
-        context = self._context(agenda)
+        context = self._context(agenda, purpose=purpose, recovering=bool(calls))
         if not calls or any(call.status == "prepared" for call in calls):
             if agenda_id is not None:
                 # The target may have changed while the private context was
@@ -284,7 +286,7 @@ class IntrinsicThought:
                 if calls and all(call.status == "failed" for call in calls):
                     self._close_round(agenda.agenda_id, number, "model_failed")
                     return "intrinsic_thought_model_failed"
-                context = self._context(agenda)
+                context = self._context(agenda, purpose=purpose, recovering=bool(calls))
             if self._calls_today() >= self.settings.max_thought_model_calls_per_day:
                 return None if agenda_id is None else "intrinsic_thought_target_waiting"
             try:
@@ -988,7 +990,9 @@ class IntrinsicThought:
     def _escape_context_data(serialized: str) -> str:
         return escape_context_data(serialized)
 
-    def _context(self, agenda: ThoughtAgendaRecord) -> _ThoughtContext:
+    def _context(
+        self, agenda: ThoughtAgendaRecord, *, purpose: str | None = None, recovering: bool = False
+    ) -> _ThoughtContext:
         with self.database.connection() as connection:
             event_rows = connection.execute(
                 "SELECT event_id, event_type, source, occurred_at, payload_hash FROM events "
@@ -1053,7 +1057,11 @@ class IntrinsicThought:
             "affect": [dict(row) for row in affect_rows],
             "self_model": None if self_model is None else dict(self_model),
             "common_knowledge_advisories": (
-                [] if self.advisory_provider is None else self.advisory_provider(8)
+                self.round_advice(8, purpose, recovering)
+                if purpose and self.round_advice is not None
+                else []
+                if self.advisory_provider is None
+                else self.advisory_provider(8)
             ),
         }
         serialized = fit_context(payload, self.settings.max_thought_context_chars)
