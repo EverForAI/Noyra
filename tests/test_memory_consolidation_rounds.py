@@ -588,3 +588,43 @@ def test_second_member_failure_rolls_back_batch_and_retries_once(case: Case) -> 
     assert case.worker().run_due() is None
     assert len(snapshot(case)["memory_consolidation_members"]) == 2
     MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+
+
+def test_metadata_revisions_preserve_fts_but_text_and_status_still_refresh(case: Case) -> None:
+    item = case.memory("originaltoken")
+    store = MemoryStore(case.database, clock=case.clock)
+    sources = store.source_event_ids(item.memory_id)
+    with case.database.transaction() as db:
+        db.execute("CREATE TABLE test_refreshes(id TEXT)")
+        db.execute("""CREATE TRIGGER test_refresh AFTER UPDATE OF content,status ON memories
+                   BEGIN INSERT INTO test_refreshes VALUES(NEW.memory_id); END""")
+
+    def revise(text: str, status: str, changes: int, hits: int) -> None:
+        store.revise(
+            item.memory_id,
+            content=text,
+            status=status,
+            salience=0.8,
+            confidence=0.75,
+            reason="test revision",
+            source_event_ids=sources,
+        )
+        with case.database.connection() as db:
+            assert db.execute("SELECT COUNT(*) FROM test_refreshes").fetchone()[0] == changes
+            assert (
+                db.execute(
+                    "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH ?", (text,)
+                ).fetchone()[0]
+                == hits
+            )
+
+    revise("originaltoken", "active", 0, 1)
+    revise("replacedtoken", "active", 1, 1)
+    revise("replacedtoken", "archived", 2, 0)
+    revise("replacedtoken", "active", 3, 1)
+    with case.database.connection() as db:
+        assert not db.execute(
+            "SELECT 1 FROM memory_fts WHERE memory_fts MATCH 'originaltoken'"
+        ).fetchone()
+    assert len(store.revisions(item.memory_id)) == 5
+    store.verify_lifecycle_integrity(case.subject)

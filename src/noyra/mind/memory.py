@@ -219,23 +219,33 @@ class MemoryStore:
             sources,
             now,
         )
-        connection.execute(
-            """UPDATE memories SET
-                content = ?, content_hash = ?, state_hash = ?, salience = ?, confidence = ?,
-                status = ?, current_revision = ?, updated_at = ?
-                WHERE memory_id = ?""",
-            (
-                content,
-                digest,
-                state_hash,
-                salience,
-                confidence,
-                status,
-                revision,
-                now,
-                memory_id,
-            ),
-        )
+        # SQLite UPDATE OF triggers fire even when a column keeps its value.
+        # Avoid an unindexed FTS delete/reinsert on metadata-only revisions.
+        # Content changes and every lifecycle transition still update FTS.
+        if content == row["content"] and status == row["status"] and digest == row["content_hash"]:
+            connection.execute(
+                "UPDATE memories SET state_hash=?,salience=?,confidence=?,"
+                "current_revision=?,updated_at=? WHERE memory_id=?",
+                (state_hash, salience, confidence, revision, now, memory_id),
+            )
+        else:
+            connection.execute(
+                """UPDATE memories SET
+                    content = ?, content_hash = ?, state_hash = ?, salience = ?, confidence = ?,
+                    status = ?, current_revision = ?, updated_at = ?
+                    WHERE memory_id = ?""",
+                (
+                    content,
+                    digest,
+                    state_hash,
+                    salience,
+                    confidence,
+                    status,
+                    revision,
+                    now,
+                    memory_id,
+                ),
+            )
         return self._load_connection(connection, memory_id)
 
     def get(self, memory_id: str) -> MemoryRecord:
