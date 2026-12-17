@@ -294,6 +294,51 @@ class EpistemicReviewTestCase(unittest.IsolatedAsyncioTestCase):
             create("fresh", second)
         self.assertEqual(len(store.reviews(original)), 1)
 
+    def test_creation_deadline_is_enforced_at_storage_precision_even_on_recovery(
+        self: Self,
+    ) -> None:
+        oid = self.observation("deadline").observation_id
+        store = PredictionStore(self.kernel.database, clock=lambda: self.clock_value)
+        earlier = self.clock_value
+        proposal = PredictionProposal(
+            statement="Bounded forecast",
+            probability=0.4,
+            target_at="2026-08-13T08:00:00+08:00",
+            resolution_criteria="Verified report",
+        )
+
+        def create(key: str, item: PredictionProposal = proposal) -> str:
+            return store.create(
+                self.subject_id,
+                item,
+                evidence_observation_ids=(oid,),
+                idempotency_key=key,
+                validation_time=earlier,
+            ).prediction_id
+
+        first = create("existing")
+        utc = proposal.model_copy(update={"target_at": "2026-08-13T00:00:00Z"})
+        self.assertEqual(create("existing", utc), first)
+        for now in ("2026-08-13T00:00:00Z", "2026-08-14T00:00:00Z"):
+            self.clock_value = now
+            self.assertEqual(create("existing", utc), first)
+            with self.assertRaisesRegex(ValueError, "future"):
+                create("new")
+            with self.assertRaisesRegex(ValueError, "future"):
+                create(
+                    "fraction",
+                    proposal.model_copy(update={"target_at": "2026-08-13T00:00:00.000999Z"}),
+                )
+            with self.assertRaises(WorldStateConflictError):
+                create("existing", proposal.model_copy(update={"statement": "Other"}))
+        resolved = store.resolve(
+            first, outcome=False, evidence_observation_ids=(oid,), rationale="settled"
+        )
+        self.assertEqual(create("existing"), first)
+        self.assertEqual(store.get(first), resolved)
+        self.assertEqual(len(store.reviews(first)), 2)
+        self.assertEqual(store.due(self.subject_id), [])
+
     def test_prediction_resolution_requires_analyzed_observation(self: Self) -> None:
         pending = self.observation("pending", analyzed=False)
         store = PredictionStore(self.kernel.database, clock=lambda: "2026-08-10T00:00:00.000+00:00")

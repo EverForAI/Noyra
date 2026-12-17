@@ -98,6 +98,7 @@ class MetacognitiveControl:
         *,
         clock: Callable[[], str] = utc_now,
         agenda_inspector: Callable[[str], Any] | None = None,
+        routed_epistemic: bool = False,
     ):
         self.database = database
         self.subject_id = subject_id
@@ -105,6 +106,7 @@ class MetacognitiveControl:
         self.clock = clock
         self.events = EventStore(database)
         self.agenda_inspector = agenda_inspector
+        self.routed_epistemic = routed_epistemic
 
     def run_due(self) -> MetacognitiveDecisionRecord:
         pending = self._pending_decision()
@@ -213,7 +215,9 @@ class MetacognitiveControl:
             from .epistemic import EpistemicReview
 
             epistemic_review_count = EpistemicReview._verify_connection(
-                connection, self.subject_id, database=self.database
+                connection,
+                self.subject_id,
+                database=self.database,
             )
             for row in decisions:
                 self._decision_from_row(row)
@@ -352,7 +356,11 @@ class MetacognitiveControl:
                 ):
                     review_goal = None
             trigger_observation = pending_epistemic_trigger(
-                connection, self.subject_id, database=self.database
+                connection,
+                self.subject_id,
+                database=self.database,
+                routed=self.routed_epistemic,
+                now=self.clock(),
             )
             relationship = connection.execute(
                 "SELECT relationship_id, trust, affinity, conflict, familiarity "

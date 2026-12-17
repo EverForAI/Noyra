@@ -826,6 +826,22 @@ function milestoneRows(contract) {
   return [[`里程碑 ${contract.reference}`, `${statuses[contract.status] || "未确认"} · ${contract.criteria} 项项目条件；当前有依据 ${contract.supported}/${details.length}，已完成但暂不计入 ${contract.held}。${details.join("；")}`]];
 }
 
+function cognitionQueueRows(sample) {
+  const missing = [["认知队列", "本次未取得可靠队列样本，不按零处理"]];
+  if (sample?.status !== "ok" || sample.limit !== 32) return missing;
+  const rows = [["认知队列", "按时间从早到晚，每类最多 32 条。候选仅表示未见账本阻塞，仍受创生顺序、授权与预算限制。成功调用不等于已计费或业务完成。"]];
+  for (const [name, q] of [["世界观察",sample.world],["认知复核",sample.review]]) {
+    if (!q || typeof q.truncated !== "boolean" || ![q.records,q.candidate,q.blocked,q.cooling,q.deferred,q.dependent,q.successful].every(n => Number.isInteger(n) && n >= 0 && n <= sample.limit) ||
+        q.records !== q.candidate + q.blocked + q.cooling + q.deferred + q.dependent || q.successful > q.records) return missing;
+    const held = name === "世界观察" ? `；历史提交待核对 ${q.deferred}；同源等待 ${q.dependent}` : "";
+    rows.push([name + "队列", `待处理 ${q.records}${q.truncated ? "（已截断，非总量）" : ""}；候选 ${q.candidate}；执行中或待核对 ${q.blocked}；退避 ${q.cooling}${held}。其中已有成功调用 ${q.successful}`]);
+  }
+  const phases = new Map([["none","尚无创生记录"],["created","已创建"],["observing","等待观察"],["interpreting","解释观察，已有提交时须先恢复原观察"],["forecasting","预测阶段，须核对原观察"],["goal_seeding","目标播种，须核对当前周期回执"],["ready_for_sleep","等待首次睡眠完成"],["complete","已完成"]]);
+  rows.push(["创生阶段", phases.get(sample.phase) || "未确认"]);
+  rows.push(["最近恢复的世界观察", sample.last_recovered_at ? formatTimestamp(sample.last_recovered_at) : "未见延期后转为已分析的记录"]);
+  return rows;
+}
+
 function goalShadowRows(shadow) {
   if (shadow?.status !== "ok" || shadow.scope !== "active_goal_shadow_v1" || !Array.isArray(shadow.goals)) {
     return [["目标影子评估", "本次未取得可靠样本，不按零处理"]];
@@ -885,6 +901,7 @@ function renderRuntimeObservation(observation,state) {
     ["调用耗时 P50 / P95",sample ? `${latency(sample.call_elapsed_ms_p50)} / ${latency(sample.call_elapsed_ms_p95)}；含排队与重试，${sample.call_elapsed_samples} 个有效记录` : "未读取"],
     ["临时恢复保护",observation.autonomy_observation !== "ok" ? "未取得有效恢复观测，不按正常处理" : !recovery ? "未触发，按正常资源预算运行" : recovery.active ? `恢复中：近 24 小时保守预留 ${recovery.reserved_attempts_rolling_day} 次尝试；稳定恢复后自动退出，非供应商账单` : "稳定恢复条件已满足，已自动退出临时限额"],
     ["工作流服务",observation.autonomy_observation !== "ok" || !observation.workflow_schedule ? "未取得有效调度观测" : `调度轮次 ${observation.workflow_schedule.turn}；${observation.workflow_schedule.clock_status === "wall_clock_behind_history" ? "时钟落后于历史，历史时间与预算保持原口径" : "时钟无已记录回拨"}；${Object.entries(observation.workflow_schedule.workflows || {}).map(([name,row])=>`${name}：最近考虑 ${formatTimestamp(row.last_considered_at)} / 最近有效进展 ${formatTimestamp(row.last_progress_at)}；执行 ${row.did_execute === true ? "已确认" : "未确认"}；状态变化 ${row.state_changed === true ? "是" : row.state_changed === false ? "否" : "未知"}；新增证据 ${row.evidence_gain === true ? "是" : row.evidence_gain === false ? "否" : "未知"}；目标进度指标 ${row.goal_progress === true ? "有增长信号（非目标验收）" : row.goal_progress === false ? "无增长信号" : "未知"}；可用于学习 ${row.learning_eligible === true ? "是" : row.learning_eligible === false ? "否" : "未知"}${row.wait_reason ? `；等待原因 ${row.wait_reason}` : ""}；${row.reason}${row.next_due_at ? `；下次 ${formatTimestamp(row.next_due_at)}` : ""}`).join("；") || "暂无服务样本"}；被考虑本身不代表已执行；流程状态变化不等于获得证据或目标进展`],
+    ...cognitionQueueRows(observation.queue_sample),
     ...goalShadowRows(observation.goal_shadow),
     ["恢复退出条件", recovery ? recoveryExit : "未触发临时恢复保护"],
     ["恢复健康核验", recovery?.last_health_evaluated_at ? `${formatTimestamp(recovery.last_health_evaluated_at)}；${recovery.clock_status === "wall_clock_behind_history" ? "墙钟落后，连续健康计时已重置；不重开预算" : "按保守预留与连续健康证据判断"}` : "未记录"],

@@ -571,6 +571,7 @@ def test_samples_are_exact_subject_scoped_and_never_include_payloads(tmp_path: P
     result = observer.snapshot(cognition_enabled=True, interval_seconds=30)
     sample = result["model_sample"]
     assert result["database_observation"] == "ok"
+    assert result["queue_sample"] == {"status": "unavailable"}
     assert sample["calls"] == 2 and sample["attempts"] == 2
     assert sample["unknown_calls"] == 0
     assert sample["known_cost_microusd"] == "9007199254740993"
@@ -864,6 +865,8 @@ def test_summary_authentication_and_no_expensive_or_external_probes(tmp_path: Pa
             urlopen(Request(url, headers=headers), timeout=5) as response,
         ):
             body: dict[str, Any] = json.load(response)
+        assert body["queue_sample"]["status"] == "ok"
+        assert body["queue_sample"]["world"]["records"] == 0
         assert body["goal_shadow"]["status"] == "ok"
         assert body["goal_shadow"]["subject_calibration"]["mean_brier"] is None
         assert body["format"] == "noyra-runtime-observation/v1"

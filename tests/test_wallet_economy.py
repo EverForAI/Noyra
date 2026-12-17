@@ -8,7 +8,7 @@ import pytest
 from noyra.core import Database, IdentityStore
 from noyra.core.database import CURRENT_SCHEMA_VERSION, legacy_wallet_payment_policy_state_hash_v65
 from noyra.core.errors import InvalidTransitionError
-from noyra.core.types import content_hash, utc_now
+from noyra.core.types import content_hash, new_id, utc_now
 from noyra.wallet import (
     BountyInput,
     BountyRecord,
@@ -267,7 +267,7 @@ def test_automatic_policy_reserves_and_releases_once(tmp_path: Path) -> None:
                 anomaly_block=False,
             ),
             (),
-            ("rejected", "reserved"),
+            ("reserved", "rejected"),
         ),
         (
             PaymentPolicyInput(
@@ -278,7 +278,7 @@ def test_automatic_policy_reserves_and_releases_once(tmp_path: Path) -> None:
                 anomaly_block=False,
             ),
             (),
-            ("rejected", "reserved"),
+            ("reserved", "rejected"),
         ),
         (
             PaymentPolicyInput(
@@ -289,7 +289,7 @@ def test_automatic_policy_reserves_and_releases_once(tmp_path: Path) -> None:
                 anomaly_block=False,
             ),
             (),
-            ("rejected", "reserved"),
+            ("reserved", "rejected"),
         ),
         (
             PaymentPolicyInput(
@@ -347,6 +347,7 @@ def test_automatic_policy_reserves_and_releases_once(tmp_path: Path) -> None:
 )
 def test_automatic_policy_enforces_configured_optional_controls(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     policy: PaymentPolicyInput,
     snapshots: tuple[tuple[str, int], ...],
     expected_statuses: tuple[str, str],
@@ -395,6 +396,15 @@ def test_automatic_policy_enforces_configured_optional_controls(
         )
         for index, bounty in enumerate(bounties, 1)
     ]
+    # Same clock tick, with IDs that sort the first submission first even
+    # though list_orders normally shows the newest creation time first.
+    fixed = utc_now()
+    monkeypatch.setattr(economy, "clock", lambda: fixed)
+    ids = iter(("payorder_" + "f" * 32, "payorder_" + "a" * 32))
+    monkeypatch.setattr(
+        "noyra.wallet.economy.new_id",
+        lambda prefix: next(ids) if prefix == "payorder" else new_id(prefix),
+    )
     for submission in submissions:
         economy.decide_submission(
             submission.submission_id,
@@ -404,7 +414,12 @@ def test_automatic_policy_enforces_configured_optional_controls(
             actor="operator",
         )
 
-    assert tuple(order.status for order in economy.list_orders(subject_id)) == expected_statuses
+    orders = economy.list_orders(subject_id)
+    assert len(orders) == len(submissions)
+    assert {order.submission_id: order.status for order in orders} == {
+        submission.submission_id: status
+        for submission, status in zip(submissions, expected_statuses, strict=True)
+    }
 
 
 def test_automatic_payment_uses_explicit_caps_without_legacy_extra_cap(tmp_path: Path) -> None:

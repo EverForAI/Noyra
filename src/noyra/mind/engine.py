@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
@@ -100,6 +101,28 @@ class MindEngine:
         *,
         idempotency_key: str = "primary",
     ) -> ExperienceResult:
+        with self.database.transaction() as connection:
+            return self._process_event_connection(
+                connection,
+                subject_id,
+                event_id,
+                appraisal,
+                impulses,
+                goal_candidates,
+                idempotency_key=idempotency_key,
+            )
+
+    def _process_event_connection(
+        self,
+        connection: sqlite3.Connection,
+        subject_id: str,
+        event_id: str,
+        appraisal: AppraisalInput,
+        impulses: Sequence[AffectImpulse],
+        goal_candidates: Sequence[GoalCandidate] = (),
+        *,
+        idempotency_key: str = "primary",
+    ) -> ExperienceResult:
         if not idempotency_key.strip() or len(idempotency_key) > 256:
             raise ValueError("mind processing idempotency key must be 1-256 characters")
         if len(impulses) > 32 or len(goal_candidates) > 8:
@@ -114,134 +137,130 @@ class MindEngine:
                 "goal_candidates": [item.model_dump(mode="json") for item in goal_candidates],
             }
         )
-        with self.database.transaction() as connection:
-            self._validate_event(connection, subject_id, event_id)
-            existing = connection.execute(
-                "SELECT * FROM appraisals WHERE subject_id = ? AND event_id = ? "
-                "AND processing_key = ?",
-                (subject_id, event_id, idempotency_key),
-            ).fetchone()
-            if existing is not None:
-                if existing["input_hash"] != input_hash:
-                    raise MindStateConflictError(
-                        "mind processing key already has different causal input"
-                    )
-                return self._experience_from_appraisal(connection, existing)
-            now = self._clock()
-            appraisal_record = self._insert_appraisal(
+        self._validate_event(connection, subject_id, event_id)
+        existing = connection.execute(
+            "SELECT * FROM appraisals WHERE subject_id = ? AND event_id = ? AND processing_key = ?",
+            (subject_id, event_id, idempotency_key),
+        ).fetchone()
+        if existing is not None:
+            if existing["input_hash"] != input_hash:
+                raise MindStateConflictError(
+                    "mind processing key already has different causal input"
+                )
+            return self._experience_from_appraisal(connection, existing)
+        now = self._clock()
+        appraisal_record = self._insert_appraisal(
+            connection,
+            subject_id,
+            event_id,
+            idempotency_key,
+            input_hash,
+            appraisal,
+            now,
+        )
+        self.causal_store._add_connection(
+            connection,
+            subject_id,
+            "event",
+            event_id,
+            "appraised_as",
+            "appraisal",
+            appraisal_record.appraisal_id,
+            strength=1,
+            metadata={},
+        )
+        transitions = self._decay_existing(
+            connection, subject_id, appraisal_record.appraisal_id, now
+        )
+        impulse_transitions: list[AffectTransition] = []
+        for impulse in impulses:
+            transition = self._apply_impulse(
                 connection,
                 subject_id,
-                event_id,
-                idempotency_key,
-                input_hash,
-                appraisal,
+                appraisal_record.appraisal_id,
+                impulse,
                 now,
+            )
+            impulse_transitions.append(transition)
+            transitions.append(transition)
+
+        goals: list[GoalRecord] = []
+        for candidate in goal_candidates:
+            motive_transition = self._motive_transition(candidate, impulse_transitions)
+            if candidate.origin != "human_proposal" and (
+                motive_transition is None
+                or motive_transition.new_intensity < candidate.minimum_motive_intensity
+            ):
+                raise CausalValidationError(
+                    "autonomous goal candidate lacks current affective support"
+                )
+            sources: tuple[str, ...] = (appraisal_record.appraisal_id,)
+            if motive_transition is not None:
+                sources += (motive_transition.transition_id,)
+            goal = self.goal_store._create_candidate_connection(
+                connection,
+                subject_id,
+                candidate,
+                causal_source_ids=sources,
+                reason="goal emerged from event appraisal and affect",
             )
             self.causal_store._add_connection(
                 connection,
                 subject_id,
-                "event",
-                event_id,
-                "appraised_as",
                 "appraisal",
                 appraisal_record.appraisal_id,
-                strength=1,
-                metadata={},
+                "generated_candidate",
+                "goal",
+                goal.goal_id,
+                strength=max(0.1, candidate.commitment),
+                metadata={"origin": candidate.origin},
             )
-            transitions = self._decay_existing(
-                connection, subject_id, appraisal_record.appraisal_id, now
-            )
-            impulse_transitions: list[AffectTransition] = []
-            for impulse in impulses:
-                transition = self._apply_impulse(
-                    connection,
-                    subject_id,
-                    appraisal_record.appraisal_id,
-                    impulse,
-                    now,
-                )
-                impulse_transitions.append(transition)
-                transitions.append(transition)
-
-            goals: list[GoalRecord] = []
-            for candidate in goal_candidates:
-                motive_transition = self._motive_transition(candidate, impulse_transitions)
-                if candidate.origin != "human_proposal" and (
-                    motive_transition is None
-                    or motive_transition.new_intensity < candidate.minimum_motive_intensity
-                ):
-                    raise CausalValidationError(
-                        "autonomous goal candidate lacks current affective support"
-                    )
-                sources: tuple[str, ...] = (appraisal_record.appraisal_id,)
-                if motive_transition is not None:
-                    sources += (motive_transition.transition_id,)
-                goal = self.goal_store._create_candidate_connection(
-                    connection,
-                    subject_id,
-                    candidate,
-                    causal_source_ids=sources,
-                    reason="goal emerged from event appraisal and affect",
-                )
+            if motive_transition is not None:
                 self.causal_store._add_connection(
                     connection,
                     subject_id,
-                    "appraisal",
-                    appraisal_record.appraisal_id,
-                    "generated_candidate",
+                    "affect_transition",
+                    motive_transition.transition_id,
+                    "motivated",
                     "goal",
                     goal.goal_id,
-                    strength=max(0.1, candidate.commitment),
-                    metadata={"origin": candidate.origin},
+                    strength=motive_transition.new_intensity,
+                    metadata={"emotion": motive_transition.emotion_type},
                 )
-                if motive_transition is not None:
-                    self.causal_store._add_connection(
-                        connection,
-                        subject_id,
-                        "affect_transition",
-                        motive_transition.transition_id,
-                        "motivated",
-                        "goal",
-                        goal.goal_id,
-                        strength=motive_transition.new_intensity,
-                        metadata={"emotion": motive_transition.emotion_type},
-                    )
-                goals.append(goal)
+            goals.append(goal)
 
-            for transition, impulse in zip(impulse_transitions, impulses, strict=True):
-                self._apply_goal_pressure(
-                    connection,
-                    subject_id,
-                    appraisal_record.appraisal_id,
-                    transition,
-                    impulse.target_type,
-                    impulse.target_id,
-                    impulse.goal_effect,
-                    transition.new_intensity - transition.old_intensity,
-                )
-
-            mood = self._update_mood(connection, subject_id, now)
-            snapshot = self._snapshot(
-                connection, subject_id, appraisal_record.appraisal_id, mood, now
-            )
-            self.causal_store._add_connection(
+        for transition, impulse in zip(impulse_transitions, impulses, strict=True):
+            self._apply_goal_pressure(
                 connection,
                 subject_id,
-                "appraisal",
                 appraisal_record.appraisal_id,
-                "committed_psychological_state",
-                "psychological_snapshot",
-                snapshot.snapshot_id,
-                strength=1,
-                metadata={"version": snapshot.version},
+                transition,
+                impulse.target_type,
+                impulse.target_id,
+                impulse.goal_effect,
+                transition.new_intensity - transition.old_intensity,
             )
-            return ExperienceResult(
-                appraisal=appraisal_record,
-                transitions=tuple(transitions),
-                goals=tuple(goals),
-                mood=mood,
-                snapshot=snapshot,
-            )
+
+        mood = self._update_mood(connection, subject_id, now)
+        snapshot = self._snapshot(connection, subject_id, appraisal_record.appraisal_id, mood, now)
+        self.causal_store._add_connection(
+            connection,
+            subject_id,
+            "appraisal",
+            appraisal_record.appraisal_id,
+            "committed_psychological_state",
+            "psychological_snapshot",
+            snapshot.snapshot_id,
+            strength=1,
+            metadata={"version": snapshot.version},
+        )
+        return ExperienceResult(
+            appraisal=appraisal_record,
+            transitions=tuple(transitions),
+            goals=tuple(goals),
+            mood=mood,
+            snapshot=snapshot,
+        )
 
     def current_affect(self, subject_id: str) -> list[AffectRecord]:
         with self.database.connection() as connection:

@@ -242,3 +242,28 @@ async def test_token_cache_is_scoped_to_credentials_and_still_checks_authorizati
                 revoked,
             )
         assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_delivery_yields_between_receipts_and_resumes_without_resend(tmp_path: Path) -> None:
+    db, subject, gate, store, _ = setup(tmp_path, "feishu")
+    InteractionStore(db).send(subject, "feishu", "recipient", "second")
+    sent = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if "token" in request.url.path.lower():
+            return token_response()
+        await request.extensions["trace"]("http11.send_request_headers.started", {})
+        sent.append(request.content)
+        return httpx.Response(200, json={"code": 0, "data": {"message_id": "sent"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        dispatcher = DeliveryDispatcher(db, store, client=client)
+        with gate.operation("test") as lease, bind_lease(lease):
+            first = await dispatcher.deliver_pending(subject, yield_after=0)
+            assert len(first) == 1 and len(sent) == 1
+            second = await dispatcher.deliver_pending(subject, yield_after=0)
+            assert len(second) == 1 and first[0].delivery_id != second[0].delivery_id
+            assert await dispatcher.deliver_pending(subject) == []
+            assert len(sent) == 2 and sent[0] != sent[1]
+        await dispatcher.aclose()

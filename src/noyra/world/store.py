@@ -633,64 +633,83 @@ class WorldClaimStore:
         reason: str = "claim inferred from observations",
         idempotency_key: str | None = None,
     ) -> ClaimRecord:
+        with self.database.transaction() as connection:
+            return self._create_connection(
+                connection,
+                subject_id,
+                proposal,
+                evidence_observation_ids=evidence_observation_ids,
+                reason=reason,
+                idempotency_key=idempotency_key,
+            )
+
+    def _create_connection(
+        self,
+        connection: sqlite3.Connection,
+        subject_id: str,
+        proposal: ClaimProposal,
+        *,
+        evidence_observation_ids: tuple[str, ...],
+        reason: str = "claim inferred from observations",
+        idempotency_key: str | None = None,
+    ) -> ClaimRecord:
         if not reason.strip() or len(reason) > 10_000:
             raise ValueError("world claim reason is invalid")
-        with self.database.transaction() as connection:
-            evidence = self._validate_evidence(connection, subject_id, evidence_observation_ids)
-            resolved_key = idempotency_key or content_hash(
-                {"proposition": proposal.proposition, "evidence": list(evidence)}
-            )
-            if not resolved_key.strip() or len(resolved_key) > 256:
-                raise ValueError("world claim idempotency key is invalid")
-            existing = connection.execute(
-                "SELECT * FROM world_claims WHERE subject_id = ? AND idempotency_key = ?",
-                (subject_id, resolved_key),
-            ).fetchone()
-            if existing is not None:
-                if (
-                    existing["proposition_hash"] != content_hash(proposal.proposition)
-                    or float(existing["confidence"]) != proposal.confidence
-                ):
-                    raise WorldStateConflictError(
-                        "world claim idempotency key identifies different content"
-                    )
-                return self._from_row(existing)
-            claim_id = new_id("claim")
-            now = utc_now()
-            state_hash = self._state_hash(proposal.proposition, proposal.confidence, "active")
-            connection.execute(
-                """INSERT INTO world_claims(
-                    claim_id, subject_id, idempotency_key, proposition,
-                    proposition_hash, confidence,
-                    status, state_hash, current_revision, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 1, ?, ?)""",
-                (
-                    claim_id,
-                    subject_id,
-                    resolved_key,
-                    proposal.proposition,
-                    content_hash(proposal.proposition),
-                    proposal.confidence,
-                    state_hash,
-                    now,
-                    now,
-                ),
-            )
-            self._insert_revision(
-                connection,
+        evidence = self._validate_evidence(connection, subject_id, evidence_observation_ids)
+        resolved_key = idempotency_key or content_hash(
+            {"proposition": proposal.proposition, "evidence": list(evidence)}
+        )
+        if not resolved_key.strip() or len(resolved_key) > 256:
+            raise ValueError("world claim idempotency key is invalid")
+        existing = connection.execute(
+            "SELECT * FROM world_claims WHERE subject_id = ? AND idempotency_key = ?",
+            (subject_id, resolved_key),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["proposition_hash"] != content_hash(proposal.proposition)
+                or float(existing["confidence"]) != proposal.confidence
+            ):
+                raise WorldStateConflictError(
+                    "world claim idempotency key identifies different content"
+                )
+            return self._from_row(existing)
+        claim_id = new_id("claim")
+        now = utc_now()
+        state_hash = self._state_hash(proposal.proposition, proposal.confidence, "active")
+        connection.execute(
+            """INSERT INTO world_claims(
+                claim_id, subject_id, idempotency_key, proposition,
+                proposition_hash, confidence,
+                status, state_hash, current_revision, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 1, ?, ?)""",
+            (
                 claim_id,
-                1,
+                subject_id,
+                resolved_key,
                 proposal.proposition,
+                content_hash(proposal.proposition),
                 proposal.confidence,
-                "active",
-                evidence,
-                reason,
+                state_hash,
                 now,
-            )
-            self._link_evidence(
-                connection, subject_id, evidence, claim_id, proposal.confidence, "supports"
-            )
-            return self._load_connection(connection, claim_id, subject_id=subject_id)
+                now,
+            ),
+        )
+        self._insert_revision(
+            connection,
+            claim_id,
+            1,
+            proposal.proposition,
+            proposal.confidence,
+            "active",
+            evidence,
+            reason,
+            now,
+        )
+        self._link_evidence(
+            connection, subject_id, evidence, claim_id, proposal.confidence, "supports"
+        )
+        return self._load_connection(connection, claim_id, subject_id=subject_id)
 
     def revise(
         self,

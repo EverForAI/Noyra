@@ -126,8 +126,29 @@ class _ReviewContext:
     binding: dict[str, Any] | None = None
 
 
+_TEMPORARY_ERRORS = {
+    "budget_exhausted",
+    "cost_only_pricing_unknown",
+    "model_budget_clock_wait",
+    "model_lifecycle_blocked",
+    "model_authorization_denied",
+    "evidence_capacity_reached",
+}
+
+
+def _cooling(code: str | None, completed: str, now: str) -> bool:
+    return code in _TEMPORARY_ERRORS and datetime.fromisoformat(now).astimezone(
+        UTC
+    ) < datetime.fromisoformat(completed).astimezone(UTC) + timedelta(seconds=60)
+
+
 def pending_epistemic_trigger(
-    connection: Any, subject_id: str, *, database: Database, routed: bool = False
+    connection: Any,
+    subject_id: str,
+    *,
+    database: Database,
+    routed: bool = False,
+    now: str | None = None,
 ) -> str | None:
     """One selector for scheduling and review of analyzed observation rounds.
 
@@ -144,20 +165,36 @@ def pending_epistemic_trigger(
            WHERE o.subject_id = ? AND o.status = 'analyzed' AND r.review_id IS NULL
              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id=?||o.observation_id
                AND e.subject_id=o.subject_id AND e.event_type='epistemic_round_closed')
-           ORDER BY o.fetched_at, o.observation_id""",
+           ORDER BY EXISTS (SELECT 1 FROM model_calls c WHERE c.subject_id=o.subject_id
+             AND c.purpose='epistemic_review:'||o.observation_id AND c.status='succeeded') DESC,
+             o.fetched_at, o.observation_id""",
         (subject_id, EpistemicRoundExit(database, subject_id).prefix),
     )
     # Prefer a runnable observation. Keep the oldest unresolved identity
     # visible to recovery if every candidate is blocked.
     recovery = EpistemicRecovery(database, subject_id)
-    oldest = None
+    oldest = cooling = None
+    now = now or utc_now()
     for row in rows:
         identifier = str(row[0])
         if oldest is None:
             oldest = identifier
-        if not recovery.blocked(connection, f"epistemic_review:{identifier}", routed=routed):
-            return identifier
-    return oldest
+        purpose = f"epistemic_review:{identifier}"
+        if recovery.blocked(connection, purpose, routed=routed):
+            continue
+        # Inspect metadata only; do not deserialize historical response bodies
+        # while building metacognitive candidates.
+        failure = connection.execute(
+            "SELECT error_code,completed_at FROM model_calls WHERE subject_id=? AND purpose=? "
+            "AND NOT EXISTS (SELECT 1 FROM model_calls WHERE subject_id=? AND purpose=? "
+            "AND status!='failed') ORDER BY rowid DESC LIMIT 1",
+            (subject_id, purpose, subject_id, purpose),
+        ).fetchone()
+        if failure and _cooling(failure[0], failure[1], now):
+            cooling = cooling or identifier
+            continue
+        return identifier
+    return cooling or oldest
 
 
 class EpistemicReview:
@@ -181,7 +218,7 @@ class EpistemicReview:
         self.predictions = PredictionStore(database, clock=clock)
         self.events = EventStore(database)
 
-    async def run_due(self) -> str | None:
+    async def run_due(self, *, target_id: str | None = None) -> str | None:
         lock = ProcessLock(
             self.database.path.parent
             / "epistemic-review-locks"
@@ -192,7 +229,7 @@ class EpistemicReview:
         except RuntimeOwnershipError:
             return "epistemic_review_waiting_reconciliation"
         try:
-            return await self._run_due()
+            return await self._run_due(target_id)
         finally:
             lock.release()
 
@@ -202,36 +239,37 @@ class EpistemicReview:
     def _routed(self) -> bool:
         return bool(getattr(self.gateway, "requires_explicit_prepared_retry", False))
 
-    async def _run_due(self) -> str | None:
+    async def _run_due(self, target_id: str | None) -> str | None:
         try:
             ModelLedger(self.database).check_lifecycle(self.subject_id, "epistemic_review:recovery")
         except ModelCallStateError:
             return "epistemic_review_model_failed"
-        context = self._context()
-        if context is None:
-            return None
-        idempotency_key = f"epistemic-review:{context.trigger_observation_id}"
-        existing = self._existing(idempotency_key)
-        if existing is not None:
-            return f"epistemic_review_{existing.status}"
-        purpose = f"epistemic_review:{context.trigger_observation_id}"
         recovery = self._recovery()
         with self.database.read_transaction() as connection:
-            calls = recovery.calls(connection, purpose)
+            trigger = self._select_trigger(connection)
+            if target_id is not None and target_id != trigger:
+                return "epistemic_review_waiting_reconciliation"
+            if trigger is None:
+                return None
+            purpose = f"epistemic_review:{trigger}"
             if recovery.blocked(connection, purpose, routed=self._routed()):
-                return "epistemic_review_model_failed"
+                return "epistemic_review_waiting_reconciliation"
+            calls = recovery.calls(connection, purpose)
             successes = [call for call in calls if call.status == "succeeded"]
             if len(successes) > 1:
                 raise IntegrityError("epistemic round has multiple successful responses")
-        if not successes and calls and all(call.status == "failed" for call in calls):
-            if self._temporary_failure(calls[-1]):
-                finished = datetime.fromisoformat(calls[-1].completed_at).astimezone(UTC)
-                if datetime.fromisoformat(self.clock()).astimezone(UTC) < finished + timedelta(
-                    seconds=60
-                ):
-                    return "epistemic_review_budget_exhausted"
-            else:
-                return self._exit_round(context, "model_failed")
+        failed_only = bool(calls) and all(call.status == "failed" for call in calls)
+        if failed_only and _cooling(calls[-1].error_code, calls[-1].completed_at, self.clock()):
+            return "epistemic_review_budget_exhausted"
+        context = self._context(trigger)
+        if context is None:
+            return "epistemic_review_waiting_reconciliation"
+        idempotency_key = f"epistemic-review:{trigger}"
+        existing = self._existing(idempotency_key)
+        if existing is not None:
+            return f"epistemic_review_{existing.status}"
+        if failed_only and calls[-1].error_code not in _TEMPORARY_ERRORS:
+            return self._exit_round(context, "model_failed")
         if successes:
             call_id = successes[0].call_id
             content = (successes[0].response or {}).get("content")
@@ -275,7 +313,7 @@ class EpistemicReview:
                     settled = (
                         failed
                         and all(call.status == "failed" for call in failed)
-                        and not self._temporary_failure(failed[-1])
+                        and failed[-1].error_code not in _TEMPORARY_ERRORS
                     )
                 return (
                     self._exit_round(context, "model_failed")
@@ -306,17 +344,6 @@ class EpistemicReview:
                 summary=type(error).__name__,
             )
             return committed_result("epistemic_review_rejected", call_id)
-
-    @staticmethod
-    def _temporary_failure(call: Any) -> bool:
-        return call.error_code in {
-            "budget_exhausted",
-            "cost_only_pricing_unknown",
-            "model_budget_clock_wait",
-            "model_lifecycle_blocked",
-            "model_authorization_denied",
-            "evidence_capacity_reached",
-        }
 
     def _has_binding(self, call_id: str) -> bool:
         with self.database.read_transaction() as connection:
@@ -450,12 +477,19 @@ class EpistemicReview:
                         raise IntegrityError(f"epistemic review evidence mismatch: {review_id}")
         return len(rows)
 
-    def _context(self) -> _ReviewContext | None:
-        with self.database.connection() as connection:
-            trigger = pending_epistemic_trigger(
-                connection, self.subject_id, database=self.database, routed=self._routed()
-            )
-            if trigger is None:
+    def _select_trigger(self, connection: Any) -> str | None:
+        return pending_epistemic_trigger(
+            connection,
+            self.subject_id,
+            database=self.database,
+            routed=self._routed(),
+            now=self.clock(),
+        )
+
+    def _context(self, expected: str | None = None) -> _ReviewContext | None:
+        with self.database.read_transaction() as connection:
+            trigger = self._select_trigger(connection)
+            if trigger is None or (expected is not None and trigger != expected):
                 return None
             observation_rows = connection.execute(
                 """SELECT observation_id, event_id, title, content, fetched_at

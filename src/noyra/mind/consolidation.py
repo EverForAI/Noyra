@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from bisect import insort
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -110,7 +111,7 @@ class MemoryConsolidator:
                    GROUP BY m.memory_id, r.source_event_ids_json
                    ORDER BY m.updated_at, m.memory_id""",
                 (self.subject_id,),
-            ).fetchall()
+            )
             candidates = []
             for row in rows:
                 if row["source_event_ids_json"] is None:
@@ -175,6 +176,21 @@ class MemoryConsolidator:
             if key != self._round_key(previous) or not self._due_after(previous, now):
                 return None
             current = self._parse_time(now)
+            # Clusters describe the original snapshot, not the shrinking set
+            # of active rows. Preserve the eight smallest IDs across all pages.
+            clusters: dict[str, list[str]] = defaultdict(list)
+            for item in candidates:
+                m = item.memory
+                if item.access_count or m.salience >= 0.3 or m.confidence >= 0.55:
+                    continue
+                if (
+                    max(0.0, (current - self._parse_time(m.updated_at)).total_seconds() / 86400)
+                    >= self.stale_after_days
+                ):
+                    group_ids = clusters[m.memory_type]
+                    insort(group_ids, m.memory_id)
+                    del group_ids[8:]
+            summaries: dict[str, str] = {}
             event = self.events._append_connection(
                 connection,
                 self.subject_id,
@@ -244,24 +260,9 @@ class MemoryConsolidator:
                 stale = age_days >= self.archive_after_days and candidate.access_count == 0
                 weak = memory.salience < 0.3 and memory.confidence < 0.55
                 if forgettable and stale and weak and active_count > self.minimum_active_memories:
-                    cluster = tuple(
-                        sorted(
-                            item.memory.memory_id
-                            for item in candidates
-                            if item.memory.memory_type == memory.memory_type
-                            and item.access_count == 0
-                            and item.memory.salience < 0.3
-                            and item.memory.confidence < 0.55
-                            and max(
-                                0.0,
-                                (current - self._parse_time(item.memory.updated_at)).total_seconds()
-                                / 86_400,
-                            )
-                            >= self.stale_after_days
-                        )
-                    )[:8]
-                    summary_memory_id: str | None = None
-                    if len(cluster) >= 2:
+                    cluster = clusters[memory.memory_type]
+                    summary_memory_id = summaries.get(memory.memory_type)
+                    if len(cluster) >= 2 and summary_memory_id is None:
                         summary_content = "Consolidated memory cluster: " + ", ".join(cluster)
                         existing_summary = connection.execute(
                             "SELECT memory_id FROM memories WHERE subject_id = ? "
@@ -283,6 +284,7 @@ class MemoryConsolidator:
                             summary_ids.append(summary_memory.memory_id)
                         else:
                             summary_memory_id = str(existing_summary["memory_id"])
+                        summaries[memory.memory_type] = summary_memory_id
                     self.memories._revise_connection(
                         connection,
                         memory.memory_id,

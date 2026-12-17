@@ -378,6 +378,131 @@ def resource_observation(data: Path, database: Path) -> dict[str, Any]:
     return result
 
 
+def _queue_sample(
+    db: sqlite3.Connection, subject: str, now: datetime, deadline: float
+) -> dict[str, Any]:
+    """Conservative routed-ledger sample, never a dispatch or billing decision."""
+    from noyra.cognition.epistemic import _TEMPORARY_ERRORS
+    from noyra.cognition.epistemic_rounds import PREFIX
+    from noyra.model.request_identity import UNRUNNABLE_BUSINESS_CALL_SQL
+
+    from .types import content_hash
+
+    limit = 32
+    stage = db.execute(
+        "SELECT status FROM genesis_runs WHERE subject_id=? AND status!='failed'", (subject,)
+    ).fetchone()
+    phase = stage[0] if stage else "none"
+    if phase not in {
+        "none",
+        "created",
+        "observing",
+        "interpreting",
+        "forecasting",
+        "goal_seeding",
+        "ready_for_sleep",
+        "complete",
+    }:
+        raise ValueError("invalid genesis phase")
+    result: dict[str, Any] = {"status": "ok", "limit": limit, "phase": phase}
+    # Inspect only metadata. Never project a purpose, source, response or identifier.
+    for lane in ("world", "review"):
+        world = lane == "world"
+        if world:
+            rows = db.execute(
+                "SELECT o.observation_id,o.source_id,e.event_id FROM observations o "
+                "LEFT JOIN events e ON e.event_id='evt_world_deferred_'||o.observation_id "
+                "AND e.subject_id=o.subject_id AND e.event_type='world_commit_deferred' "
+                "WHERE o.subject_id=? AND o.status='new' "
+                "ORDER BY o.fetched_at,o.observation_id LIMIT ?",
+                (subject, limit + 1),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT o.observation_id,NULL,NULL FROM observations o WHERE o.subject_id=? "
+                "AND o.status='analyzed' AND NOT EXISTS (SELECT 1 FROM epistemic_review_runs r "
+                "WHERE r.subject_id=o.subject_id AND r.trigger_observation_id=o.observation_id "
+                "AND r.status IN ('committed','no_change','rejected')) AND NOT EXISTS "
+                "(SELECT 1 FROM events e WHERE e.event_id=?||o.observation_id "
+                "AND e.subject_id=o.subject_id AND e.event_type='epistemic_round_closed') "
+                "ORDER BY o.fetched_at,o.observation_id LIMIT ?",
+                (subject, PREFIX + content_hash(subject) + ":", limit + 1),
+            ).fetchall()
+        counts = dict.fromkeys(
+            ("candidate", "blocked", "cooling", "deferred", "dependent", "successful"), 0
+        )
+        held = set()
+        for identifier, source, marker in rows[:limit]:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            purpose = ("world_cognition:" if world else "epistemic_review:") + identifier
+            calls = db.execute(
+                f"SELECT c.status,c.error_code,c.completed_at,{UNRUNNABLE_BUSINESS_CALL_SQL} "
+                "OR EXISTS (SELECT 1 FROM model_attempts a WHERE a.call_id=c.call_id "
+                "AND a.status IN ('authorized','executing')) FROM model_calls c "
+                "WHERE c.subject_id=:subject AND c.purpose=:purpose "
+                "ORDER BY c.rowid DESC LIMIT 101",
+                {"subject": subject, "purpose": purpose, "require_prepared_authorization": 1},
+            ).fetchall()
+            if len(calls) > 100:
+                raise ValueError("incomplete ledger sample")
+            successes = sum(c[0] == "succeeded" for c in calls)
+            prepared = sum(c[0] == "prepared" for c in calls)
+            counts["successful"] += int(successes > 0)
+            if source in held:
+                reason = "dependent"
+            elif marker:
+                held.add(source)
+                reason = "deferred"
+            elif any(c[3] for c in calls) or successes > 1 or prepared > 1:
+                reason = "blocked"
+            else:
+                reason = "candidate"
+                if calls and not successes and not prepared:
+                    if world:
+                        denied = max(
+                            (
+                                parse_time(c[2])
+                                for c in calls
+                                if c[0] == "failed"
+                                and c[1]
+                                in {
+                                    "budget_exhausted",
+                                    "model_budget_clock_wait",
+                                    "cost_only_pricing_unknown",
+                                }
+                            ),
+                            default=None,
+                        )
+                        if (
+                            denied
+                            and denied.date() == now.date()
+                            and now < denied + timedelta(seconds=300)
+                        ):
+                            reason = "cooling"
+                    elif (
+                        calls[0][1] in _TEMPORARY_ERRORS
+                        and all(c[0] == "failed" for c in calls)
+                        and now < parse_time(calls[0][2]) + timedelta(seconds=60)
+                    ):
+                        reason = "cooling"
+            counts[reason] += 1
+        result[lane] = {**counts, "records": min(len(rows), limit), "truncated": len(rows) > limit}
+    last = db.execute(
+        "SELECT MAX(t.created_at) FROM events e JOIN observations o "
+        "ON o.observation_id=substr(e.event_id,length('evt_world_deferred_')+1) "
+        "AND o.subject_id=e.subject_id JOIN observation_status_transitions t "
+        "ON t.observation_id=o.observation_id AND t.to_status='analyzed' "
+        "WHERE e.subject_id=? AND e.event_type='world_commit_deferred' "
+        "AND e.event_id='evt_world_deferred_'||o.observation_id AND o.status='analyzed'",
+        (subject,),
+    ).fetchone()[0]
+    result["last_recovered_at"] = parse_time(last).isoformat() if last is not None else None
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    return result
+
+
 class RuntimeObserver:
     """Coalesce display samples, with bounded lock wait, rows, SQL work and TTL."""
 
@@ -441,6 +566,7 @@ class RuntimeObserver:
             "goal_shadow": {"status": "unavailable"},
             "model_sample": None,
             "waiting_sample": None,
+            "queue_sample": {"status": "unavailable"},
             "attention": None,
             "sleep": {"available": False},
             "evidence_capacity": {"available": False, "blocked": None, "blocking_tables": []},
@@ -813,6 +939,20 @@ class RuntimeObserver:
                 RecursionError,
             ):
                 result["goal_shadow"] = {"status": "unavailable"}
+            try:
+                if time.monotonic() < deadline and connection.in_transaction:
+                    result["queue_sample"] = _queue_sample(
+                        connection, self.subject_id, now, deadline
+                    )
+            except (
+                sqlite3.Error,
+                IntegrityError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                TimeoutError,
+            ):
+                pass  # Preserve loop health and leave optional counters unavailable.
         except (OSError, sqlite3.Error, IntegrityError):
             # Incomplete queries never masquerade as zero usage or healthy state.
             pass

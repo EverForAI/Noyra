@@ -76,6 +76,9 @@ async def test_bound_success_survives_new_observations_and_changed_day(case: Any
     review, provider = setup_review(case, [no_change()])
     await paid_before_commit(review)
     before = snapshot(case, "model_calls"), snapshot(case, "model_attempts")
+    # A late import sorts before the paid trigger but must not displace it.
+    case.clock_value = "2026-08-11T13:00:00.000+00:00"
+    case.observation("late import")
     case.clock_value = "2026-08-13T13:00:00.000+00:00"
     case.observation("new evidence")
     assert await review.run_due() == "epistemic_review_no_change"

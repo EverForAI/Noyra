@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -21,6 +22,10 @@ from .errors import WorldStateConflictError
 from .types import PredictionProposal, PredictionRecord
 
 
+class PredictionDeadlineError(ValueError):
+    """An absent forecast cannot be created at or after its stored target."""
+
+
 class PredictionStore:
     def __init__(self, database: Database, *, clock: Callable[[], str] = utc_now):
         self.database = database
@@ -37,104 +42,131 @@ class PredictionStore:
         idempotency_key: str | None = None,
         validation_time: str | None = None,
     ) -> PredictionRecord:
+        with self.database.transaction() as connection:
+            return self._create_connection(
+                connection,
+                subject_id,
+                proposal,
+                evidence_observation_ids=evidence_observation_ids,
+                rationale=rationale,
+                idempotency_key=idempotency_key,
+                validation_time=validation_time,
+            )
+
+    def _create_connection(
+        self,
+        connection: sqlite3.Connection,
+        subject_id: str,
+        proposal: PredictionProposal,
+        *,
+        evidence_observation_ids: tuple[str, ...],
+        rationale: str = "forecast from current evidence",
+        idempotency_key: str | None = None,
+        validation_time: str | None = None,
+    ) -> PredictionRecord:
         target = self._parse_time(proposal.target_at)
         target_text = target.astimezone(UTC).isoformat(timespec="milliseconds")
-        now_text = self._clock()
-        target_reference = self._parse_time(validation_time or now_text)
         self._validate_rationale(rationale)
-        with self.database.transaction() as connection:
-            evidence = self._validate_evidence(connection, subject_id, evidence_observation_ids)
-            resolved_key = idempotency_key or content_hash(
-                {
-                    "statement": proposal.statement,
-                    "target_at": target_text,
-                    "evidence": list(evidence),
-                }
-            )
-            if not resolved_key.strip() or len(resolved_key) > 256:
-                raise ValueError("prediction idempotency key is invalid")
-            existing = connection.execute(
-                "SELECT * FROM predictions WHERE subject_id = ? AND idempotency_key = ?",
-                (subject_id, resolved_key),
-            ).fetchone()
-            if existing is not None:
-                if (
-                    existing["statement_hash"] != content_hash(proposal.statement)
-                    or float(existing["probability"]) != proposal.probability
-                    or existing["target_at"] != target_text
-                    or existing["resolution_criteria"] != proposal.resolution_criteria
-                ):
-                    raise WorldStateConflictError(
-                        "prediction idempotency key identifies different content"
-                    )
-                reviews = connection.execute(
-                    "SELECT * FROM prediction_reviews WHERE prediction_id=? "
-                    "AND resulting_status='open' LIMIT 2",
-                    (existing["prediction_id"],),
-                ).fetchall()
-                if len(reviews) != 1:
-                    raise IntegrityError("prediction creation review is missing or ambiguous")
-                original = reviews[0]
-                original_ids = self._review_evidence_ids(
-                    original["evidence_observation_ids_json"], str(original["review_id"])
+        evidence = self._validate_evidence(connection, subject_id, evidence_observation_ids)
+        resolved_key = idempotency_key or content_hash(
+            {
+                "statement": proposal.statement,
+                "target_at": target_text,
+                "evidence": list(evidence),
+            }
+        )
+        if not resolved_key.strip() or len(resolved_key) > 256:
+            raise ValueError("prediction idempotency key is invalid")
+        existing = connection.execute(
+            "SELECT * FROM predictions WHERE subject_id = ? AND idempotency_key = ?",
+            (subject_id, resolved_key),
+        ).fetchone()
+        if existing is not None:
+            if (
+                existing["statement_hash"] != content_hash(proposal.statement)
+                or float(existing["probability"]) != proposal.probability
+                or existing["target_at"] != target_text
+                or existing["resolution_criteria"] != proposal.resolution_criteria
+            ):
+                raise WorldStateConflictError(
+                    "prediction idempotency key identifies different content"
                 )
-                if original["state_hash"] != self._review_hash(
-                    None, original_ids, original["rationale"], "open", None
-                ):
-                    raise IntegrityError("prediction creation review hash mismatch")
-                if original_ids != evidence:
-                    raise WorldStateConflictError("prediction key identifies different evidence")
-                return self._from_row(existing)
-            if target <= target_reference:
-                raise ValueError("prediction target must be in the future")
-            prediction_id = new_id("pred")
-            state_hash = self._state_hash(
+            reviews = connection.execute(
+                "SELECT * FROM prediction_reviews WHERE prediction_id=? "
+                "AND resulting_status='open' LIMIT 2",
+                (existing["prediction_id"],),
+            ).fetchall()
+            if len(reviews) != 1:
+                raise IntegrityError("prediction creation review is missing or ambiguous")
+            original = reviews[0]
+            original_ids = self._review_evidence_ids(
+                original["evidence_observation_ids_json"], str(original["review_id"])
+            )
+            if original["outcome"] is not None or original["brier_score"] is not None:
+                raise IntegrityError("invalid prediction creation review")
+            if original["state_hash"] != self._review_hash(
+                None, original_ids, original["rationale"], "open", None
+            ):
+                raise IntegrityError("prediction creation review hash mismatch")
+            if original_ids != evidence:
+                raise WorldStateConflictError("prediction key identifies different evidence")
+            return self._from_row(existing)
+        # Only a stored, matching receipt may cross the deadline. The model's
+        # historical validation time can restrict, never extend, the window.
+        now_text = self._clock()
+        cutoff = self._parse_time(now_text)
+        if validation_time is not None:
+            cutoff = max(cutoff, self._parse_time(validation_time))
+        if self._parse_time(target_text) <= cutoff:
+            raise PredictionDeadlineError("prediction target must be in the future")
+        prediction_id = new_id("pred")
+        state_hash = self._state_hash(
+            proposal.statement,
+            proposal.probability,
+            target_text,
+            proposal.resolution_criteria,
+            "open",
+            None,
+            None,
+        )
+        connection.execute(
+            """INSERT INTO predictions(
+                prediction_id, subject_id, idempotency_key, statement, statement_hash,
+                probability,
+                target_at, resolution_criteria, status, outcome, brier_score,
+                state_hash, created_at, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, ?, NULL)""",
+            (
+                prediction_id,
+                subject_id,
+                resolved_key,
                 proposal.statement,
+                content_hash(proposal.statement),
                 proposal.probability,
                 target_text,
                 proposal.resolution_criteria,
-                "open",
-                None,
-                None,
-            )
-            connection.execute(
-                """INSERT INTO predictions(
-                    prediction_id, subject_id, idempotency_key, statement, statement_hash,
-                    probability,
-                    target_at, resolution_criteria, status, outcome, brier_score,
-                    state_hash, created_at, resolved_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, ?, NULL)""",
-                (
-                    prediction_id,
-                    subject_id,
-                    resolved_key,
-                    proposal.statement,
-                    content_hash(proposal.statement),
-                    proposal.probability,
-                    target_text,
-                    proposal.resolution_criteria,
-                    state_hash,
-                    now_text,
-                ),
-            )
-            self._insert_review(
-                connection,
-                prediction_id,
-                None,
-                evidence,
-                rationale,
-                "open",
-                None,
+                state_hash,
                 now_text,
-            )
-            self._link_evidence(
-                connection,
-                subject_id,
-                evidence,
-                prediction_id,
-                proposal.probability,
-            )
-            return self._load_connection(connection, prediction_id)
+            ),
+        )
+        self._insert_review(
+            connection,
+            prediction_id,
+            None,
+            evidence,
+            rationale,
+            "open",
+            None,
+            now_text,
+        )
+        self._link_evidence(
+            connection,
+            subject_id,
+            evidence,
+            prediction_id,
+            proposal.probability,
+        )
+        return self._load_connection(connection, prediction_id)
 
     def resolve(
         self,

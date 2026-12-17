@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from heapq import nlargest
 from typing import Any
 
 from noyra.core.database import Database, goal_origin_evidence_hash
@@ -333,6 +334,42 @@ class GoalStore:
             key=lambda goal: (goal.selection_score, goal.updated_at, goal.goal_id),
             reverse=True,
         )
+
+    def top_ranked(
+        self,
+        subject_id: str,
+        *,
+        limit: int,
+        statuses: tuple[str, ...] = ("active",),
+        autonomous: bool = False,
+        active_first: bool = False,
+        goal_id: str | None = None,
+    ) -> list[GoalRecord]:
+        """Keep only the winning records; still verify every matching state hash."""
+        if not statuses or limit <= 0:
+            return []
+        markers = ",".join("?" for _ in statuses)
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                f"SELECT * FROM goals WHERE subject_id=? AND status IN ({markers})",
+                (subject_id, *statuses),
+            )
+            records = (self._from_row(row) for row in rows)
+            return nlargest(
+                limit,
+                (
+                    g
+                    for g in records
+                    if (not autonomous or g.origin != "human_proposal")
+                    and (goal_id is None or g.goal_id == goal_id)
+                ),
+                key=lambda g: (
+                    active_first and g.status == "active",
+                    g.selection_score,
+                    g.updated_at,
+                    g.goal_id,
+                ),
+            )
 
     def revisions(self, goal_id: str) -> list[dict[str, Any]]:
         with self.database.connection() as connection:

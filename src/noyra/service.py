@@ -2940,6 +2940,7 @@ class NoyraService:
             ):
                 # Refresh the free-space sample along with the live recovery signal.
                 self.http.runtime_observer.invalidate()
+            maintenance_start = time.monotonic()
             try:
                 with bind_lease(lease):
                     await self._tracked_to_thread(
@@ -2973,8 +2974,16 @@ class NoyraService:
                         limit=20,
                     )
                 lease.assert_current()
+            delivery_start = time.monotonic()
             with bind_lease(lease):
-                await self.http.deliveries.deliver_pending(self.kernel.subject_id)
+                await self.http.deliveries.deliver_pending(self.kernel.subject_id, yield_after=1.0)
+            finished = time.monotonic()
+            if finished - maintenance_start >= 3:
+                LOGGER.info(
+                    "Slow pre-cognition work: maintenance=%.3fs delivery=%.3fs",
+                    delivery_start - maintenance_start,
+                    finished - delivery_start,
+                )
             lease.assert_current()
             if cognition_capacity_blocked:
                 return "evidence_capacity_reached"

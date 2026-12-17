@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -177,7 +178,12 @@ class OutcomeEvaluator:
         }
 
     def _pending(self) -> PendingOutcome | None:
-        while True:
+        # Each ignored result has its own durable receipt. Yield between
+        # commits; the next tick resumes at the oldest unrecorded result.
+        deadline = time.monotonic() + 0.25
+        for index in range(16):
+            if index and time.monotonic() >= deadline:
+                break
             action = self._pending_action()
             research = self._pending_research()
             candidates = [item for item in (action, research) if item is not None]
@@ -204,6 +210,8 @@ class OutcomeEvaluator:
                     pending.created_at,
                 )
             self._record_ignored(pending, "goal_not_eligible_for_autonomous_learning")
+
+        return None
 
     def _pending_action(self) -> PendingOutcome | None:
         with self.database.connection() as connection:

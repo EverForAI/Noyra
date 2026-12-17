@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -256,7 +257,10 @@ async def test_unknown_round_keeps_identity_and_reservations_across_restart_and_
         case.clock_value = now
         context = restarted._context()
         assert context is not None and context.trigger_observation_id == second.observation_id
-        assert await restarted.run_due() == "epistemic_review_model_failed"
+        with patch.object(
+            restarted, "_context", side_effect=AssertionError("blocked context built")
+        ):
+            assert await restarted.run_due() == "epistemic_review_waiting_reconciliation"
     assert len(provider.requests) == 2
     assert snapshot(case, "model_calls") == calls
     assert snapshot(case, "model_attempts") == attempts
@@ -346,3 +350,52 @@ async def test_subject_scope_and_equal_time_order_are_preserved(
     ] == expected
     assert store.get(foreign.observation_id, subject_id=foreign_subject) == before
     assert review.verify_integrity() == 2
+
+
+def test_queue_sample_is_bounded_and_separates_unknown_from_candidates(case: Any) -> None:
+    from datetime import datetime
+    from time import monotonic
+
+    from noyra.core.runtime_observation import _queue_sample
+    from noyra.core.types import content_hash
+
+    first = case.observation("private first")
+    case.clock_value = "2026-08-12T12:01:00.000+00:00"
+    for index in range(32):
+        case.observation(f"private-{index}")
+    ledger = ModelLedger(case.kernel.database)
+    call, _ = ledger.prepare_call(
+        case.subject_id,
+        "fake",
+        "fixture",
+        f"epistemic_review:{first.observation_id}",
+        content_hash("private"),
+        "unknown-private",
+    )
+    attempt = ledger.authorize_attempt(
+        call.call_id,
+        BudgetLimits(100, 100000, 100000, 100000),
+        reserved_input_tokens=10,
+        reserved_output_tokens=10,
+        reserved_cost_microusd=0,
+    )
+    ledger.start_attempt(attempt.attempt_id)
+    ledger.finish_attempt(
+        attempt.attempt_id,
+        "unknown",
+        usage=None,
+        cost_microusd=None,
+        error_code="provider_outcome_unknown",
+    )
+    ledger.finish_call(call.call_id, "unknown", error_code="provider_outcome_unknown")
+    with case.kernel.database.read_transaction() as db:
+        now = datetime.fromisoformat(case.clock_value)
+        sample = _queue_sample(db, case.subject_id, now, monotonic() + 1)
+        assert sample["review"]["truncated"] is True
+        assert sample["review"]["blocked"] == 1
+        assert sample["review"]["candidate"] == 31
+        assert "private" not in json.dumps(sample) and call.call_id not in json.dumps(sample)
+        assert _queue_sample(db, "unrelated", now, monotonic() + 1)["review"]["records"] == 0
+        with pytest.raises(TimeoutError):
+            _queue_sample(db, case.subject_id, now, monotonic() - 1)
+    assert ledger.get_call(call.call_id).status == "unknown"

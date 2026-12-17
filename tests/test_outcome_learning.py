@@ -378,6 +378,52 @@ class OutcomeLearningTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertLess(profile.confidence, 0.5)
         self.assertEqual(GoalStore(self.kernel.database).get(self.goal.goal_id).progress, 0)
 
+    def test_ineligible_backlog_yields_and_resumes_in_order(self: Self) -> None:
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from noyra.learning.outcomes import PendingOutcome
+
+        worker = self.evaluator()
+        queue = [
+            PendingOutcome(
+                "action",
+                str(i),
+                "failed",
+                self.goal,
+                "s",
+                "action",
+                "web",
+                None,
+                0,
+                0,
+                None,
+                self.clock_value,
+            )
+            for i in range(40)
+        ]
+        ignored: list[str] = []
+
+        def record(item: PendingOutcome, reason: str) -> None:
+            assert item is queue.pop(0)
+            ignored.append(item.source_id)
+
+        with (
+            patch.object(
+                worker, "_pending_action", side_effect=lambda: queue[0] if queue else None
+            ),
+            patch.object(worker, "_pending_research", return_value=None),
+            patch.object(worker.goals, "get", return_value=replace(self.goal, status="abandoned")),
+            patch.object(worker, "_record_ignored", side_effect=record),
+        ):
+            assert worker.run_due() is None
+            assert 0 < len(ignored) <= 16
+            for _ in range(40):
+                if not queue:
+                    break
+                worker.run_due()
+            assert ignored == [str(i) for i in range(40)]
+
     def test_records_are_append_only_and_integrity_checked(self: Self) -> None:
         actions = ActionLedger(self.kernel.database)
         action = actions.prepare(

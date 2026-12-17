@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace as dataclass_replace
@@ -67,8 +68,9 @@ from noyra.world import (
     SourceRegistry,
     WorldClaimStore,
 )
-from noyra.world.errors import ObservationBudgetError
+from noyra.world.errors import ObservationBudgetError, WorldStateConflictError
 from noyra.world.poll import SourcePollStore
+from noyra.world.prediction import PredictionDeadlineError
 from noyra.world.types import GenesisRunRecord, ObservationRecord
 
 from .assistance import AutonomousAssistance
@@ -107,6 +109,9 @@ _AUTOMATIC_ENVIRONMENT_WORLD_REVOKE_REASONS = frozenset(
 )
 
 
+_WORLD_REPLAY_INTERVAL = 8
+
+
 class CognitionCycle:
     """Bounded world observation -> model proposal -> causal state commit cycle."""
 
@@ -135,6 +140,10 @@ class CognitionCycle:
         self.clock = clock
         self.scheduler = FairScheduler(kernel.database, self.subject_id, clock=clock)
         self._poll_clock = CooldownClock()
+        # Only preference is process-local. Eligibility and ownership always
+        # come from durable evidence; no extra writes per scheduling tick.
+        self._world_turns = 0
+        self._last_world_replay: tuple[str, str] | None = None
         self.recovery = AutonomyRecovery(
             kernel.database,
             self.subject_id,
@@ -288,6 +297,7 @@ class CognitionCycle:
             self.settings,
             clock=clock,
             agenda_inspector=self.intrinsic_thought.inspect_agenda,
+            routed_epistemic=self.epistemic_review._routed(),
         )
         self.motivation_development = MotivationDevelopment(
             kernel.database,
@@ -474,17 +484,33 @@ class CognitionCycle:
         if mode == "acquisition":
             pending = None
         else:
-            pending = self._runnable_observation()
+            if genesis.status == "goal_seeding":
+                reconciled = self._reconcile_goal_seeding(genesis)
+                if reconciled is not None:
+                    return reconciled
+            owner = None
+            if genesis.status in {"interpreting", "forecasting", "goal_seeding"}:
+                # A committed appraisal pins the unfinished genesis tail. A new
+                # arrival must never inherit that transition or its cycle number.
+                with self.kernel.database.connection() as db:
+                    owners = db.execute(
+                        "SELECT o.observation_id FROM observations o WHERE o.subject_id=? "
+                        "AND o.status='new' AND EXISTS (SELECT 1 FROM appraisals a "
+                        "WHERE a.subject_id=o.subject_id AND a.event_id=o.event_id "
+                        "AND a.processing_key='world-cognition:'||o.observation_id) LIMIT 2",
+                        (self.subject_id,),
+                    ).fetchall()
+                if len(owners) > 1 or (not owners and genesis.status != "interpreting"):
+                    return "world_cognition_waiting_reconciliation"
+                if owners:
+                    owner = str(owners[0][0])
+            pending = self._runnable_observation(owner) if owner else self._runnable_observation()
             if mode == "combined" and pending is None and self._pending_observation() is not None:
                 # An unresolved observation is not an empty genesis queue. Do not
                 # refetch it or finalize a cycle merely because it is fenced.
                 return "world_cognition_waiting_reconciliation"
             if mode == "cognition" and pending is None:
                 return None
-        if genesis.status == "goal_seeding":
-            reconciled = self._reconcile_goal_seeding(genesis, pending)
-            if reconciled is not None:
-                return reconciled
 
         if pending is None:
             source = self._select_source()
@@ -587,7 +613,6 @@ class CognitionCycle:
                 # These effects are individually idempotent. Persist them before
                 # the observation/cycle completion markers so a restart can safely
                 # replay the tail of a partially committed cognition cycle.
-                self._record_commit_event(outcome)
                 self._record_success_fatigue(
                     call.call_id,
                     observation_id=pending.observation_id,
@@ -613,14 +638,15 @@ class CognitionCycle:
                     current = self.genesis.get(genesis.run_id)
                     return self._finalize_genesis_cycle(current)
                 return "cognition_committed"
-        except MindStateConflictError:
+        except (MindStateConflictError, WorldStateConflictError):
             # A replay conflict is not a new semantic rejection: prior partial
             # writes may exist, so preserve the observation for reconciliation.
-            return "world_cognition_waiting_reconciliation"
-        except (CognitionValidationError, CausalValidationError) as error:
+            with self.kernel.admission.commit_scope(lease):
+                return self._hold_world_commit(pending)
+        except (CognitionValidationError, CausalValidationError, PredictionDeadlineError) as error:
             with self.kernel.admission.commit_scope(lease):
                 if self._has_partial_world_commit(pending.event_id, pending.observation_id):
-                    return "world_cognition_waiting_reconciliation"
+                    return self._hold_world_commit(pending)
                 self._reject_observation(pending, call.call_id, type(error).__name__)
             return "observation_rejected_by_supervisor"
 
@@ -811,7 +837,11 @@ class CognitionCycle:
             elif decision.strategy == "action":
                 result = await self.action_deliberation.run_due()
             elif decision.strategy == "epistemic_review":
-                result = await self.epistemic_review.run_due()
+                result = (
+                    await self.epistemic_review.run_due(target_id=decision.target_id)
+                    if decision.target_type == "observation" and decision.target_id
+                    else "metacognitive_target_missing"
+                )
             elif decision.strategy == "social_review":
                 result = await self.relationship_social.run_due()
             elif decision.strategy == "think":
@@ -1054,19 +1084,20 @@ class CognitionCycle:
     def _select_source(self) -> SourceRecord | None:
         self._source_wait_reason = "world_sources_waiting"
         now = self._parse_time(self.clock())
-        candidates: list[tuple[datetime | None, SourceRecord]] = []
-        for source in self.sources.active(self.subject_id):
-            if not self.capabilities.allows(
-                self.subject_id,
-                "web_read",
-                source.url,
-                side_effect=False,
-                now=self.clock(),
-            ):
-                continue
-            checked = SourcePollStore(self.kernel.database).last_checked_at(
-                self.subject_id, source.source_id
+        authorized = [
+            source
+            for source in self.sources.active(self.subject_id)
+            if self.capabilities.allows(
+                self.subject_id, "web_read", source.url, side_effect=False, now=self.clock()
             )
+        ]
+        checks = SourcePollStore(self.kernel.database).last_checked_batch(
+            self.subject_id, [s.source_id for s in authorized]
+        )
+        best: SourceRecord | None = None
+        best_key: tuple[bool, datetime, float, str] | None = None
+        for source in authorized:
+            checked = checks[source.source_id]
             last = self._parse_time(checked) if checked else None
             # Retain an honest history high-water mark after wall-clock rollback.
             # Do not repeatedly fetch data that cannot be committed in order.
@@ -1076,18 +1107,15 @@ class CognitionCycle:
             interval = self.settings.source_refresh_seconds
             remaining = 0.0 if last is None else interval - (now - last).total_seconds()
             if self._poll_clock.ready(source.source_id, str(checked) + str(interval), remaining):
-                candidates.append((last, source))
-        if not candidates:
-            return None
-        candidates.sort(
-            key=lambda item: (
-                item[0] is not None,
-                item[0] or datetime.min.replace(tzinfo=UTC),
-                -item[1].trust_score,
-                item[1].source_id,
-            )
-        )
-        return candidates[0][1]
+                key = (
+                    last is not None,
+                    last or datetime.min.replace(tzinfo=UTC),
+                    -source.trust_score,
+                    source.source_id,
+                )
+                if best_key is None or key < best_key:
+                    best_key, best = key, source
+        return best
 
     def _pending_observation(self) -> ObservationRecord | None:
         with self.kernel.database.connection() as connection:
@@ -1100,24 +1128,97 @@ class CognitionCycle:
             self.observations.get(row[0], subject_id=self.subject_id) if row is not None else None
         )
 
-    def _runnable_observation(self) -> ObservationRecord | None:
-        # Read the same durable ambiguity fence as the existing model router.
-        # Skipping one unknown round neither settles it nor changes its identity.
-        with self.kernel.database.connection() as connection:
-            row = connection.execute(
-                "SELECT o.observation_id FROM observations o WHERE o.subject_id=:subject "
-                "AND o.status='new' AND NOT EXISTS(SELECT 1 FROM model_calls c "
-                "WHERE c.subject_id=o.subject_id "
-                "AND c.purpose='world_cognition:'||o.observation_id "
-                f"AND {UNRUNNABLE_BUSINESS_CALL_SQL}) "
-                "ORDER BY o.fetched_at,o.observation_id LIMIT 1",
-                {
-                    "subject": self.subject_id,
-                    "require_prepared_authorization": int(hasattr(self.gateway, "resources")),
-                },
-            ).fetchone()
+    def _hold_world_commit(self, observation: ObservationRecord) -> str:
+        # A hint, never a terminal decision. Repeated checks reuse one event.
+        self.events.append(
+            self.subject_id,
+            "world_commit_deferred",
+            "cognition_supervisor",
+            {"observation_id": observation.observation_id},
+            event_id="evt_world_deferred_" + observation.observation_id,
+        )
+        return "world_cognition_waiting_reconciliation"
+
+    @classmethod
+    def _budget_cooling(cls, denied_at: str | None) -> bool:
+        if not denied_at:
+            return False
+        # Use the ledger clock; the next UTC budget day releases the hold.
+        now = utc_now()
         return (
-            None if row is None else self.observations.get(str(row[0]), subject_id=self.subject_id)
+            now[:10] == denied_at[:10]
+            and (cls._parse_time(now) - cls._parse_time(denied_at)).total_seconds() < 300
+        )
+
+    def _runnable_observation(self, owner: str | None = None) -> ObservationRecord | None:
+        ordinary = cooling = None
+        first = following = None
+        turns = getattr(self, "_world_turns", 0)
+        cursor = getattr(self, "_last_world_replay", None)
+        prefer_replay = owner is None and turns >= _WORLD_REPLAY_INTERVAL - 1
+        held_sources: set[str] = set()
+        with self.kernel.database.connection() as connection:
+            rows = connection.execute(
+                "SELECT o.observation_id,o.source_id,e.event_id,o.fetched_at FROM observations o "
+                "LEFT JOIN events e ON e.event_id='evt_world_deferred_'||o.observation_id "
+                "AND e.subject_id=o.subject_id AND e.event_type='world_commit_deferred' "
+                "WHERE o.subject_id=:subject AND o.status='new' "
+                "AND (:owner IS NULL OR o.observation_id=:owner) "
+                "ORDER BY o.fetched_at,o.observation_id",
+                {"subject": self.subject_id, "owner": owner},
+            )
+            for identifier, source, hold, fetched in rows:
+                # On a replay turn keep just the first ordinary fallback. Do not
+                # query the ledger for the rest of a large ordinary backlog.
+                if source in held_sources or (ordinary and not hold):
+                    continue
+                if hold:
+                    held_sources.add(source)
+                counts = connection.execute(
+                    f"SELECT COUNT(*) FILTER (WHERE {UNRUNNABLE_BUSINESS_CALL_SQL}), "
+                    "COUNT(*) FILTER (WHERE c.status='succeeded'), "
+                    "COUNT(*) FILTER (WHERE c.status='prepared'), "
+                    "MAX(CASE WHEN c.status='failed' AND c.error_code IN "
+                    "('budget_exhausted','model_budget_clock_wait','cost_only_pricing_unknown') "
+                    "THEN c.completed_at END) FROM model_calls c "
+                    "WHERE c.subject_id=:subject AND c.purpose=:purpose",
+                    {
+                        "subject": self.subject_id,
+                        "purpose": f"world_cognition:{identifier}",
+                        "require_prepared_authorization": int(hasattr(self.gateway, "resources")),
+                    },
+                ).fetchone()
+                if counts[0] or counts[1] > 1 or counts[2] > 1:
+                    continue
+                if hold or owner:
+                    # Never resend a model request to reconstruct missing evidence.
+                    if counts[1] == 1:
+                        key = (fetched, identifier)
+                        first = first or key
+                        if following is None and (cursor is None or key > cursor):
+                            following = key
+                            if prefer_replay or owner:
+                                break
+                    continue
+                if not counts[1] and not counts[2] and self._budget_cooling(counts[3]):
+                    cooling = cooling or identifier
+                    continue
+                ordinary = ordinary or identifier
+                if not prefer_replay:
+                    break
+        replay = following or first
+        selected = ordinary or cooling
+        if replay and (prefer_replay or ordinary is None):
+            selected = replay[1]
+            if owner is None:
+                self._last_world_replay = replay
+                self._world_turns = 0
+        elif ordinary:
+            self._world_turns = (turns + 1) % _WORLD_REPLAY_INTERVAL
+        return (
+            None
+            if selected is None
+            else self.observations.get(selected, subject_id=self.subject_id)
         )
 
     async def _proposal_for(
@@ -1129,9 +1230,9 @@ class CognitionCycle:
         with self.kernel.database.connection() as connection:
             succeeded = connection.execute(
                 "SELECT call_id FROM model_calls WHERE subject_id = ? AND purpose = ? "
-                "AND status = 'succeeded' ORDER BY created_at DESC, call_id DESC LIMIT 1",
+                "AND status = 'succeeded' LIMIT 2",
                 (self.subject_id, purpose),
-            ).fetchone()
+            ).fetchall()
             # A rejected admission creates a logical row but sends nothing. Count
             # each settled, dispatched logical failure once, not provider retries.
             counts = connection.execute(
@@ -1151,25 +1252,17 @@ class CognitionCycle:
                 },
             ).fetchone()
             call_count = int(counts["failures"])
-        if counts["blocked"] or counts["prepared"] > 1:
+        if counts["blocked"] or counts["prepared"] > 1 or len(succeeded) > 1:
             return "world_cognition_waiting_reconciliation"
         ledger = self.gateway.ledger
-        if succeeded is not None:
-            call = ledger.get_call(succeeded[0])
+        if succeeded:
+            call = ledger.get_call(succeeded[0][0])
             response = call.response
             if response is None or not isinstance(response.get("content"), str):
                 raise RuntimeError("successful cognition call has no validated content")
             return CognitionProposal.model_validate_json(response["content"]), call
-        denied_at = counts["denied_at"]
-        if denied_at and not counts["prepared"]:
-            # Derive a restart-safe backoff from the ledger's UTC clock, not
-            # the observation clock. A new budget day releases it immediately.
-            now = utc_now()
-            if (
-                now[:10] == denied_at[:10]
-                and (self._parse_time(now) - self._parse_time(denied_at)).total_seconds() < 300
-            ):
-                return "model_budget_exhausted"
+        if not counts["prepared"] and self._budget_cooling(counts["denied_at"]):
+            return "model_budget_exhausted"
         if not counts["prepared"] and call_count >= self.settings.max_model_calls_per_observation:
             self._reject_observation(observation, None, "model_attempt_limit")
             return "observation_rejected_after_model_failures"
@@ -1235,10 +1328,11 @@ class CognitionCycle:
                 "priority": item.priority,
                 "commitment": item.commitment,
             }
-            for item in self.goals.ranked(
+            for item in self.goals.top_ranked(
                 self.subject_id,
                 statuses=("active", "candidate", "reconsidering"),
-            )[:8]
+                limit=8,
+            )
         ]
         recall_parts = [observation.title or "", observation.content[:2_000]]
         recall_parts.extend(str(goal["title"]) for goal in goals)
@@ -1368,51 +1462,83 @@ class CognitionCycle:
         proposal: ValidatedCognition,
         call: CallRecord,
     ) -> dict[str, Any]:
-        experience = self.mind.process_event(
-            self.subject_id,
-            observation.event_id,
-            proposal.appraisal,
-            proposal.affect_impulses,
-            proposal.goals,
-            idempotency_key=f"world-cognition:{observation.observation_id}",
-        )
-        claim_ids = []
-        for index, claim in enumerate(proposal.claims, start=1):
-            claim_record = self.claims.create(
-                self.subject_id,
-                claim,
-                evidence_observation_ids=(observation.observation_id,),
-                reason="Supervisor-validated model candidate from world observation",
-                idempotency_key=(
-                    f"world-cognition-claim:{observation.observation_id}:{index}:"
-                    f"{content_hash(claim.model_dump(mode='json'))[:16]}"
+        # The model has already settled outside this transaction. Publish the
+        # bounded business effects and their receipt together, before running
+        # the independently replayable fatigue/genesis/observation tail.
+        with self.kernel.database.transaction() as connection:
+            owner = connection.execute(
+                "SELECT call_id, response_hash FROM model_calls WHERE subject_id=? "
+                "AND purpose=? AND status='succeeded' LIMIT 2",
+                (self.subject_id, f"world_cognition:{observation.observation_id}"),
+            ).fetchall()
+            if (
+                len(owner) != 1
+                or owner[0]["call_id"] != call.call_id
+                or owner[0]["response_hash"] != call.response_hash
+                or not connection.execute(
+                    "SELECT 1 FROM observations WHERE subject_id=? AND observation_id=? "
+                    "AND event_id=? AND status='new'",
+                    (self.subject_id, observation.observation_id, observation.event_id),
+                ).fetchone()
+            ):
+                raise WorldStateConflictError("world cognition ownership changed")
+            prior = connection.execute(
+                "SELECT 1 FROM appraisals WHERE subject_id=? AND event_id=? AND processing_key=?",
+                (
+                    self.subject_id,
+                    observation.event_id,
+                    f"world-cognition:{observation.observation_id}",
                 ),
-            )
-            claim_ids.append(claim_record.claim_id)
-        prediction_ids = []
-        for index, prediction in enumerate(proposal.predictions, start=1):
-            prediction_record = self.predictions.create(
+            ).fetchone()
+            experience = self.mind._process_event_connection(
+                connection,
                 self.subject_id,
-                prediction,
-                evidence_observation_ids=(observation.observation_id,),
-                rationale="Supervisor-validated forecast from a world observation",
-                idempotency_key=(
-                    f"world-cognition-prediction:{observation.observation_id}:{index}:"
-                    f"{content_hash(prediction.model_dump(mode='json'))[:16]}"
-                ),
-                validation_time=call.completed_at or call.created_at,
+                observation.event_id,
+                proposal.appraisal,
+                proposal.affect_impulses,
+                proposal.goals,
+                idempotency_key=f"world-cognition:{observation.observation_id}",
             )
-            prediction_ids.append(prediction_record.prediction_id)
-        payload = {
-            "observation_id": observation.observation_id,
-            "model_call_id": call.call_id,
-            "appraisal_id": experience.appraisal.appraisal_id,
-            "claim_ids": claim_ids,
-            "prediction_ids": prediction_ids,
-            "goal_ids": [goal.goal_id for goal in experience.goals],
-            "summary_hash": content_hash(proposal.summary),
-        }
-        return payload
+            claim_ids = []
+            for index, claim in enumerate(proposal.claims, start=1):
+                claim_record = self.claims._create_connection(
+                    connection,
+                    self.subject_id,
+                    claim,
+                    evidence_observation_ids=(observation.observation_id,),
+                    reason="Supervisor-validated model candidate from world observation",
+                    idempotency_key=(
+                        f"world-cognition-claim:{observation.observation_id}:{index}:"
+                        f"{content_hash(claim.model_dump(mode='json'))[:16]}"
+                    ),
+                )
+                claim_ids.append(claim_record.claim_id)
+            prediction_ids = []
+            for index, prediction in enumerate(proposal.predictions, start=1):
+                prediction_record = self.predictions._create_connection(
+                    connection,
+                    self.subject_id,
+                    prediction,
+                    evidence_observation_ids=(observation.observation_id,),
+                    rationale="Supervisor-validated forecast from a world observation",
+                    idempotency_key=(
+                        f"world-cognition-prediction:{observation.observation_id}:{index}:"
+                        f"{content_hash(prediction.model_dump(mode='json'))[:16]}"
+                    ),
+                    validation_time=call.completed_at or call.created_at,
+                )
+                prediction_ids.append(prediction_record.prediction_id)
+            payload = {
+                "observation_id": observation.observation_id,
+                "model_call_id": call.call_id,
+                "appraisal_id": experience.appraisal.appraisal_id,
+                "claim_ids": claim_ids,
+                "prediction_ids": prediction_ids,
+                "goal_ids": sorted(goal.goal_id for goal in experience.goals),
+                "summary_hash": content_hash(proposal.summary),
+            }
+            self._record_commit_event(connection, payload, replay=prior is not None)
+            return payload
 
     def _has_partial_world_commit(self, event_id: str, observation_id: str) -> bool:
         with self.kernel.database.connection() as connection:
@@ -1423,22 +1549,56 @@ class CognitionCycle:
             ).fetchone()
         return row is not None
 
-    def _record_commit_event(self, payload: dict[str, Any]) -> None:
-        payload_hash = content_hash(payload)
-        with self.kernel.database.connection() as connection:
-            existing = connection.execute(
-                "SELECT 1 FROM events WHERE subject_id = ? AND event_type = ? "
-                "AND payload_hash = ? LIMIT 1",
-                (self.subject_id, "cognition_committed", payload_hash),
-            ).fetchone()
-        if existing is None:
-            self.events.append(
+    def _record_commit_event(
+        self, connection: sqlite3.Connection, payload: dict[str, Any], *, replay: bool
+    ) -> None:
+        # Only a pre-existing appraisal without the new keyed receipt needs
+        # the legacy hash lookup. Normal writes and replays use the primary key.
+        receipt_id = "evt_world_commit_" + content_hash(
+            [self.subject_id, payload["observation_id"]]
+        )
+        existing = connection.execute(
+            "SELECT subject_id,event_type,source,privacy_level,payload_hash "
+            "FROM events WHERE event_id=?",
+            (receipt_id,),
+        ).fetchone()
+        if existing is not None:
+            if not replay or tuple(existing) != (
                 self.subject_id,
                 "cognition_committed",
                 "cognition_supervisor",
-                payload,
-                privacy_level="private",
-            )
+                "private",
+                content_hash(payload),
+            ):
+                raise WorldStateConflictError(
+                    "world cognition receipt conflicts with durable effects"
+                )
+            return
+        if replay:
+            # At most two goals. Old first writes used proposal order, whereas
+            # replay loads previously generated goals by ID.
+            reverse = {**payload, "goal_ids": payload["goal_ids"][::-1]}
+            legacy = connection.execute(
+                "SELECT 1 FROM events WHERE subject_id=? AND event_type='cognition_committed' "
+                "AND source='cognition_supervisor' AND privacy_level='private' "
+                "AND payload_hash IN (?, ?) LIMIT 2",
+                (self.subject_id, content_hash(payload), content_hash(reverse)),
+            ).fetchall()
+            if len(legacy) > 1:
+                raise WorldStateConflictError("ambiguous legacy cognition receipts")
+            if legacy:
+                return
+        self.events._append_connection(
+            connection,
+            self.subject_id,
+            "cognition_committed",
+            "cognition_supervisor",
+            payload,
+            privacy_level="private",
+            causal_parent_ids=(),
+            occurred_at=None,
+            event_id=receipt_id,
+        )
 
     def _record_embedding_accounting(self, event: EmbeddingAccountingEvent) -> None:
         self.fatigue.set_pool_pressures(
@@ -1585,24 +1745,35 @@ class CognitionCycle:
             return "genesis_sleep_requested"
         return "genesis_sleep_wait"
 
-    def _reconcile_goal_seeding(
-        self,
-        run: GenesisRunRecord,
-        pending: ObservationRecord | None,
-    ) -> str | None:
+    def _reconcile_goal_seeding(self, run: GenesisRunRecord) -> str | None:
+        # Each normal entry into goal_seeding owns exactly one receipt. Count
+        # transitions rather than comparing timestamps (which can tie or regress).
+        with self.kernel.database.connection() as db:
+            entries = db.execute(
+                "SELECT COUNT(*) FROM genesis_transitions "
+                "WHERE run_id=? AND to_status='goal_seeding'",
+                (run.run_id,),
+            ).fetchone()[0]
         cycles = self.genesis.cycles(run.run_id)
-        recorded_ids = {
-            observation_id for cycle in cycles for observation_id in cycle.observation_ids
-        }
-        if pending is not None and pending.observation_id not in recorded_ids:
+        if len(cycles) != run.completed_cycles:
+            return "world_cognition_waiting_reconciliation"
+        if entries == len(cycles) + 1:
             return None
-        if pending is not None:
+        if not cycles or entries != len(cycles) or len(cycles[-1].observation_ids) != 1:
+            return "world_cognition_waiting_reconciliation"
+        identifier = cycles[-1].observation_ids[0]
+        record = self.observations.get(identifier, subject_id=self.subject_id)
+        if record.status == "new":
+            if self._runnable_observation(identifier) is None:
+                return "world_cognition_waiting_reconciliation"
             self.observations.mark(
-                pending.observation_id,
+                identifier,
                 "analyzed",
                 reason="reconciled committed genesis cycle after restart",
                 subject_id=self.subject_id,
             )
+        elif record.status != "analyzed":
+            return "world_cognition_waiting_reconciliation"
         return self._finalize_genesis_cycle(run)
 
     def _finalize_genesis_cycle(self, run: GenesisRunRecord) -> str:

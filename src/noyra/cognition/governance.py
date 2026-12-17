@@ -247,16 +247,13 @@ class GoalGovernance:
         return len(rows)
 
     def _eligible_goals(self) -> list[GoalRecord]:
-        ranked = [
-            goal
-            for goal in self.goals.ranked(self.subject_id, statuses=ELIGIBLE_GOAL_STATUSES)
-            if goal.origin != "human_proposal"
-        ]
-        active = [goal for goal in ranked if goal.status == "active"]
-        others = [goal for goal in ranked if goal.status != "active"]
-        if len(active) > self.settings.max_active_goals:
-            return (active + others)[:12]
-        return active + others[: max(0, 12 - len(active))]
+        return self.goals.top_ranked(
+            self.subject_id,
+            statuses=ELIGIBLE_GOAL_STATUSES,
+            limit=12,
+            autonomous=True,
+            active_first=True,
+        )
 
     def _is_due(
         self,
