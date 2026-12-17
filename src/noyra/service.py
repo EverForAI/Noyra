@@ -196,7 +196,7 @@ from noyra.interaction import (
     TransportStore,
 )
 from noyra.interaction.conversations import ConversationStore
-from noyra.interaction.erasure import ConversationErasure, ErasureReviewRequired
+from noyra.interaction.erasure import ConversationErasure
 from noyra.interaction.public_archive import (
     PublicArchive,
 )
@@ -2435,9 +2435,7 @@ class NoyraService:
             return
         # Replay accepted privacy intents before exports or cognition can read them.
         erasure = ConversationErasure(self.kernel.database)
-        while results := erasure.resume(self.kernel.subject_id):
-            if any(result["status"] != "completed" for result in results):
-                raise ErasureReviewRequired("private_deletion_boot_replay_requires_review")
+        erasure.recover_boot(self.kernel.subject_id)
         state = self.kernel.recover_after_integrity()
         # A prior process may have stopped while an external RPC read was in
         # flight.  Preserve the ambiguous outcome as ``unknown`` and require

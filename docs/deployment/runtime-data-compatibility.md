@@ -64,3 +64,33 @@ When a change alters the schema or a supported recovery format, update this
 compatibility record and the relevant deployment notes in the same change. Add
 only the exact build/schema/recovery pairs that were reviewed or tested; do not
 infer compatibility from `0.1.0`, a format label, or a matching schema number.
+
+## Historical private deletion recovery
+
+New deletion requests remain disabled. Before an offline restore, preserve the
+current data root (including `privacy-deletions/`, the database and its WAL)
+and the encrypted backup. Do not substitute an empty root to avoid a recovery
+error: an older backup alone cannot establish later deletion history.
+
+Boot and restore warn at 8,000 of 10,000 distinct subject/conversation pairs.
+The journal is shared across subjects. A job missing a file still needs a slot;
+a completed job or a marker without a surviving conversation is not disposable.
+The restore limit applies to the **union** of both roots, not each separately.
+For an offline inventory on a protected copy, use the installed runtime:
+
+```python
+from noyra.core import Database
+from noyra.interaction.erasure import ConversationErasure
+
+db = Database("noyra.sqlite3", initialize=False, read_only=True)
+print(ConversationErasure(db).recovery_capacity())
+```
+
+Run from the copied data directory. Compare only aggregate counts over time;
+this does not validate receipts or authorize publication. At the warning,
+rehearse recovery into a fresh isolated target with the relevant older backups.
+If capacity is exceeded, identities disagree, or evidence is unreadable, keep
+service and exports stopped. Preserve both roots, investigate the discrepancy
+and require a verified recovery plan before retrying. Never delete markers,
+truncate jobs, raise the limit or edit completion flags to force startup.
+A restart repeats the inventory; no persisted cursor skips deletion evidence.

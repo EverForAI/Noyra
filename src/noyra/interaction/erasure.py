@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 ERASED = "[erased]"
 ERASED_MODEL = {"privacy_erased": True}
 ERASED_ENTITY_TIME = ERASED
+MAX_RECOVERY_HISTORY = 10_000
 MAX_ERASURE_ROWS = 20_000
 MAX_REVIEW_SECONDS = 5
 MAX_REFLECTION_BYTES = 8_000_000
@@ -253,30 +255,57 @@ class ConversationErasure:
     def resume(self, subject_id: str, *, limit: int = 16) -> list[dict[str, Any]]:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("invalid erasure recovery limit")
+        return self._resume_batch(subject_id, self._pending(subject_id), limit)
+
+    def recovery_capacity(self) -> dict[str, int | bool]:
+        """Read-only global inventory; never repair a marker during measurement."""
         markers = _journal_markers(self.root)
-        with self.database.connection() as connection:
-            jobs = connection.execute(
-                "SELECT job_id,conversation_id,status FROM private_erasure_jobs "
-                "WHERE subject_id=? ORDER BY created_at,job_id LIMIT 10001",
-                (subject_id,),
-            ).fetchall()
-        if len(jobs) > 10_000:
-            raise IntegrityError("privacy journal exceeds recovery limit")
-        pending = {
-            window: marker for (subject, window), marker in markers.items() if subject == subject_id
+        files = len(markers)
+        completed, jobs = _merge_jobs(self.database, markers)
+        return {
+            "files": files,
+            "jobs": jobs,
+            "completed_jobs": len(completed),
+            "missing_files": len(markers) - files,
+            "required_slots": len(markers),
+            "remaining_slots": MAX_RECOVERY_HISTORY - len(markers),
+            "near_limit": len(markers) * 5 >= MAX_RECOVERY_HISTORY * 4,
         }
-        for job in jobs:
-            actual = self._write_marker(subject_id, job["conversation_id"], job["job_id"])
-            if actual != job["job_id"]:
-                raise IntegrityError("privacy deletion job and journal mismatch")
-            if job["status"] == "completed":
-                pending.pop(job["conversation_id"], None)
-            else:
-                pending[job["conversation_id"]] = {
-                    "subject_id": subject_id,
-                    "conversation_id": job["conversation_id"],
-                    "job_id": job["job_id"],
-                }
+
+    def _pending(self, subject_id: str) -> dict[str, dict[str, str]]:
+        markers = _journal_markers(self.root)
+        present = set(markers)
+        completed, _ = _merge_jobs(self.database, markers)
+        _warn_capacity(len(markers))
+        pending = {}
+        for key, marker in markers.items():
+            subject, window = key
+            if subject != subject_id:
+                continue
+            if key not in present:
+                actual = self._write_marker(subject, window, marker["job_id"])
+                if actual != marker["job_id"]:
+                    raise IntegrityError("privacy deletion job and journal mismatch")
+            if key not in completed:
+                pending[window] = marker
+        return dict(sorted(pending.items(), reverse=True))
+
+    def recover_boot(self, subject_id: str) -> None:
+        # Keep only the current bounded inventory, not a durable skip cursor.
+        # Revalidate after progress; a restart always rereads all evidence.
+        while pending := self._pending(subject_id):
+            progressed = False
+            while pending:
+                results = self._resume_batch(subject_id, pending, 16)
+                if any(result["status"] != "completed" for result in results):
+                    raise ErasureReviewRequired("private_deletion_boot_replay_requires_review")
+                progressed |= bool(results)
+            if not progressed:
+                return
+
+    def _resume_batch(
+        self, subject_id: str, pending: dict[str, dict[str, str]], limit: int
+    ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         # Journal entries can outlive a conversation (for example after an
         # already completed restore). They must not consume the bounded
@@ -284,21 +313,22 @@ class ConversationErasure:
         # Filesystem journal enumeration is not an ordering contract. Replay
         # simultaneous intents in a stable conversation identity order so shared
         # downstream provenance sees deterministic prior receipts.
-        for window, marker in sorted(pending.items()):
-            if len(results) >= limit:
-                break
-            with self.database.connection() as connection:
+        # Reuse one autocommit reader for orphans without holding a snapshot
+        # over a deletion transaction. Every live revision is checked again.
+        with self.database.connection() as connection:
+            while pending and len(results) < limit:
+                window, marker = pending.popitem()
                 state = connection.execute(
                     "SELECT revision FROM private_conversations WHERE subject_id=? "
                     "AND conversation_id=?",
                     (subject_id, window),
                 ).fetchone()
-            if state is None:
-                continue
-            job = self._resume_recorded_intent(subject_id, window, expected_revision=state[0])
-            if job["job_id"] != marker["job_id"]:
-                raise IntegrityError("privacy deletion recovery identity mismatch")
-            results.append(self.run(subject_id, window))
+                if state is None:
+                    continue
+                job = self._resume_recorded_intent(subject_id, window, expected_revision=state[0])
+                if job["job_id"] != marker["job_id"]:
+                    raise IntegrityError("privacy deletion recovery identity mismatch")
+                results.append(self.run(subject_id, window))
         return results
 
     def run(self, subject_id: str, conversation_id: str) -> dict[str, Any]:
@@ -3365,6 +3395,21 @@ def replay_privacy_deletions(current_root: Path, restored_root: Path) -> None:
             if previous is not None and previous["job_id"] != marker["job_id"]:
                 raise IntegrityError("privacy deletion journals disagree on job identity")
             markers[key] = marker
+            _check_capacity(len(markers))
+    # Database intents can survive a lost file. Inspect both snapshots without
+    # initializing/migrating either one, before any restore-side mutation.
+    from noyra.core.at_rest import _contains_reparse_component
+
+    for root in (restored_root, current_root):
+        path = root / "noyra.sqlite3"
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(metadata.st_mode) or _contains_reparse_component(path):
+            raise IntegrityError("privacy recovery database is unsafe")
+        _merge_jobs(Database(path, initialize=False, read_only=True), markers)
+    _warn_capacity(len(markers))
     if not markers:
         return
     database = Database(restored_root / "noyra.sqlite3")
@@ -3421,8 +3466,67 @@ def _journal_markers(root: Path) -> dict[tuple[str, str], dict[str, str]]:
         raise IntegrityError("privacy journal root is unsafe")
     markers = {}
     for index, path in enumerate(root.iterdir()):
-        if index >= 10_000:
-            raise IntegrityError("privacy journal exceeds recovery limit")
+        _check_capacity(index + 1)
         marker = _read_marker(path)
         markers[(marker["subject_id"], marker["conversation_id"])] = marker
     return markers
+
+
+def _check_capacity(size: int) -> None:
+    if size > MAX_RECOVERY_HISTORY:
+        raise IntegrityError("privacy journal exceeds recovery limit")
+
+
+def _warn_capacity(size: int) -> None:
+    if size * 5 >= MAX_RECOVERY_HISTORY * 4:
+        logging.getLogger(__name__).warning(
+            "privacy recovery history near capacity: required=%d limit=%d",
+            size,
+            MAX_RECOVERY_HISTORY,
+        )
+
+
+def _merge_jobs(
+    database: Database, markers: dict[tuple[str, str], dict[str, str]]
+) -> tuple[set[tuple[str, str]], int]:
+    """Validate the union before writing any reconstructed files or replaying jobs."""
+    completed: set[tuple[str, str]] = set()
+    jobs = 0
+    if len({marker["job_id"] for marker in markers.values()}) != len(markers):
+        raise IntegrityError("privacy deletion job identity reused")
+    with database.read_transaction() as connection:
+        if not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_erasure_jobs'"
+        ).fetchone():
+            version = connection.execute(
+                "SELECT value FROM schema_meta WHERE key='schema_version'"
+            ).fetchone()
+            if version and 0 < int(version[0]) < 87:
+                return completed, jobs
+            raise IntegrityError("privacy recovery jobs are unavailable")
+        rows = connection.execute(
+            "SELECT job_id,subject_id,conversation_id,status FROM private_erasure_jobs LIMIT ?",
+            (MAX_RECOVERY_HISTORY + 1,),
+        )
+        for row in rows:
+            jobs += 1
+            _check_capacity(jobs)
+            subject, window, job = row["subject_id"], row["conversation_id"], row["job_id"]
+            key = (subject, window)
+            if (
+                not all(isinstance(v, str) and 0 < len(v) <= 256 for v in (subject, window, job))
+                or re.fullmatch(r"erase_[a-f0-9]{32}", job) is None
+                or row["status"] not in {"pending", "running", "failed", "completed"}
+            ):
+                raise IntegrityError("privacy deletion job identity is invalid")
+            existing = markers.setdefault(
+                key, {"subject_id": subject, "conversation_id": window, "job_id": job}
+            )
+            if existing["job_id"] != job:
+                raise IntegrityError("privacy deletion job and journal mismatch")
+            _check_capacity(len(markers))
+            if row["status"] == "completed":
+                completed.add(key)
+    if len({marker["job_id"] for marker in markers.values()}) != len(markers):
+        raise IntegrityError("privacy deletion job identity reused")
+    return completed, jobs
