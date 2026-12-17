@@ -864,6 +864,8 @@ def test_summary_authentication_and_no_expensive_or_external_probes(tmp_path: Pa
             urlopen(Request(url, headers=headers), timeout=5) as response,
         ):
             body: dict[str, Any] = json.load(response)
+        assert body["goal_shadow"]["status"] == "ok"
+        assert body["goal_shadow"]["subject_calibration"]["mean_brier"] is None
         assert body["format"] == "noyra-runtime-observation/v1"
         assert body["database_observation"] == "ok"
         assert body["cognition"]["enabled"] is False

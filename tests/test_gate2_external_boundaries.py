@@ -422,7 +422,9 @@ async def test_model_accepted_but_invalid_response_is_outcome_unknown(
     error_code: str,
 ) -> None:
     async def invalid(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=body, request=request)
+        return httpx.Response(
+            200, content=body, request=request, headers={"x-request-id": "req-test42"}
+        )
 
     settings = OpenAICompatibleSettings(
         base_url="https://model.example/v1",
@@ -437,6 +439,7 @@ async def test_model_accepted_but_invalid_response_is_outcome_unknown(
     finally:
         await client.aclose()
 
+    assert caught.value.provider_request_id == "req-test42"
     assert caught.value.code == error_code
     assert caught.value.retryable is False
     assert caught.value.outcome_unknown is True

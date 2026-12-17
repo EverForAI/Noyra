@@ -19,6 +19,58 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--ci-shard-manifest", type=Path, required=True)
 
 
+_manifest: Path | None = None
+_shard_index = 0
+_shard_count = 1
+_total = 0
+_finished: set[str] = set()
+_failed: set[str] = set()
+_skipped: set[str] = set()
+_active_since: float | None = None
+
+
+def _replace_progress(temporary: Path, target: Path) -> None:
+    import os
+    import time
+
+    # The parent runner reads this file while polling. On Windows an open reader
+    # can briefly deny replacement; progress is telemetry, not a test outcome.
+    # Retry short sharing violations, then retain the last valid snapshot rather
+    # than aborting the shard and losing its final test/coverage results.
+    delays = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32)
+    for attempt, delay in enumerate(delays):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if attempt == len(delays) - 1:
+                return
+            time.sleep(delay)
+
+
+def _write_progress() -> None:
+    if _manifest is None:
+        return
+    import time
+
+    completed = len(_finished)
+    payload = {
+        "shard": _shard_index,
+        "shards": _shard_count,
+        "total": _total,
+        "completed": completed,
+        "passed": completed - len(_failed) - len(_skipped),
+        "failed": len(_failed),
+        "skipped": len(_skipped),
+        "active_since": _active_since,
+        "updated_at": int(time.time()),
+    }
+    temporary = _manifest.with_suffix(".progress.tmp")
+    target = _manifest.with_suffix(".progress.json")
+    temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    _replace_progress(temporary, target)
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     index = int(config.getoption("ci_shard_index"))
@@ -44,3 +96,32 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     )
     items[:] = selected
     config.hook.pytest_deselected(items=deselected)
+    global _manifest, _shard_index, _shard_count, _total
+    _manifest = Path(config.getoption("ci_shard_manifest"))
+    _shard_index = index
+    _shard_count = count
+    _total = len(selected)
+    _write_progress()
+
+
+def pytest_runtest_logstart(nodeid: str, location: tuple[str, int, str]) -> None:
+    import time
+
+    global _active_since
+    _active_since = time.time()
+    _write_progress()
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    if report.failed:
+        _failed.add(report.nodeid)
+        _skipped.discard(report.nodeid)
+    elif report.skipped and report.nodeid not in _failed:
+        _skipped.add(report.nodeid)
+
+
+def pytest_runtest_logfinish(nodeid: str, location: tuple[str, int, str]) -> None:
+    global _active_since
+    _finished.add(nodeid)
+    _active_since = None
+    _write_progress()

@@ -105,14 +105,14 @@ def test_new_inputs_allow_immediate_reconsideration_without_rewriting_old_reject
         control._commit_decision(
             _Candidate("research", "none", None, "fixture_reconsideration", 0.5, 0.5, 0.0), 0.5, 0.0
         )
-        control.record_result("fixture_waited")
+        control.record_result("fixture_no_results")
     elif change == "simulation-history":
         before_candidate = case.manager._stagnant_strategy_candidate()
         control.clock = lambda: "2026-08-13T23:00:00+00:00"
         control._commit_decision(
             _Candidate("wait", "none", None, "fixture_other_history", 0.5, 0.5, 0.0), 0.5, 0.0
         )
-        control.record_result("fixture_waited")
+        control.record_result("fixture_no_results")
         assert case.manager._stagnant_strategy_candidate() == before_candidate
     elif change == "configuration":
         case.manager.settings = CognitionSettings(thought_interval_seconds=2400.0)
@@ -289,7 +289,7 @@ def test_other_subject_does_not_reuse_rejection_from_first_subject(
         peer._commit_decision(
             _Candidate("research", "none", None, "fixture_stagnation", 0.5, 0.5, 0.0), 0.5, 0.0
         )
-        peer.record_result("fixture_waited")
+        peer.record_result("fixture_no_results")
     manager = ControlledSelfModification(
         case.kernel.database, other, case.manager.settings, clock=lambda: case.now
     )

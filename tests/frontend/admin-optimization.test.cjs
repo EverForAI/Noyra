@@ -65,7 +65,7 @@ test("upgrade polling preserves the readiness outcome after refreshing version m
     upgradeCheckResult: { update_available: false }, request: async () => result,
     loadUpgradeCheck: async () => { nodes.get("#upgrade-status-label").textContent = "已是最新版本"; },
   });
-  vm.runInContext(functionsBetween("const upgradeActiveStatuses =", "async function loadUpgradeCheck("), sandbox);
+  vm.runInContext(functionsBetween("let upgradeTaskMismatchSince = null;", "async function loadUpgradeCheck("), sandbox);
   await sandbox.pollUpgradeStatus();
   assert.equal(nodes.get("#upgrade-status-label").textContent, "已安装，就绪未验证");
   assert.match(nodes.get("#upgrade-status").textContent, /请核实服务状态/);
@@ -131,7 +131,7 @@ test("reasoning choices distinguish candidates from endpoint-tested efforts", ()
 });
 
 function requestContext(extra = {}) {
-  const { sandbox, nodes } = context({ upgradeErrorLabels: {}, ...extra });
+  const { sandbox, nodes } = context({ upgradeErrorLabels: {}, AbortController, setTimeout, clearTimeout, ...extra });
   vm.runInContext(functionsBetween("const describeRequestError =", "function showSection("), sandbox);
   return { sandbox, nodes };
 }
@@ -1073,13 +1073,74 @@ test("workflow service metadata distinguishes consideration from activity and es
   sandbox.renderRuntimeObservation({database_observation:"ok",autonomy_observation:"ok",
     resources:{},cognition:{enabled:true},workflow_schedule:{turn:12,
       clock_status:"wall_clock_behind_history",workflows:{"<img>":{reason:"waiting_budget",
-        last_considered_at:null,last_progress_at:null,next_due_at:null}}}},null);
+        last_considered_at:null,last_progress_at:null,next_due_at:null,did_execute:true,
+        state_changed:true,evidence_gain:false,goal_progress:false,learning_eligible:true,
+        wait_reason:null},evaluation:{reason:"outcome_progress",goal_progress:true},
+        legacy:{reason:"old_record"}}}},null);
   const html=nodes.get("#cognition-summary").innerHTML;
-  assert.ok(html.includes("被考虑不代表发送请求或产生新进展"));
+  assert.ok(html.includes("流程状态变化不等于获得证据或目标进展"));
+  assert.ok(html.includes("状态变化 是") && html.includes("新增证据 否"));
+  assert.ok(html.includes("目标进度指标 无增长信号") && html.includes("可用于学习 是"));
+  assert.ok(html.includes("目标进度指标 有增长信号（非目标验收）"));
+  assert.ok(html.includes("目标进度指标 未知") && !html.includes("目标进展 已验证"));
   assert.ok(html.includes("时钟落后于历史"));
   assert.ok(html.includes("&lt;img") && !html.includes("<img>"));
 });
 
+
+test("shadow panel distinguishes proxy movement, counterevidence and phase receipts", () => {
+  const {sandbox,nodes}=observationContext();
+  vm.runInContext(functionsBetween("function summaryRows(", "const integerFormatter"),sandbox);
+  const shadow={status:"ok",scope:"active_goal_shadow_v1",goal_limit:6,window:32,reviews_truncated:true,
+    goals:[{reference:"<img>",legacy_progress:0.15,evaluations:4,legacy_increases:3,
+      sources:3,unique_content:2,duplicates:1,candidate_runs:1,support_only:0,counter_only:1,
+      mixed:0,unlinked:1,accepted_phases:1}],
+    subject_calibration:{resolved:2,mean_brier:0.25,mean_bias:-0.2}};
+  const render = goal_shadow => {
+    sandbox.renderRuntimeObservation({database_observation:"ok",resources:{},cognition:{},goal_shadow},null);
+    return nodes.get("#cognition-summary").innerHTML;
+  };
+  const html=render(shadow);
+  for (const text of ["原进度 15.0%","仅反证 1","样本已截断","已验收项目阶段 1 个",
+    "目标本身未独立验收","平均 Brier 0.2500","-20.0 个百分点","&lt;img"]) assert.ok(html.includes(text),text);
+  assert.ok(!html.includes("<img>"));
+  const replay=render({...shadow,review_history:"replaying"});
+  assert.ok(replay.includes("暂不显示分类计数") && !replay.includes("仅支持"));
+  const empty=render({...shadow,goals:[],subject_calibration:{resolved:0,mean_brier:null,mean_bias:null}});
+  assert.ok(empty.includes("当前没有活跃目标") && empty.includes("不计为零误差"));
+  for (const missing of [undefined,{status:"unavailable"}]) {
+    const unavailable=render(missing);
+    assert.ok(unavailable.includes("未取得可靠样本") && !unavailable.includes("平均 Brier"));
+  }
+});
+
+test("milestone rows keep acceptance history separate from current support", () => {
+  const {sandbox,nodes}=observationContext();
+  vm.runInContext(functionsBetween("function summaryRows(", "const integerFormatter"),sandbox);
+  const contract={reference:"<img>",criteria:2,status:"review_required",supported:0,held:2,
+    milestones:[{position:1,kind:"exploration",criteria:1,state:"counterevidence"},
+      {position:2,kind:"knowledge",criteria:1,state:"dependency_held"}]};
+  sandbox.renderRuntimeObservation({database_observation:"ok",resources:{},cognition:{},
+    goal_shadow:{status:"ok",scope:"active_goal_shadow_v1",goal_limit:6,window:32,
+      goals:[{legacy_progress:0.4,accepted_phases:2,contract}]}},null);
+  const html=nodes.get("#cognition-summary").innerHTML;
+  for (const text of ["已验收项目阶段 2 个","当前有依据 0/2","关联反证","前置条件未满足","&lt;img"]) assert.ok(html.includes(text),text);
+  assert.ok(!html.includes("<img>"));
+  assert.equal(sandbox.milestoneRows(undefined).length,0);
+  assert.match(sandbox.milestoneRows({status:"no_sampled_contract"})[0][1],/未采到/);
+  assert.match(sandbox.milestoneRows({status:"unavailable"})[0][1],/未作判断/);
+});
+
+test("independent goal terms display historical holds without claiming success", () => {
+  const {sandbox}=observationContext();
+  assert.equal(sandbox.independentGoalRows(undefined).length,0);
+  const rule={reference:"new",previous:"old",first_revision:5,status:"counterevidence",observations:4,
+    distinct_contents:3,invalid:0,excluded:1,objections:2,unresolved:1,corroborated:1};
+  const text=sandbox.independentGoalRows(rule)[0][1];
+  for (const t of ["前版 old","反证待复核","待复核 1/2","不等于目标达成"]) assert.ok(text.includes(t));
+  assert.match(sandbox.independentGoalRows({status:"replaying"})[0][1],/暂不认可/);
+  assert.match(sandbox.milestoneRows({status:"prior_version"})[0][1],/不沿用/);
+});
 
 function walletAutomationContext(automation, rejected = false) {
   const { sandbox, nodes } = context({
@@ -1334,4 +1395,47 @@ test("identity label refresh preserves a dirty single-operator draft",async()=>{
   await sandbox.loadMigration();
   assert.equal(form.dataset.revision,"1");assert.equal(select.value,"self_attested");
   assert.equal(option.textContent,"独立账户复核");
+});
+
+
+test("admin reads time out during body transfer; writes get no read timeout", async () => {
+  let expire, cleared = 0, requests = 0;
+  const { sandbox } = requestContext({
+    setTimeout: callback => { expire = callback; return 1; }, clearTimeout: () => cleared++,
+    fetch: async (_, options) => {
+      requests++;
+      if (options.method === "POST") {
+        assert.equal(options.signal, undefined);
+        return {ok:true,json:async()=>({saved:true})};
+      }
+      return {ok:true,json:() => new Promise((_,reject)=>options.signal.addEventListener("abort",()=>reject(options.signal.reason)))};
+    },
+  });
+  const read = sandbox.request("/read");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(typeof expire, "function");
+  expire();
+  await assert.rejects(read, error=>error.code==="admin_read_timeout");
+  assert.equal(cleared,1);
+  assert.equal((await sandbox.request("/write",{method:"POST"})).saved,true);
+  assert.equal(requests,2);
+  assert.equal(cleared,1);
+});
+
+test("unrelated upgrade status stops automatic polling without releasing the original task", async () => {
+  let now=1, scheduled=0;
+  const {sandbox,nodes}=context({AbortController,Date:{now:()=>now},upgradeTaskId:"expected",upgradePollController:null,upgradePollTimer:null,upgradePollDelay:3000,
+    setTimeout:()=>++scheduled,clearTimeout:()=>{},request:async()=>({task_id:"other",status:"completed"})});
+  vm.runInContext(functionsBetween("let upgradeTaskMismatchSince = null;", "async function loadUpgradeCheck("),sandbox);
+  vm.runInContext('csrfToken="synthetic-session"; upgradeTaskId="expected";',sandbox);
+  await sandbox.pollUpgradeStatus();
+  assert.equal(scheduled,1);
+  sandbox.upgradePollTimer=null;
+  now+=700000;
+  await sandbox.pollUpgradeStatus();
+  assert.equal(scheduled,1);
+  assert.equal(sandbox.upgradeTaskId,"expected");  assert.equal(scheduled,1);
+  assert.equal(sandbox.upgradeTaskId,"expected");
+  assert.equal(nodes.get("#start-upgrade").disabled,true);
+  assert.match(nodes.get("#upgrade-status-label").textContent,/未知/);
 });

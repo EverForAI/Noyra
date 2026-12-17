@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -63,9 +64,12 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
     sample = tmp_path / "test_sample.py"
     failure_message = "intentional CI worker failure \ufffd"
     sample.write_text(
+        "import os\nfrom pathlib import Path\n"
         "from noyra.core.types import content_hash\n\n"
         + "\n\n".join(
-            f"def {name}():\n    assert len(content_hash({name!r})) == 64\n"
+            f"def {name}(tmp_path):\n"
+            "    assert tmp_path.is_relative_to(Path(os.environ['TEMP']) / 'pytest')\n"
+            f"    assert len(content_hash({name!r})) == 64\n"
             + (f"    assert False, {failure_message!r}\n" if fail and i == 0 else "")
             for i, name in enumerate(names)
         ),
@@ -83,7 +87,9 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
             "--workers",
             "2",
             "--output-dir",
-            str(tmp_path / "evidence"),
+            str(tmp_path / "nested" / "evidence"),
+            "--temp-root",
+            str(tmp_path / "short scratch"),
             "--",
             str(sample),
             "--rootdir",
@@ -100,9 +106,23 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
     )
     assert result.returncode == int(fail), result.stdout + result.stderr
     assert f"=== CI shard 0: exit {int(fail)} ===" in result.stdout
+    scratch_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("CI test scratch:")
+    )
+    scratch = Path(scratch_line.removeprefix("CI test scratch: ")).resolve()
+    assert scratch.is_relative_to((tmp_path / "short scratch").resolve())
     assert "=== CI shard 1: exit 0 ===" in result.stdout
-    evidence = next((tmp_path / "evidence").glob("noyra-ci-*"))
+    evidence = next((tmp_path / "nested" / "evidence").glob("noyra-ci-*"))
     assert load_runner().verify_manifests(evidence, 2) == 4
+    for index in range(2):
+        assert (scratch / f"tmp-{index}" / "pytest").is_dir()
+        progress = json.loads(
+            (evidence / f"shard-{index}.progress.json").read_text(encoding="utf-8")
+        )
+        assert progress["completed"] == progress["total"] == 2
+        assert progress["failed"] == int(fail and index == 0)
+        assert progress["active_since"] is None
+        assert "test_case_" not in json.dumps(progress)
     assert (evidence / ".coverage").is_file()
     assert "CI inventory verified: 4 tests assigned exactly once" in result.stdout
     if fail:
@@ -155,3 +175,106 @@ def test_ci_job_keeps_matrix_and_runs_fast_quality_checks_before_full_suite() ->
     assert sum("-f cyclonedx-json" in step for step in audit_steps) == 1
     assert "name: sbom-${{ matrix.os }}-${{ matrix.python-version }}" in test_job
     assert "fail-fast: false" in test_job
+
+
+def test_incomplete_host_git_environment_is_removed_from_test_workers() -> None:
+    environment = {
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "credential.helper",
+        "GIT_CONFIG_VALUE_0": "",
+        "GIT_CONFIG_KEY_1": "core.autocrlf",
+        "GIT_CONFIG_VALUE_1": "false",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    load_runner().sanitize_git_config_environment(environment)
+    assert not any(
+        key == "GIT_CONFIG_COUNT"
+        or key.startswith("GIT_CONFIG_KEY_")
+        or key.startswith("GIT_CONFIG_VALUE_")
+        for key in environment
+    )
+    assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
+
+
+def test_complete_host_git_environment_is_preserved_for_test_workers() -> None:
+    environment = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.autocrlf",
+        "GIT_CONFIG_VALUE_0": "false",
+    }
+    load_runner().sanitize_git_config_environment(environment)
+    assert environment == {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.autocrlf",
+        "GIT_CONFIG_VALUE_0": "false",
+    }
+
+
+def test_ci_progress_replace_retries_windows_reader_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import support.ci_shard as shard
+
+    temporary = tmp_path / "progress.tmp"
+    target = tmp_path / "progress.json"
+    temporary.write_text("new", encoding="utf-8")
+    target.write_text("old", encoding="utf-8")
+    real_replace = os.replace
+    calls = 0
+
+    def replace_with_transient_lock(
+        source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        destination: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise PermissionError("simulated Windows sharing violation")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace_with_transient_lock)
+    monkeypatch.setattr(time, "sleep", lambda _delay: None)
+    shard._replace_progress(temporary, target)
+    assert calls == 3
+    assert target.read_text(encoding="utf-8") == "new"
+    assert not temporary.exists()
+
+
+def test_ci_progress_replace_failure_keeps_valid_snapshot_and_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import support.ci_shard as shard
+
+    temporary = tmp_path / "progress.tmp"
+    target = tmp_path / "progress.json"
+    temporary.write_text("new", encoding="utf-8")
+    target.write_text("old", encoding="utf-8")
+    attempts = 0
+
+    def permanently_locked(
+        _source: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        _destination: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+    ) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError("simulated persistent Windows sharing violation")
+
+    monkeypatch.setattr(os, "replace", permanently_locked)
+    monkeypatch.setattr(time, "sleep", lambda _delay: None)
+    shard._replace_progress(temporary, target)
+    assert attempts == 6
+    assert target.read_text(encoding="utf-8") == "old"
+    assert temporary.exists()
+
+
+@pytest.mark.parametrize("joined", [True, False])
+def test_runner_rejects_shared_pytest_base_before_starting_workers(
+    tmp_path: Path, joined: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reserved = tmp_path / "shared"
+    args = [f"--basetemp={reserved}"] if joined else ["--basetemp", str(reserved)]
+    with pytest.raises(SystemExit) as exit_info:
+        load_runner().main(["--output-dir", str(tmp_path / "out"), "--", *args])
+    assert exit_info.value.code == 2
+    assert "--temp-root" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()

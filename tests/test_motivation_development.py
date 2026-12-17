@@ -231,6 +231,64 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("supporting_event_ids_json", projected)
 
+    def test_context_cap_preserves_value_and_mission_identity(self: Self) -> None:
+        from noyra.cognition.motivation import MissionCandidateRecord, ValueProfileRecord
+
+        worker = MotivationDevelopment(
+            self.kernel.database,
+            self.subject_id,
+            self.gateway([])[0],
+            self.settings(minimum_mission_sleep_count=0, max_motivation_context_chars=20_000),
+            clock=lambda: self.clock_value,
+        )
+        values = {
+            f"value-{i}": ValueProfileRecord(
+                f"value-{i}",
+                self.subject_id,
+                f"key-{i}",
+                "V" * 2000,
+                "D" * 4000,
+                0.5,
+                0.5,
+                "candidate",
+                1,
+                self.clock_value,
+                self.clock_value,
+            )
+            for i in range(10)
+        }
+        missions = {
+            f"mission-{i}": MissionCandidateRecord(
+                f"mission-{i}",
+                self.subject_id,
+                "M" * 2000,
+                "S" * 4000,
+                "long",
+                0.5,
+                0.5,
+                "candidate",
+                1,
+                self.clock_value,
+                self.clock_value,
+            )
+            for i in range(6)
+        }
+        with (
+            patch.object(worker, "_load_values", return_value=values),
+            patch.object(worker, "_load_missions", return_value=missions),
+        ):
+            context = worker._context()
+        self.assertIsNotNone(context)
+        assert context is not None
+        payload = json.loads(context.serialized)
+        self.assertLessEqual(len(context.serialized), 20_000)
+        self.assertEqual({item["value_id"] for item in payload["existing_values"]}, set(values))
+        self.assertEqual(
+            {item["mission_id"] for item in payload["existing_missions"]}, set(missions)
+        )
+        self.assertTrue(all(len(item["title"]) <= 64 for item in payload["existing_values"]))
+        self.assertTrue(all(len(item["statement"]) <= 160 for item in payload["existing_missions"]))
+
     async def test_withdrawn_source_during_model_call_is_not_committed(self: Self) -> None:
         ids = self.establish_state()
         database = self.kernel.database

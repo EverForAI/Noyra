@@ -40,7 +40,11 @@ UNRUNNABLE_BUSINESS_CALL_SQL = """(
 def is_business_round(purpose: str) -> bool:
     parts = purpose.split(":")
     return (
-        (len(parts) == 2 and parts[0] == "action_deliberation" and parts[1].isdigit())
+        (
+            len(parts) == 2
+            and parts[0] in {"action_deliberation", "goal_governance"}
+            and parts[1].isdigit()
+        )
         or (
             len(parts) == 4
             and parts[0] == "relationship_social"

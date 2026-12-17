@@ -165,6 +165,62 @@ def _quality_curve(
     return curve
 
 
+def test_memory_type_is_applied_before_fts_and_fallback_limits(tmp_path: Path) -> None:
+    db = Database(tmp_path / "filter.sqlite3")
+    subject = "Noyra-filter"
+    IdentityStore(db).ensure(subject, content_hash(subject))
+    event = EventStore(db).append(subject, "evidence", "test", {"seed": 1})
+    store = MemoryStore(db)
+    wanted = store.create(
+        subject,
+        "semantic",
+        "longer example from target evidence",
+        salience=0.9,
+        confidence=0.9,
+        source_event_ids=(event.event_id,),
+    )
+    store.create(
+        subject,
+        "episodic",
+        "target target",
+        salience=0.9,
+        confidence=0.9,
+        source_event_ids=(event.event_id,),
+    )
+    for fts in (0, 1):
+        worker = MemoryStore(
+            db,
+            retrieval_config=BoundedRetrievalConfig(
+                candidate_limit=1, fts_candidate_limit=fts, fallback_candidate_limit=1 - fts
+            ),
+        )
+        diagnostic: dict[str, str] = {}
+        result = worker.recall(
+            subject,
+            "target",
+            context_type="test",
+            context_id="one",
+            memory_types=("semantic",),
+            diagnostics=diagnostic,
+            record_access=False,
+        )
+        assert diagnostic["fts"] == ("matched" if fts else "disabled")
+        assert diagnostic["semantic"] == "disabled"
+        assert [r.memory.memory_id for r in result] == [wanted.memory_id]
+
+
+def test_chinese_overlap_is_bounded_and_does_not_split_english_words() -> None:
+    first, second = "长期目标的进展", "记录长期目标进展与新发现"
+    assert (
+        MemoryStore._lexical_score(
+            MemoryStore._tokens(first), MemoryStore._tokens(second), first, second
+        )
+        > 0
+    )
+    assert MemoryStore._tokens("State-of-the-art") == {"state", "of", "the", "art"}
+    assert len(MemoryStore._tokens("研究进展" * 1000)) < 32
+
+
 def test_bounded_retrieval_has_deterministic_recall_curve_and_approved_floor() -> None:
     fixture = _load_fixture()
     assert fixture["version"] == 1

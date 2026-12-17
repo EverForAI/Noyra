@@ -21,6 +21,7 @@ from ._integrity import (
     durable_json,
     durable_string_list,
 )
+from .result_kinds import QUALITY_SQL
 from .settings import CognitionSettings
 
 
@@ -138,7 +139,7 @@ class ControlledSelfModification:
                     pending.observation_deadline or self.clock()
                 )
                 if total >= 3 or due:
-                    result = self.observe(pending.proposal_id, **counts)
+                    result = self._observe(pending.proposal_id, counts=None)
                     return f"self_modification_{result.status}"
             return None
         with self.database.transaction() as connection:
@@ -389,7 +390,7 @@ class ControlledSelfModification:
                     "apply",
                     proposal.old_value,
                     proposal.proposed_value,
-                    "validated local simulation",
+                    f"validated local simulation;revision={revision}",
                     now,
                 )
                 self._set_status(connection, proposal, "applied", now, now, deadline)
@@ -468,28 +469,85 @@ class ControlledSelfModification:
         failed: int,
         stagnant: int,
     ) -> SelfModificationRecord:
-        proposal = self.get(proposal_id)
-        if proposal.status != "applied":
-            raise SelfModificationError("proposal is not in its observation window")
         if min(productive, failed, stagnant) < 0 or productive + failed + stagnant < 1:
             raise SelfModificationError("observation counts are invalid")
-        now = self.clock()
-        deadline_elapsed = self._time(now) >= self._time(proposal.observation_deadline or now)
-        harmful = failed > productive or failed >= 2 or (deadline_elapsed and productive == 0)
-        if not harmful and not deadline_elapsed:
-            return proposal
-        action = "rollback" if harmful else "accept"
-        new_status = "rolled_back" if harmful else "accepted"
-        new_value = proposal.old_value if harmful else proposal.proposed_value
+        return self._observe(
+            proposal_id, counts={"productive": productive, "failed": failed, "stagnant": stagnant}
+        )
+
+    def _observe(
+        self, proposal_id: str, *, counts: dict[str, int] | None
+    ) -> SelfModificationRecord:
+        # Automatic expiry and sampling share the same writer snapshot. A
+        # racing completion cannot roll a setting back twice or miss a sample.
         with self.database.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM self_modification_proposals WHERE subject_id=? AND proposal_id=?",
+                (self.subject_id, proposal_id),
+            ).fetchone()
+            if row is None:
+                raise SelfModificationError("self-modification proposal is unavailable")
+            proposal = self._validated_record(row)
+            if proposal.status != "applied":
+                if counts is None and proposal.status in {"accepted", "rolled_back"}:
+                    return proposal
+                raise SelfModificationError("proposal is not in its observation window")
+            now = self.clock()
+            deadline_elapsed = self._time(now) >= self._time(proposal.observation_deadline or now)
+            if counts is None:
+                counts = self._sample_counts(
+                    connection, proposal.applied_at or proposal.created_at, proposal.setting_key
+                )
+                if not deadline_elapsed and sum(counts.values()) < 3:
+                    return proposal
+            productive, failed, stagnant = (
+                counts["productive"],
+                counts["failed"],
+                counts["stagnant"],
+            )
+            empty = not sum(counts.values())
+            harmful = failed > productive or failed >= 2 or (deadline_elapsed and productive == 0)
+            if not harmful and not deadline_elapsed:
+                return proposal
+            action = "rollback" if harmful else "accept"
+            new_status = "rolled_back" if harmful else "accepted"
+            new_value = proposal.old_value if harmful else proposal.proposed_value
             current = connection.execute(
-                "SELECT revision FROM self_modification_settings "
-                "WHERE subject_id = ? AND setting_key = ?",
+                "SELECT * FROM self_modification_settings WHERE subject_id=? AND setting_key=?",
                 (self.subject_id, proposal.setting_key),
             ).fetchone()
             if current is None:
                 raise IntegrityError("applied self-modification setting is missing")
-            revision = int(current["revision"]) + 1
+            version = durable_int(
+                current["revision"], "self-modification setting", proposal.setting_key
+            )
+            applied = connection.execute(
+                "SELECT reason,created_at FROM self_modification_revisions WHERE subject_id=? "
+                "AND proposal_id=? AND setting_key=? AND action='apply'",
+                (self.subject_id, proposal_id, proposal.setting_key),
+            ).fetchall()
+            expected = content_hash(
+                {
+                    "setting_key": proposal.setting_key,
+                    "value": proposal.proposed_value,
+                    "revision": version,
+                }
+            )
+            if (
+                len(applied) != 1
+                or applied[0]["created_at"] != proposal.applied_at
+                or current["updated_at"] != proposal.applied_at
+                or current["proposal_id"] != proposal_id
+                or current["state_hash"] != expected
+                or current["value_json"] != canonical_json(proposal.proposed_value)
+                or applied[0]["reason"]
+                not in {
+                    "validated local simulation",
+                    f"validated local simulation;revision={version}",
+                }
+            ):
+                raise IntegrityError("applied self-modification setting changed during observation")
+            revision = version + 1
             connection.execute(
                 "UPDATE self_modification_settings SET value_json = ?, revision = ?, "
                 "state_hash = ?, updated_at = ? "
@@ -515,7 +573,11 @@ class ControlledSelfModification:
                 action,
                 proposal.proposed_value,
                 new_value,
-                f"productive={productive};failed={failed};stagnant={stagnant}",
+                (
+                    f"deadline_no_evidence;revision={version}->{revision};samples=0"
+                    if empty
+                    else f"productive={productive};failed={failed};stagnant={stagnant}"
+                ),
                 now,
             )
             self._set_status(
@@ -640,28 +702,24 @@ class ControlledSelfModification:
         return None if row is None else self.get(str(row["proposal_id"]))
 
     def _outcomes_since(self, started_at: str, setting_key: str) -> dict[str, int]:
+        with self.database.connection() as connection:
+            return self._sample_counts(connection, started_at, setting_key)
+
+    def _sample_counts(self, connection: Any, started_at: str, setting_key: str) -> dict[str, int]:
         strategy = {
             "thought_interval_seconds": "think",
             "max_thought_no_change_streak": "think",
             "research_interval_seconds": "research",
         }.get(setting_key)
-        with self.database.connection() as connection:
-            if strategy is None:
-                rows = connection.execute(
-                    "SELECT outcome, COUNT(*) AS total FROM metacognitive_outcomes "
-                    "WHERE subject_id = ? AND created_at >= ? GROUP BY outcome",
-                    (self.subject_id, started_at),
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    "SELECT outcome, COUNT(*) AS total FROM metacognitive_outcomes "
-                    "WHERE subject_id = ? AND strategy = ? AND created_at >= ? GROUP BY outcome",
-                    (self.subject_id, strategy, started_at),
-                ).fetchall()
+        rows = connection.execute(
+            "SELECT outcome,COUNT(*) FROM metacognitive_outcomes WHERE subject_id=? "
+            "AND (? IS NULL OR strategy=?) AND julianday(created_at)>=julianday(?) "
+            f"AND {QUALITY_SQL} GROUP BY outcome",
+            (self.subject_id, strategy, strategy, started_at),
+        )
         counts = {"productive": 0, "failed": 0, "stagnant": 0}
         for row in rows:
-            if row["outcome"] in counts:
-                counts[str(row["outcome"])] = int(row["total"])
+            counts[str(row[0])] = int(row[1])
         return counts
 
     def _stagnant_strategy_candidate(
@@ -674,31 +732,45 @@ class ControlledSelfModification:
     def _automatic_evaluation(
         self, connection: Any
     ) -> tuple[tuple[str, int | float, str, tuple[str, ...]], str] | None:
-        profile = connection.execute(
-            "SELECT * FROM cognitive_strategy_profiles WHERE subject_id=? AND attempts>=4 "
-            "AND (stagnant+failed)*1.0/attempts>=0.6 "
-            "ORDER BY (stagnant+failed)*1.0/attempts DESC LIMIT 1",
-            (self.subject_id,),
-        ).fetchone()
-        events = connection.execute(
-            "SELECT event_id,event_type,source,payload_hash FROM events WHERE subject_id=? "
-            "AND event_type='metacognitive_outcome' "
-            "ORDER BY occurred_at DESC,event_id DESC LIMIT 4",
-            (self.subject_id,),
-        ).fetchall()
-        if profile is None or not events:
+        # Rank only supported, adjustable strategies. Use immutable outcome
+        # identities to find their exact event even after cold archiving.
+        choices = []
+        for strategy, setting_key in self.STRATEGY_TO_SETTING.items():
+            old = self._effective_connection(connection, setting_key)
+            proposed = self._automatic_value(setting_key, old)
+            if proposed is None:
+                continue
+            samples = connection.execute(
+                "SELECT outcome_id,decision_id,strategy,outcome,rationale_code "
+                "FROM metacognitive_outcomes WHERE subject_id=? AND strategy=? "
+                f"AND {QUALITY_SQL} ORDER BY rowid DESC LIMIT 64",
+                (self.subject_id, strategy),
+            ).fetchall()
+            losses = sum(item["outcome"] in {"stagnant", "failed"} for item in samples)
+            if len(samples) < 4 or losses / len(samples) < 0.6:
+                continue
+            events = []
+            for item in samples[:4]:
+                event = connection.execute(
+                    "SELECT event_id,event_type,source,payload_hash FROM events WHERE subject_id=? "
+                    "AND event_type='metacognitive_outcome' AND source='metacognitive_control' "
+                    "AND payload_hash=? ORDER BY event_id LIMIT 1",
+                    (self.subject_id, content_hash(dict(item))),
+                ).fetchone()
+                if event is not None:
+                    events.append(event)
+            if len(events) == 4:
+                choices.append(
+                    (-losses / len(samples), strategy, setting_key, old, proposed, events, samples)
+                )
+        if not choices:
             return None
-        strategy = str(profile["strategy"])
-        setting_key = self.STRATEGY_TO_SETTING.get(strategy)
-        if setting_key is None:
-            return None
-        old = self._effective_connection(connection, setting_key)
-        proposed = self._automatic_value(setting_key, old)
-        if proposed is None:
-            return None
+        _, strategy, setting_key, old, value, events, window = min(
+            choices, key=lambda choice: choice[:2]
+        )
         candidate = (
             setting_key,
-            proposed,
+            value,
             f"adapt after repeated {strategy} stagnation",
             tuple(str(row["event_id"]) for row in events),
         )
@@ -711,8 +783,8 @@ class ControlledSelfModification:
             "version": "self-modification-auto/v1",
             "setting_key": setting_key,
             "old_value": old,
-            "proposed_value": proposed,
-            "profile": dict(profile),
+            "proposed_value": value,
+            "profile": [dict(sample) for sample in window],
             "events": [dict(row) for row in events],
             "settings_revisions": [dict(row) for row in settings],
             "effective_settings": {
@@ -827,7 +899,7 @@ class ControlledSelfModification:
             connection.execute(
                 "SELECT strategy, outcome, token_cost, created_at FROM ("
                 "SELECT strategy, outcome, token_cost, created_at, outcome_id "
-                "FROM metacognitive_outcomes WHERE subject_id = ? "
+                f"FROM metacognitive_outcomes WHERE subject_id = ? AND {QUALITY_SQL} "
                 "ORDER BY created_at DESC, outcome_id DESC LIMIT 64"
                 ") ORDER BY created_at, outcome_id",
                 (subject_id,),

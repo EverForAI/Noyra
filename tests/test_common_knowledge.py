@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -92,6 +93,10 @@ def test_signed_common_knowledge_is_quarantined_before_subject_acceptance() -> N
             actor="subject",
         )
         assert reader.usable(scope="pitfall")[0].title == package.title
+        with patch.object(reader, "usable", wraps=reader.usable) as usable:
+            self_advice = reader.advisories(scope="pitfall", limit=1)
+            usable.assert_called_once_with(scope="pitfall", limit=1)
+            assert [item.package_id for item in self_advice] == [package.package_id]
         with reader_kernel.database.connection() as connection:
             identity = connection.execute(
                 "SELECT personal_name, identity_status FROM subject_identity WHERE subject_id = ?",

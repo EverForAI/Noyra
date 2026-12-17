@@ -30,6 +30,7 @@ from noyra.world.errors import WorldStateConflictError
 from ._integrity import durable_boundary, durable_json, durable_string_list
 from .epistemic_recovery import EpistemicContextUnavailable, EpistemicRecovery
 from .epistemic_rounds import EpistemicRoundExit
+from .result_kinds import committed_result
 from .settings import CognitionSettings
 
 
@@ -126,7 +127,7 @@ class _ReviewContext:
 
 
 def pending_epistemic_trigger(
-    connection: Any, subject_id: str, *, database: Database
+    connection: Any, subject_id: str, *, database: Database, routed: bool = False
 ) -> str | None:
     """One selector for scheduling and review of analyzed observation rounds.
 
@@ -135,7 +136,7 @@ def pending_epistemic_trigger(
     terminal review record and retain the model ledger's existing dispatch fence.
     """
     EpistemicRoundExit(database, subject_id).verify_connection(connection)
-    row = connection.execute(
+    rows = connection.execute(
         """SELECT o.observation_id FROM observations o
            LEFT JOIN epistemic_review_runs r
              ON r.subject_id = o.subject_id AND r.trigger_observation_id = o.observation_id
@@ -143,10 +144,20 @@ def pending_epistemic_trigger(
            WHERE o.subject_id = ? AND o.status = 'analyzed' AND r.review_id IS NULL
              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id=?||o.observation_id
                AND e.subject_id=o.subject_id AND e.event_type='epistemic_round_closed')
-           ORDER BY o.fetched_at, o.observation_id LIMIT 1""",
+           ORDER BY o.fetched_at, o.observation_id""",
         (subject_id, EpistemicRoundExit(database, subject_id).prefix),
-    ).fetchone()
-    return None if row is None else str(row["observation_id"])
+    )
+    # Prefer a runnable observation. Keep the oldest unresolved identity
+    # visible to recovery if every candidate is blocked.
+    recovery = EpistemicRecovery(database, subject_id)
+    oldest = None
+    for row in rows:
+        identifier = str(row[0])
+        if oldest is None:
+            oldest = identifier
+        if not recovery.blocked(connection, f"epistemic_review:{identifier}", routed=routed):
+            return identifier
+    return oldest
 
 
 class EpistemicReview:
@@ -277,7 +288,9 @@ class EpistemicReview:
                 context = recovery.recover(connection, call, context, self.settings)
                 recovery.validate_targets(connection, context, proposal)
             validated = self._validate(proposal, context)
-            return self._commit(call_id, idempotency_key, context, validated)
+            return committed_result(
+                self._commit(call_id, idempotency_key, context, validated), call_id
+            )
         except EpistemicContextUnavailable:
             reason = "context_unavailable" if self._has_binding(call_id) else "legacy_result_held"
             return self._exit_round(context, reason)
@@ -292,7 +305,7 @@ class EpistemicReview:
                 prediction_ids=(),
                 summary=type(error).__name__,
             )
-            return "epistemic_review_rejected"
+            return committed_result("epistemic_review_rejected", call_id)
 
     @staticmethod
     def _temporary_failure(call: Any) -> bool:
@@ -439,7 +452,9 @@ class EpistemicReview:
 
     def _context(self) -> _ReviewContext | None:
         with self.database.connection() as connection:
-            trigger = pending_epistemic_trigger(connection, self.subject_id, database=self.database)
+            trigger = pending_epistemic_trigger(
+                connection, self.subject_id, database=self.database, routed=self._routed()
+            )
             if trigger is None:
                 return None
             observation_rows = connection.execute(
@@ -448,6 +463,15 @@ class EpistemicReview:
                    ORDER BY fetched_at DESC, observation_id DESC LIMIT 24""",
                 (self.subject_id,),
             ).fetchall()
+            if not any(row["observation_id"] == trigger for row in observation_rows):
+                required = connection.execute(
+                    "SELECT observation_id,event_id,title,content,fetched_at FROM observations "
+                    "WHERE subject_id=? AND observation_id=? AND status='analyzed'",
+                    (self.subject_id, trigger),
+                ).fetchone()
+                if required is None:
+                    return None
+                observation_rows = [*observation_rows[:23], required]
             belief_rows = connection.execute(
                 """SELECT belief_id, proposition, confidence, scope, status, current_revision
                    FROM beliefs WHERE subject_id = ? AND status != 'retracted'

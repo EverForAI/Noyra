@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections.abc import Callable, Iterable, Set
 from datetime import UTC, datetime
 from typing import Any
@@ -270,6 +271,7 @@ class MemoryStore:
         memory_types: tuple[str, ...] = (),
         limit: int = 8,
         record_access: bool = True,
+        diagnostics: dict[str, str] | None = None,
     ) -> list[MemoryRecall]:
         normalized_query = query.strip()
         if not normalized_query or len(normalized_query) > MAX_RECALL_QUERY_CHARS:
@@ -285,8 +287,14 @@ class MemoryStore:
         bounded = max(1, min(limit, 32))
         now = self._parse_time(self.clock())
         query_tokens = self._tokens(normalized_query)
-        fts_scores = self._fts_scores(subject_id, query_tokens)
-        candidate_ids = self._candidate_memory_ids(subject_id, fts_scores)
+        # Limit FTS expressions independently of local overlap features.
+        # The existing Unicode index contains whole words, not Han bigrams.
+        fts_terms = self._word_tokens(normalized_query)
+        fts_scores = self._fts_scores(subject_id, fts_terms, allowed_types, diagnostics)
+        candidate_ids = self._candidate_memory_ids(subject_id, fts_scores, allowed_types)
+        if diagnostics is not None:
+            diagnostics["semantic"] = "disabled" if self.embedding_index is None else "empty"
+            diagnostics["ranking"] = "hybrid-han-overlap-v1"
         semantic_scores: dict[str, float] = {}
         if self.embedding_index is not None:
             try:
@@ -295,10 +303,18 @@ class MemoryStore:
                     normalized_query,
                     candidate_ids,
                 )
+                if diagnostics is not None and semantic_scores:
+                    diagnostics["semantic"] = "matched"
+            except IntegrityError:
+                raise
             except Exception:
+                # Optional embedding backends can fail with provider-specific
+                # exceptions. Never propagate their text into diagnostics.
+                if diagnostics is not None:
+                    diagnostics["semantic"] = "unavailable"
                 semantic_scores = {}
-        entity_scores = self._entity_scores(subject_id, query_tokens, candidate_ids)
-        causal_scores = self._causal_scores(subject_id, query_tokens, candidate_ids)
+        entity_scores = self._entity_scores(subject_id, fts_terms, candidate_ids)
+        causal_scores = self._causal_scores(subject_id, fts_terms, candidate_ids)
         candidate_ids = self._rank_candidate_ids(
             candidate_ids,
             fts_scores,
@@ -345,6 +361,7 @@ class MemoryStore:
             semantic = semantic_scores.get(memory.memory_id, 0.0)
             entity = entity_scores.get(memory.memory_id, 0.0)
             causal = causal_scores.get(memory.memory_id, 0.0)
+            # Compatibility field: temporal is an alias, not independent evidence.
             temporal = recency
             relevance = min(
                 1.0,
@@ -352,10 +369,9 @@ class MemoryStore:
                 + semantic * weights.semantic
                 + memory.salience * weights.salience
                 + memory.confidence * weights.confidence
-                + recency * weights.recency
+                + recency * (weights.recency + weights.temporal)
                 + access_score * weights.access
                 + entity * weights.entity
-                + temporal * weights.temporal
                 + causal * weights.causal,
             )
             if lexical <= 0 and semantic <= 0 and relevance < 0.22:
@@ -398,6 +414,7 @@ class MemoryStore:
         self,
         subject_id: str,
         fts_scores: dict[str, float],
+        allowed_types: Set[str] = frozenset(),
     ) -> list[str]:
         config = self.retrieval_config
         ranked = [
@@ -416,6 +433,8 @@ class MemoryStore:
         buckets: list[list[str]] = []
         with self.database.connection() as connection:
             for memory_type in RETRIEVAL_MEMORY_TYPES:
+                if allowed_types and memory_type not in allowed_types:
+                    continue
                 rows = connection.execute(
                     "SELECT memory_id FROM memories INDEXED BY idx_memories_subject_type "
                     "WHERE subject_id = ? AND memory_type = ? AND status = 'active' "
@@ -445,7 +464,15 @@ class MemoryStore:
             : self.retrieval_config.candidate_limit
         ]
 
-    def _fts_scores(self, subject_id: str, query_tokens: Set[str]) -> dict[str, float]:
+    def _fts_scores(
+        self,
+        subject_id: str,
+        query_tokens: Set[str],
+        allowed_types: Set[str] = frozenset(),
+        diagnostics: dict[str, str] | None = None,
+    ) -> dict[str, float]:
+        if diagnostics is not None:
+            diagnostics["fts"] = "disabled"
         if not query_tokens:
             return {}
         expression = " OR ".join(
@@ -457,15 +484,31 @@ class MemoryStore:
         )
         if limit <= 0:
             return {}
+        sql = (
+            "SELECT memory_id,bm25(memory_fts) AS rank FROM memory_fts "
+            "WHERE memory_fts MATCH ? AND subject_id=? "
+        )
+        params: list[Any] = [expression, subject_id]
+        if allowed_types:
+            markers = ",".join("?" for _ in allowed_types)
+            sql += (
+                "AND EXISTS (SELECT 1 FROM memories AS candidate "
+                "WHERE candidate.memory_id=memory_fts.memory_id "
+                "AND candidate.subject_id=memory_fts.subject_id AND candidate.status='active' "
+                f"AND candidate.memory_type IN ({markers})) "
+            )
+            params.extend(sorted(allowed_types))
         try:
             with self.database.connection() as connection:
                 rows = connection.execute(
-                    "SELECT memory_id, bm25(memory_fts) AS rank FROM memory_fts "
-                    "WHERE memory_fts MATCH ? AND subject_id = ? ORDER BY rank LIMIT ?",
-                    (expression, subject_id, limit),
+                    sql + "ORDER BY rank LIMIT ?", (*params, limit)
                 ).fetchall()
-        except Exception:
+        except sqlite3.OperationalError:
+            if diagnostics is not None:
+                diagnostics["fts"] = "unavailable"
             return {}
+        if diagnostics is not None:
+            diagnostics["fts"] = "matched" if rows else "empty"
         total = max(1, len(rows))
         return {
             str(row["memory_id"]): max(0.0, 1.0 - index / total) for index, row in enumerate(rows)
@@ -493,7 +536,7 @@ class MemoryStore:
                 [str(row["display_name"]), str(row["canonical_key"])]
                 + ([str(value) for value in aliases] if isinstance(aliases, list) else [])
             )
-            overlap = query_tokens & self._tokens(text)
+            overlap = query_tokens & self._word_tokens(text)
             if overlap:
                 score = min(1.0, len(overlap) / len(query_tokens)) * float(row["confidence"])
                 memory_id = str(row["memory_id"])
@@ -551,14 +594,14 @@ class MemoryStore:
                 event = event_map.get(str(event_id))
                 if event is None:
                     continue
-                payload_tokens = self._tokens(str(event["payload_json"]))
+                payload_tokens = self._word_tokens(str(event["payload_json"]))
                 if query_tokens & payload_tokens:
                     best = max(best, 1.0)
                 parents = json.loads(event["causal_parent_ids_json"])
                 if isinstance(parents, list):
                     for parent_id in parents:
                         parent = event_map.get(str(parent_id))
-                        if parent is not None and query_tokens & self._tokens(
+                        if parent is not None and query_tokens & self._word_tokens(
                             str(parent["payload_json"])
                         ):
                             best = max(best, 0.7)
@@ -793,6 +836,7 @@ class MemoryStore:
         context_type: str,
         context_id: str,
         query_hash: str,
+        record_once: bool = False,
     ) -> None:
         now = self.clock()
         with self.database.transaction() as connection:
@@ -808,6 +852,8 @@ class MemoryStore:
                         query_hash,
                     ),
                 ).fetchone()
+                if record_once and row is not None:
+                    continue
                 access_count = 1 if row is None else int(row["access_count"]) + 1
                 first = now if row is None else str(row["first_accessed_at"])
                 state_hash = self._access_hash(
@@ -859,6 +905,20 @@ class MemoryStore:
 
     @staticmethod
     def _tokens(value: str) -> frozenset[str]:
+        words = MemoryStore._word_tokens(value)
+        # Local lexical ranking only. Keep entity / causal matching exact and
+        # avoid sending generated fragments to the embedding or FTS backend.
+        fragments: set[str] = set()
+        for match in re.finditer(r"[\u3400-\u9fff]{3,}", value[:MAX_RECALL_QUERY_CHARS]):
+            text = match[0]
+            for index in range(len(text) - 1):
+                fragments.add(text[index : index + 2])
+                if len(fragments) >= 128:
+                    return words.union(fragments)
+        return words.union(fragments)
+
+    @staticmethod
+    def _word_tokens(value: str) -> frozenset[str]:
         return frozenset(
             token.casefold() for token in TOKEN_PATTERN.findall(value) if len(token) > 1
         )

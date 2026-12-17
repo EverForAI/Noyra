@@ -93,6 +93,50 @@ class SleepTestCase(unittest.TestCase):
         self.assertEqual(restored.fatigue, 28)
         self.assertEqual(restored.resource_pressure, 1)
 
+    def test_fatigue_assessment_idempotency_key_is_stable_and_input_bound(self: Self) -> None:
+        tracker = FatigueTracker(self.database)
+        inputs = FatigueInputs(
+            resource_pressure=0.6,
+            cognitive_load=0.4,
+            frustration=0.1,
+            goal_conflict=0.0,
+            staleness=0.2,
+        )
+        first = tracker.assess(
+            self.subject_id,
+            inputs,
+            reason="replayable world cognition",
+            idempotency_key="world-cognition:observation-1:call-1",
+        )
+        replay = tracker.assess(
+            self.subject_id,
+            inputs,
+            reason="replayable world cognition",
+            idempotency_key="world-cognition:observation-1:call-1",
+        )
+        self.assertEqual(replay, first)
+        with self.database.connection() as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM fatigue_transitions WHERE subject_id = ?",
+                (self.subject_id,),
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+        changed_inputs = inputs.model_copy(update={"cognitive_load": 0.5})
+        with self.assertRaisesRegex(IntegrityError, "idempotency key conflicts"):
+            tracker.assess(
+                self.subject_id,
+                changed_inputs,
+                reason="replayable world cognition",
+                idempotency_key="world-cognition:observation-1:call-1",
+            )
+        with self.database.connection() as connection:
+            final_count = connection.execute(
+                "SELECT COUNT(*) FROM fatigue_transitions WHERE subject_id = ?",
+                (self.subject_id,),
+            ).fetchone()[0]
+        self.assertEqual(final_count, 1)
+
     def test_sleep_integrity_rejects_corrupt_fatigue_numbers(self: Self) -> None:
         FatigueTracker(self.database).ensure(self.subject_id)
         with self.database.connection() as connection:

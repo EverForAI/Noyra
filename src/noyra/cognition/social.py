@@ -40,6 +40,7 @@ from noyra.model.errors import (
 from noyra.model.request_identity import business_request_key
 from noyra.sleep import FatigueTracker
 
+from .result_kinds import committed_result
 from .settings import CognitionSettings
 from .social_rounds import SocialRoundControl, SocialRoundWaiting
 from .types import RelationshipSocialProposal
@@ -198,7 +199,7 @@ class RelationshipSocialCognition:
         except RelationshipSocialValidationError as error:
             self._reject(call_id, context, str(error))
             return "relationship_social_rejected"
-        return f"relationship_social_{record.disposition}"
+        return committed_result(f"relationship_social_{record.disposition}", record.model_call_id)
 
     def latest(self) -> RelationshipSocialRecord | None:
         with self.database.connection() as connection:

@@ -267,6 +267,17 @@ class AutonomousProjectManager:
                     (self.subject_id,),
                 ).fetchall()
                 return len(resolved) >= 3
+        if execution.execution_type in {"research_note", "knowledge_collection"}:
+            from .execution import RESEARCH_WAIT_CODES, research_wait_due
+
+            if execution.error_code in RESEARCH_WAIT_CODES:
+                from .execution_recovery import ProjectExecutionRecovery
+
+                if ProjectExecutionRecovery(self.database, self.subject_id).released_for_review(
+                    execution.execution_id
+                ):
+                    return False
+                return research_wait_due(execution, self.settings.research_interval_seconds)
         if execution.execution_type in {
             "research_note",
             "knowledge_collection",

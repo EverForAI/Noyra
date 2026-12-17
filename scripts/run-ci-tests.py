@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,37 @@ from pathlib import Path
 from typing import TextIO
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def sanitize_git_config_environment(environment: dict[str, str]) -> None:
+    """Drop indexed Git overrides that cannot survive Windows env serialization.
+
+    Desktop hosts can inject GIT_CONFIG_COUNT/KEY_n/VALUE_n for their own Git
+    traffic. Windows may expose an empty VALUE_n to Python but omit it from the
+    child process environment, making every spawned Git command fail before it
+    can use its own repository configuration. Test workers are hermetic and do
+    not need host credential helpers, so remove the malformed indexed block.
+    """
+    raw_count = environment.get("GIT_CONFIG_COUNT")
+    if raw_count is None:
+        return
+    try:
+        count = int(raw_count)
+    except ValueError:
+        return
+    if not 0 <= count <= 256:
+        return
+    malformed = any(
+        not environment.get(f"GIT_CONFIG_KEY_{index}")
+        or not environment.get(f"GIT_CONFIG_VALUE_{index}")
+        for index in range(count)
+    )
+    if not malformed:
+        return
+    environment.pop("GIT_CONFIG_COUNT", None)
+    for name in tuple(environment):
+        if re.fullmatch(r"GIT_CONFIG_(?:KEY|VALUE)_\d+", name):
+            environment.pop(name, None)
 
 
 def verify_manifests(folder: Path, count: int) -> int:
@@ -44,27 +76,81 @@ def verify_manifests(folder: Path, count: int) -> int:
     return len(assigned)
 
 
+def read_progress(folder: Path, count: int) -> list[dict[str, int | bool | None]]:
+    """Read aggregate counters only; test IDs never enter progress output."""
+    now = time.time()
+    progress = []
+    for index in range(count):
+        try:
+            data = json.loads((folder / f"shard-{index}.progress.json").read_text(encoding="utf-8"))
+            if data.get("shard") != index or data.get("shards") != count:
+                raise ValueError("progress identity mismatch")
+            counts = {
+                key: data.get(key) for key in ("total", "completed", "passed", "failed", "skipped")
+            }
+            if any(type(value) is not int or value < 0 for value in counts.values()):
+                raise ValueError("invalid progress count")
+            if counts["completed"] > counts["total"]:
+                raise ValueError("completed tests exceed total")
+            if sum(counts[key] for key in ("passed", "failed", "skipped")) != counts["completed"]:
+                raise ValueError("inconsistent progress result counts")
+            active_since = data.get("active_since")
+            age = (
+                max(0, int(now - active_since)) if isinstance(active_since, (int, float)) else None
+            )
+            progress.append({**counts, "active": age is not None, "active_seconds": age})
+        except (OSError, ValueError, TypeError, KeyError):
+            progress.append(
+                {
+                    "total": 0,
+                    "completed": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "active": False,
+                    "active_seconds": None,
+                }
+            )
+    return progress
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, choices=(1, 2), default=2)
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--temp-root",
+        type=Path,
+        help="short, isolated parent for worker temp/bytecode (useful on Windows)",
+    )
     parser.add_argument("pytest_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     pytest_args = args.pytest_args
     if pytest_args[:1] == ["--"]:
         pytest_args = pytest_args[1:]
+    # Pytest clears an explicit base before use. Never share a caller's
+    # directory between workers or risk removing existing evidence.
+    if any(arg.split("=", 1)[0] == "--basetemp" for arg in pytest_args):
+        parser.error("use --temp-root before -- instead of passing --basetemp to pytest")
     parent = args.output_dir or Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
     parent.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="noyra-ci-", dir=parent)).resolve()
     print(f"CI test evidence: {folder}", flush=True)
+    scratch_parent = parent
+    if args.temp_root is not None:
+        scratch_parent = args.temp_root.expanduser().resolve()
+        scratch_parent.mkdir(parents=True, exist_ok=True)
+    scratch_run = Path(tempfile.mkdtemp(prefix="nw-", dir=scratch_parent)).resolve()
+    print(f"CI test scratch: {scratch_run}", flush=True)
     processes: list[subprocess.Popen[bytes]] = []
     logs: list[TextIO] = []
     codes: list[int] = []
     try:
         for index in range(args.workers):
-            scratch = folder / f"tmp-{index}"
+            scratch = scratch_run / f"tmp-{index}"
             scratch.mkdir()
             environment = dict(os.environ)
+            sanitize_git_config_environment(environment)
             environment.update(
                 PYTHONPATH=os.pathsep.join(
                     (str(ROOT / "tests"), str(ROOT / "src"), environment.get("PYTHONPATH", ""))
@@ -78,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
                 PYTHONPYCACHEPREFIX=str(scratch / "pycache"),
                 PYTHONUTF8="1",
                 PYTHONIOENCODING="utf-8",
+                # Use an explicit, reproducible plugin set in CI and developer
+                # shells that disable automatic plugin discovery.
+                PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
                 COVERAGE_FILE=str(folder / f".coverage.{index}"),
             )
             log = (folder / f"shard-{index}.log").open("w", encoding="utf-8")
@@ -89,10 +178,19 @@ def main(argv: list[str] | None = None) -> int:
                         "-m",
                         "pytest",
                         "-p",
+                        "pytest_cov.plugin",
+                        "-p",
+                        "pytest_asyncio.plugin",
+                        "-p",
                         "support.ci_shard",
                         f"--ci-shard-index={index}",
                         f"--ci-shard-count={args.workers}",
                         f"--ci-shard-manifest={folder / f'shard-{index}.json'}",
+                        # Pytest's default pytest-of-<user>/pytest-N nesting
+                        # is long enough to break deep Windows service paths.
+                        # Each worker owns a fresh, isolated run-local base.
+                        "--basetemp",
+                        str(scratch / "pytest"),
                         "--cov=noyra",
                         "--cov-report=",
                         "-p",
@@ -105,10 +203,14 @@ def main(argv: list[str] | None = None) -> int:
                     stderr=subprocess.STDOUT,
                 )
             )
+        started = time.monotonic()
         next_report = time.monotonic() + 60
         while any(process.poll() is None for process in processes):
             if time.monotonic() >= next_report:
-                print("CI shard status:", [p.poll() for p in processes], flush=True)
+                progress = read_progress(folder, args.workers)
+                elapsed = int(time.monotonic() - started)
+                summary = json.dumps(progress, separators=(",", ":"))
+                print(f"CI shard progress after {elapsed}s: {summary}", flush=True)
                 next_report = time.monotonic() + 60
             time.sleep(1)
         codes = [process.wait() for process in processes]

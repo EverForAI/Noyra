@@ -21,7 +21,7 @@ from noyra.core.http import (
 )
 
 from .config import OpenAICompatibleSettings
-from .errors import ProviderCallError
+from .errors import ProviderCallError, safe_request_id
 from .reasoning import REASONING_EFFORTS
 from .types import CompletionRequest, ModelMessage, ModelUsage, ProviderResponse
 from .wire import strict_output_schema, uses_completion_token_limit
@@ -126,6 +126,7 @@ class OpenAICompatibleProvider:
             if event.endswith("send_request_headers.started") and before_send is not None:
                 before_send()
 
+        tracking_id = None
         try:
             # httpx's read timeout is an idle timeout.  The outer scope is the
             # operation contract: DNS, connection, response headers, and every
@@ -141,10 +142,16 @@ class OpenAICompatibleProvider:
                     follow_redirects=False,
                     extensions={"trace": trace},
                 ) as response:
+                    tracking_id = safe_request_id(response.headers.get("x-request-id"))
+                    secret = self.settings.api_key.get_secret_value()
+                    if tracking_id and secret and secret in tracking_id:
+                        tracking_id = None
                     return await self._parse_response(
                         response, deadline=deadline, reasoning_effort=request.reasoning_effort
                     )
         except ProviderCallError as error:
+            if error.provider_request_id is None:
+                error.provider_request_id = tracking_id
             if error.latency_ms is None:
                 error.latency_ms = max(0, min(int((loop.time() - started) * 1000), 86_400_000))
             raise
@@ -152,12 +159,16 @@ class OpenAICompatibleProvider:
             raise ProviderCallError(
                 "provider_response_too_large",
                 retryable=False,
+                provider_request_id=tracking_id,
                 outcome_unknown=True,
                 usage_unknown=True,
             ) from None
         except TimeoutError:
             raise ProviderCallError(
-                "provider_outcome_unknown", retryable=False, outcome_unknown=True
+                "provider_outcome_unknown",
+                retryable=False,
+                provider_request_id=tracking_id,
+                outcome_unknown=True,
             ) from None
         except (httpx.ConnectError, httpx.ConnectTimeout) as error:
             rejected = isinstance(error.__cause__, PublicEndpointRejected)
@@ -174,11 +185,17 @@ class OpenAICompatibleProvider:
             httpx.RemoteProtocolError,
         ):
             raise ProviderCallError(
-                "provider_outcome_unknown", retryable=False, outcome_unknown=True
+                "provider_outcome_unknown",
+                retryable=False,
+                provider_request_id=tracking_id,
+                outcome_unknown=True,
             ) from None
         except httpx.HTTPError:
             raise ProviderCallError(
-                "provider_transport_failed", retryable=False, outcome_unknown=True
+                "provider_transport_failed",
+                retryable=False,
+                provider_request_id=tracking_id,
+                outcome_unknown=True,
             ) from None
 
     @classmethod

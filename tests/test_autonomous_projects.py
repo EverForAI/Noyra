@@ -354,6 +354,19 @@ class AutonomousProjectsTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated.status, "active")
         self.assertEqual(updated.current_phase_id, phases[1].phase_id)
         self.assertEqual([item.status for item in phases], ["completed", "active"])
+        from noyra.core.runtime_observation import RuntimeObserver
+
+        path = self.kernel.database.path
+        sample = RuntimeObserver(path, path.parent, self.subject_id).snapshot(
+            cognition_enabled=True, interval_seconds=30
+        )["goal_shadow"]
+        contract = sample["goals"][0]["contract"]
+        self.assertEqual(contract["status"], "in_progress")
+        self.assertEqual(contract["supported"], 1)
+        self.assertEqual([m["state"] for m in contract["milestones"]], ["supported", "pending"])
+        self.assertEqual(contract["milestones"][0]["kind"], "prediction")
+        self.assertEqual(contract["milestones"][0]["receipt"], str(execution.result_hash)[:12])
+        self.assertNotIn(prediction_id, json.dumps(contract))
 
     async def test_rejects_forged_goal_and_oversized_budget(self: Self) -> None:
         invalid = self.formation(goal_id="goal_forged")

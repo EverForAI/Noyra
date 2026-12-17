@@ -152,36 +152,33 @@ const upgradeErrorLabels = {
 };
 const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#039;");
-const describeRequestError = (error) => ({ integrity_health_unavailable: "完整性证据尚未完成核验，暂时不能恢复运行", integrity_findings_block_resume: "仍有未解决的完整性问题，请先核验并处理原因", production_release_evidence_required: "当前版本缺少同 SHA 的签名验收证据，生产自动化暂不可启用", wallet_release_evidence_required: "当前运行构建缺少匹配的签名验收证据，受保护的钱包签名已阻止", wallet_automation_external_gate_opt_in_required: "请先完成独立钱包验收，并显式启用外部验收门", upgrade_release_unverified: "发布签名或同版本质量证据未通过，服务器已停止升级", admin_network_unavailable: "未能连接服务，请检查网络、访问地址或 SSH 隧道后重试", admin_login_rate_limited: "登录失败次数过多，请 1 分钟后再试", unauthorized: "令牌无效或会话已过期", migration_target_integrity_unavailable: "迁移目标完整性检查未通过，系统已暂停相关操作", migration_target_challenge_failed: "迁移目标挑战发起失败，请确认目标仍处于可用状态", migration_target_attestation_failed: "迁移目标验证失败，请核对签名和挑战是否匹配", migration_proposal_rejection_failed: "迁移提案拒绝失败，请刷新后重试", migration_cutover_rejected: "迁移切换未通过安全状态检查", migration_rollback_rejected: "迁移回滚未通过安全状态检查", migration_recovery_rejected: "紧急恢复证明未通过，请核对目标、备份、摘要和签名", upgrade_unavailable: "无法读取远端版本，可能暂无正式发布、网络受限或组件异常；已安装版本单独显示", upgrade_in_progress: "已有升级任务正在执行", upgrade_source_dirty: "服务器升级源码状态异常，已停止升级", upgrade_target_invalid: "版本检查已过期，请重新检查最新版本", upgrade_target_stale: "GitHub 版本刚刚更新，请重新检查后再升级", upgrade_start_failed: "服务器未能启动升级任务，请稍后重试", upgrade_install_failed: "升级未成功；安装器已执行已有的恢复保护，请查看运行状态", upgrade_interrupted: "升级过程曾被系统中断，请重新检查版本并发起升级", json_required: "请求格式不正确", invalid_wallet_policy: "自动付款需要填写大于 0 的单笔上限和每日总额上限", invalid_wallet_audit_query: "审计记录筛选条件不符合要求", wallet_integrity_unavailable: "钱包完整性检查未通过，请稍后重试", invalid_model_resource_test: "模型测试信息不完整", model_test_lifecycle_blocked: "当前处于暂停、深睡眠或唤醒阶段，正式模型测试暂不可执行；这不是配置缺失，系统不会为测试自动唤醒或发送请求", model_test_resource_inactive: "该资源已停用或撤销，当前不能执行正式测试；这不是配置字段缺失", model_test_state_conflict: "模型测试受到当前调用状态限制，请查看运行与调用记录，不要反复点击重试", model_test_not_authorized: "当前授权不允许模型测试，请核对资源授权", model_test_output_invalid: "供应商返回内容未满足测试格式；这不等于 API Key 无效，请核对模型兼容性与测试输出额度", invalid_model_discovery: "模型发现信息不完整", provider_auth_failed: "模型服务拒绝了密钥，请检查密钥和地址", provider_response_empty: "模型服务返回了空内容", provider_response_invalid: "模型服务响应格式不正确", provider_connect_failed: "无法连接模型服务", invalid_search_provider: "搜索 API 配置不完整", invalid_search_provider_test: "搜索 API 测试信息不完整", search_provider_test_failed: "搜索 API 连接失败", search_provider_test_unknown: "搜索 API 结果未知，请稍后查看供应商记录", model_discovery_unsupported: "该接口不支持获取模型列表，请手动填写模型名称", model_discovery_invalid_response: "模型列表响应格式不正确", provider_response_invalid: "模型服务响应格式不正确", model_resource_label_exists: "该认知池已有相同名称", invalid_model_resource_update: "预算或路由参数不符合要求", model_resource_not_found: "认知资源不存在", model_resource_key_not_found: "模型密钥不存在", model_resource_integrity_unavailable: "认知资源完整性检查未通过，请稍后重试", search_provider_not_found: "搜索 API 不存在", search_provider_integrity_unavailable: "搜索 API 完整性检查未通过，请稍后重试", search_routing_integrity_unavailable: "搜索方式完整性检查不通过，请稍后重试", invalid_search_routing: "搜索方式配置不正确", invalid_capability: "能力授权请求不符合要求", capability_not_found: "能力授权不存在", cognition_unavailable: "认知功能尚未启用", public_post_not_found: "帖子不存在或已不可用", invalid_public_post_moderation: "审核状态或理由不符合要求", public_post_moderation_conflict: "帖子状态或幂等请求已发生变化，请刷新后重试", public_post_integrity_unavailable: "帖子完整性检查未通过，审核已暂停", invalid_wallet_acquisition: "采集目标或参数不符合要求", invalid_wallet_acquisition_query: "采集队列筛选条件不符合要求", invalid_wallet_acquisition_run: "采集执行上限不符合要求", invalid_wallet_acquisition_retry: "重试参数不符合要求", invalid_wallet_acquisition_cancel: "取消参数不符合要求", wallet_acquisition_conflict: "相同目标已有活动采集，或幂等键指向其他目标", wallet_acquisition_target_not_found: "采集目标不存在", wallet_acquisition_not_found: "采集运行不存在", wallet_acquisition_unknown_retry_not_allowed: "只有结果未知的运行可以重试", wallet_acquisition_attempt_limit_reached: "采集已达到最大尝试次数", wallet_acquisition_cancel_not_allowed: "当前状态不允许取消", wallet_network_not_found: "钱包网络不存在", invalid_wallet_observation_health_query: "钱包观测健康筛选条件不符合要求", wallet_execution_unavailable: "独立签名器未配置，转账执行已关闭", wallet_execution_not_found: "转账执行不存在", wallet_execution_integrity_unavailable: "转账执行完整性检查未通过，请稍后重试", invalid_wallet_order_execution: "转账执行参数或状态不符合要求", wallet_order_transition_conflict: "订单状态已变化，请刷新后重试", invalid_wallet_receipt_request: "回执查询请求不符合要求", invalid_wallet_execution_recovery: "未完成转账恢复参数不符合要求" }[error?.code] || (error?.message && error.message !== error.code ? error.message : error?.status ? `服务器暂时无法完成请求（HTTP ${error.status}）` : typeof error?.code === "string" && /^[a-z][a-z0-9_]*$/.test(error?.code) ? "服务器返回了暂未识别的错误，请检查配置后重试" : error?.message || "请求失败"));
+const describeRequestError = (error) => ({ integrity_health_unavailable: "完整性证据尚未完成核验，暂时不能恢复运行", integrity_findings_block_resume: "仍有未解决的完整性问题，请先核验并处理原因", production_release_evidence_required: "当前版本缺少同 SHA 的签名验收证据，生产自动化暂不可启用", wallet_release_evidence_required: "当前运行构建缺少匹配的签名验收证据，受保护的钱包签名已阻止", wallet_automation_external_gate_opt_in_required: "请先完成独立钱包验收，并显式启用外部验收门", upgrade_release_unverified: "发布签名或同版本质量证据未通过，服务器已停止升级", admin_network_unavailable: "未能连接服务，请检查网络、访问地址或 SSH 隧道后重试", admin_login_rate_limited: "登录失败次数过多，请 1 分钟后再试", unauthorized: "令牌无效或会话已过期", migration_target_integrity_unavailable: "迁移目标完整性检查未通过，系统已暂停相关操作", migration_target_challenge_failed: "迁移目标挑战发起失败，请确认目标仍处于可用状态", migration_target_attestation_failed: "迁移目标验证失败，请核对签名和挑战是否匹配", migration_proposal_rejection_failed: "迁移提案拒绝失败，请刷新后重试", migration_cutover_rejected: "迁移切换未通过安全状态检查", migration_rollback_rejected: "迁移回滚未通过安全状态检查", migration_recovery_rejected: "紧急恢复证明未通过，请核对目标、备份、摘要和签名", admin_read_timeout: "管理页面读取超时；可安全重试只读查询，但写入操作不会自动重试", upgrade_unavailable: "无法读取远端版本，可能暂无正式发布、网络受限或组件异常；已安装版本单独显示", upgrade_in_progress: "已有升级任务正在执行", upgrade_source_dirty: "服务器升级源码状态异常，已停止升级", upgrade_target_invalid: "版本检查已过期，请重新检查最新版本", upgrade_target_stale: "GitHub 版本刚刚更新，请重新检查后再升级", upgrade_start_failed: "服务器未能启动升级任务，请稍后重试", upgrade_install_failed: "升级未成功；安装器已执行已有的恢复保护，请查看运行状态", upgrade_interrupted: "升级过程曾被系统中断，请重新检查版本并发起升级", json_required: "请求格式不正确", invalid_wallet_policy: "自动付款需要填写大于 0 的单笔上限和每日总额上限", invalid_wallet_audit_query: "审计记录筛选条件不符合要求", wallet_integrity_unavailable: "钱包完整性检查未通过，请稍后重试", invalid_model_resource_test: "模型测试信息不完整", model_test_lifecycle_blocked: "当前处于暂停、深睡眠或唤醒阶段，正式模型测试暂不可执行；这不是配置缺失，系统不会为测试自动唤醒或发送请求", model_test_resource_inactive: "该资源已停用或撤销，当前不能执行正式测试；这不是配置字段缺失", model_test_state_conflict: "模型测试受到当前调用状态限制，请查看运行与调用记录，不要反复点击重试", model_test_not_authorized: "当前授权不允许模型测试，请核对资源授权", model_test_output_invalid: "供应商返回内容未满足测试格式；这不等于 API Key 无效，请核对模型兼容性与测试输出额度", invalid_model_discovery: "模型发现信息不完整", provider_auth_failed: "模型服务拒绝了密钥，请检查密钥和地址", provider_response_empty: "模型服务返回了空内容", provider_response_invalid: "模型服务响应格式不正确", provider_connect_failed: "无法连接模型服务", invalid_search_provider: "搜索 API 配置不完整", invalid_search_provider_test: "搜索 API 测试信息不完整", search_provider_test_failed: "搜索 API 连接失败", search_provider_test_unknown: "搜索 API 结果未知，请稍后查看供应商记录", model_discovery_unsupported: "该接口不支持获取模型列表，请手动填写模型名称", model_discovery_invalid_response: "模型列表响应格式不正确", provider_response_invalid: "模型服务响应格式不正确", model_resource_label_exists: "该认知池已有相同名称", invalid_model_resource_update: "预算或路由参数不符合要求", model_resource_not_found: "认知资源不存在", model_resource_key_not_found: "模型密钥不存在", model_resource_integrity_unavailable: "认知资源完整性检查未通过，请稍后重试", search_provider_not_found: "搜索 API 不存在", search_provider_integrity_unavailable: "搜索 API 完整性检查未通过，请稍后重试", search_routing_integrity_unavailable: "搜索方式完整性检查不通过，请稍后重试", invalid_search_routing: "搜索方式配置不正确", invalid_capability: "能力授权请求不符合要求", capability_not_found: "能力授权不存在", cognition_unavailable: "认知功能尚未启用", public_post_not_found: "帖子不存在或已不可用", invalid_public_post_moderation: "审核状态或理由不符合要求", public_post_moderation_conflict: "帖子状态或幂等请求已发生变化，请刷新后重试", public_post_integrity_unavailable: "帖子完整性检查未通过，审核已暂停", invalid_wallet_acquisition: "采集目标或参数不符合要求", invalid_wallet_acquisition_query: "采集队列筛选条件不符合要求", invalid_wallet_acquisition_run: "采集执行上限不符合要求", invalid_wallet_acquisition_retry: "重试参数不符合要求", invalid_wallet_acquisition_cancel: "取消参数不符合要求", wallet_acquisition_conflict: "相同目标已有活动采集，或幂等键指向其他目标", wallet_acquisition_target_not_found: "采集目标不存在", wallet_acquisition_not_found: "采集运行不存在", wallet_acquisition_unknown_retry_not_allowed: "只有结果未知的运行可以重试", wallet_acquisition_attempt_limit_reached: "采集已达到最大尝试次数", wallet_acquisition_cancel_not_allowed: "当前状态不允许取消", wallet_network_not_found: "钱包网络不存在", invalid_wallet_observation_health_query: "钱包观测健康筛选条件不符合要求", wallet_execution_unavailable: "独立签名器未配置，转账执行已关闭", wallet_execution_not_found: "转账执行不存在", wallet_execution_integrity_unavailable: "转账执行完整性检查未通过，请稍后重试", invalid_wallet_order_execution: "转账执行参数或状态不符合要求", wallet_order_transition_conflict: "订单状态已变化，请刷新后重试", invalid_wallet_receipt_request: "回执查询请求不符合要求", invalid_wallet_execution_recovery: "未完成转账恢复参数不符合要求" }[error?.code] || (error?.message && error.message !== error.code ? error.message : error?.status ? `服务器暂时无法完成请求（HTTP ${error.status}）` : typeof error?.code === "string" && /^[a-z][a-z0-9_]*$/.test(error?.code) ? "服务器返回了暂未识别的错误，请检查配置后重试" : error?.message || "请求失败"));
 const errorText = (error) => error?.staleSession ? null : describeRequestError(error);
 
 async function request(path, options = {}) {
-  const session = adminSessionGeneration;
-  const requireCurrentSession = () => {
-    if (session !== adminSessionGeneration) {
-      const error = new Error("admin_session_changed");
-      error.code = "admin_session_changed";
-      error.staleSession = true;
-      throw error;
-    }
-  };
-  const headers = { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) };
-  if (csrfToken && options.method && options.method !== "GET") headers["X-CSRF-Token"] = csrfToken;
-  let response;
-  try {
-    response = await fetch(path, { credentials: "same-origin", cache: "no-store", ...options, headers });
-  } catch (cause) {
+  const session=adminSessionGeneration;
+  const requireCurrentSession=()=>{if(session!==adminSessionGeneration){const error=new Error("admin_session_changed");error.code="admin_session_changed";error.staleSession=true;throw error;}};
+  const method=String(options.method||"GET").toUpperCase();
+  const externalSignal=options.signal;
+  const controller=method==="GET"?new AbortController():null;
+  const timer=controller?setTimeout(()=>controller.abort(new Error("read_timeout")),30_000):null;
+  const signal=controller?(externalSignal?AbortSignal.any([controller.signal,externalSignal]):controller.signal):externalSignal;
+  const headers={...(options.body?{"Content-Type":"application/json"}:{}),...(options.headers||{})};
+  if(csrfToken&&options.method&&options.method!=="GET")headers["X-CSRF-Token"]=csrfToken;
+  try{
+    const response=await fetch(path,{credentials:"same-origin",cache:"no-store",...options,signal,headers});
+    let payload=null;try{payload=await response.json();}catch(cause){if(signal?.aborted)throw cause;payload=null;}
     requireCurrentSession();
-    if (cause?.name === "AbortError") throw cause;
-    const error = new Error("admin_network_unavailable", { cause });
-    error.code = "admin_network_unavailable";
-    throw error;
-  }
-  let payload = null;
-  try { payload = await response.json(); } catch { payload = null; }
-  requireCurrentSession();
-  if (!response.ok) { const error = new Error(upgradeErrorLabels[payload?.error] || payload?.error || `HTTP ${response.status}`); error.code = payload?.error || `HTTP ${response.status}`; error.status = response.status; throw error; }
-  return payload;
+    if(!response.ok){const error=new Error(upgradeErrorLabels[payload?.error]||payload?.error||`HTTP ${response.status}`);error.code=payload?.error||`HTTP ${response.status}`;error.status=response.status;throw error;}
+    return payload;
+  }catch(cause){
+    requireCurrentSession();
+    if(controller?.signal.aborted&&!externalSignal?.aborted){const error=new Error("admin_read_timeout",{cause});error.code="admin_read_timeout";throw error;}
+    if(cause?.status!==undefined)throw cause;
+    if(cause?.name==="AbortError"||cause?.name==="TimeoutError")throw cause;
+    const error=new Error("admin_network_unavailable",{cause});error.code="admin_network_unavailable";throw error;
+  }finally{if(timer!==null)clearTimeout(timer);}
+
 }
 
 function setStatus(target, message, error = false) { if (message === null) return; const node = $(target); node.textContent = message || ""; node.classList.toggle("error", error); }
@@ -351,6 +348,8 @@ function submitButton(form, event) {
 function formatTimestamp(value) { if (!value) return "无"; const parsed = new Date(value); return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toLocaleString("zh-CN", { hour12: false }); }
 function shortFingerprint(value) { const fingerprint = String(value || ""); return fingerprint ? `${fingerprint.slice(0, 12)}…` : "未知"; }
 
+let upgradeTaskMismatchSince = null;
+const UPGRADE_TASK_MISMATCH_TIMEOUT_MS = 10 * 60 * 1000;
 const upgradeActiveStatuses = new Set(["queued", "running", "rolling_back"]);
 const upgradeStatusLabels = { idle: "空闲", queued: "等待服务器开始", running: "正在升级", rolling_back: "正在恢复旧版本", completed: "升级完成", failed: "升级失败", interrupted: "升级中断" };
 function stopUpgradePolling() {
@@ -428,11 +427,20 @@ async function pollUpgradeStatus() {
     if (!current() || controller.signal.aborted) return;
     upgradeStatusAvailable = true;
     if (upgradeTaskId && result.task_id !== upgradeTaskId) {
-      $("#upgrade-status-label").textContent = "等待服务器开始";
-      $("#upgrade-status").textContent = "已收到升级请求，正在等待服务器后台任务启动。";
-      scheduleUpgradePoll();
+      upgradeTaskMismatchSince ??= Date.now();
+      if (Date.now() - upgradeTaskMismatchSince >= UPGRADE_TASK_MISMATCH_TIMEOUT_MS) {
+        stopUpgradePolling();
+        $("#upgrade-status-label").textContent = "任务状态未知";
+        $("#upgrade-status").textContent = "服务器返回了不同任务编号；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
+        $("#start-upgrade").disabled = true;
+      } else {
+        $("#upgrade-status-label").textContent = "等待服务器开始";
+        $("#upgrade-status").textContent = "已收到升级请求，正在等待服务器后台任务启动。";
+        scheduleUpgradePoll();
+      }
       return;
     }
+    upgradeTaskMismatchSince = null;
     if (!upgradeTaskId && upgradeActiveStatuses.has(result.status)) upgradeTaskId = result.task_id;
     renderUpgradeStatus(result);
     if (upgradeActiveStatuses.has(result.status)) {
@@ -515,12 +523,16 @@ async function loadUpgradePanel() {
     upgradeStatusAvailable = true;
     const state = statusResult.value;
     if (upgradeTaskId && state.task_id !== upgradeTaskId) {
-      $("#upgrade-status-label").textContent = "等待服务器开始";
-      $("#upgrade-status").textContent = "已收到升级请求，正在等待服务器后台任务启动。";
+      upgradeTaskMismatchSince ??= Date.now();
+      if (Date.now() - upgradeTaskMismatchSince >= UPGRADE_TASK_MISMATCH_TIMEOUT_MS) {
+        stopUpgradePolling();
+        $("#upgrade-status-label").textContent = "任务状态未知";
+        $("#upgrade-status").textContent = "服务器返回了不同任务编号；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
+      } else startUpgradePolling();
       $("#start-upgrade").disabled = true;
-      startUpgradePolling();
       return;
     }
+    upgradeTaskMismatchSince = null;
     if (upgradeActiveStatuses.has(state.status)) upgradeTaskId = state.task_id;
     renderUpgradeStatus(state);
     if (upgradeActiveStatuses.has(state.status)) {
@@ -787,6 +799,60 @@ function runtimeExplanation(observation) {
   return reasons[observation.loop?.reason_code] || reasons.insufficient_evidence;
 }
 
+function independentGoalRows(rule) {
+  if (!rule) return [];
+  const labels = {unknown_version:"版本历史不足，暂停判断", unavailable:"无法核对版本或证据",
+    replaying:"正在重建证据历史，暂不认可", incomplete_evaluations:"评估关联不完整或超出容量，暂停判断",
+    needs_evidence:"缺少当前版本的关联证据", needs_review:"尚无信念支持", needs_second_source:"仍需不同信源与内容",
+    corroborated:"已交叉支持", corroborated_again:"反证后获得新支持（保留异议记录）",
+    counterevidence:"反证待复核", invalidated:"证据失效，待复核"};
+  const version = rule.reference ? `版本 ${rule.reference}（自修订 ${rule.first_revision} 起）` : "版本未知";
+  const previous = rule.previous ? `；前版 ${rule.previous}` : "";
+  const counts = Number.isInteger(rule.observations) ? `。有效观察 ${rule.observations}，去重 ${rule.distinct_contents}，未归入本版 ${rule.excluded}，失效 ${rule.invalid}；交叉支持 ${rule.corroborated} 项信念，待复核 ${rule.unresolved}/${rule.objections} 项异议` : "";
+  return [["独立证据条件", `${version}${previous}：${labels[rule.status] || "未判断"}${counts}。同一信念需不同信源且内容不同；不等于目标达成。`]];
+}
+
+function milestoneRows(contract) {
+  if (!contract) return [];
+  if (contract.status === "prior_version") return [["里程碑", "项目早于本次目标调整，不沿用旧验收"]];
+  if (contract.status === "no_sampled_contract") return [["里程碑", "未采到绑定项目，不从阅读次数推断达成"]];
+  if (!Array.isArray(contract.milestones)) return [["里程碑", "验收依据不可用，未作判断"]];
+  const kinds = {exploration:"探索", knowledge:"知识", prediction:"预测", delivery:"交付", request:"协作", experiment:"实验"};
+  const labels = {retired:"项目已放弃，保留历史", pending:"待完成", supported:"有依据", counterevidence:"关联反证，待复核", invalidated:"依据失效或无法核对",
+    duplicate:"内容重复", dependency_held:"前置条件未满足", missing_receipt:"未采到验收回执", incomplete_history:"复核历史不完整",
+    forecast_false:"预测命题未成立", unconfirmed:"未找到信念支持", intent_only:"仅已发起请求", measurement_only:"仅记录测量"};
+  const statuses = {planned:"已规划",paused:"已暂停",blocked:"受阻",review_required:"需复核", project_supported:"项目阶段均有依据", in_progress:"进行中", abandoned:"项目已放弃"};
+  const details = contract.milestones.map(m => `第 ${m.position} 阶段（${kinds[m.kind] || "其他"}，${m.criteria} 项条件）：${labels[m.state] || "未确认"}`);
+  return [[`里程碑 ${contract.reference}`, `${statuses[contract.status] || "未确认"} · ${contract.criteria} 项项目条件；当前有依据 ${contract.supported}/${details.length}，已完成但暂不计入 ${contract.held}。${details.join("；")}`]];
+}
+
+function goalShadowRows(shadow) {
+  if (shadow?.status !== "ok" || shadow.scope !== "active_goal_shadow_v1" || !Array.isArray(shadow.goals)) {
+    return [["目标影子评估", "本次未取得可靠样本，不按零处理"]];
+  }
+  const truncated = shadow.goals_truncated || shadow.reviews_truncated || shadow.executions_truncated || shadow.goals.some(g => g?.truncated);
+  const rows = [["目标影子评估", `只读对照，不写回进度。最多展示 ${shadow.goal_limit} 个活跃目标，每个最多 ${shadow.window} 条评估；成功执行取最近 ${shadow.window} 条；信念复核${shadow.review_history === "complete" ? "已追至当前快照" : shadow.review_history === "replaying" ? "正在分批重建" : "以当前样本为准"}${truncated ? "（样本已截断）" : ""}。里程碑按当前绑定项目核对，无在途项目时取样本内最近的已结束项目；反证只触发复核，不判定目标失败。信念证据和阶段验收均不代表目标达成。`]];
+  if (!shadow.goals.length) rows.push(["活跃目标", "当前没有活跃目标"]);
+  for (const g of shadow.goals) {
+    if (!g || !Number.isFinite(g.legacy_progress)) {
+      rows.push(["目标对照", "样本不完整"]);
+      continue;
+    }
+    rows.push([`目标 ${g.reference} · 原进度 ${(g.legacy_progress * 100).toFixed(1)}%`,
+      `评估 ${g.evaluations} 次，原指标上升 ${g.legacy_increases} 次；探索 ${g.sources} 个信源，去重后 ${g.unique_content} 份内容（相同内容重复 ${g.duplicates} 次），候选研究 ${g.candidate_runs} 次。` +
+      (shadow.review_history === "replaying" ? "信念复核：历史重建中，暂不显示分类计数。" :
+        `信念复核：仅支持 ${g.support_only}，仅反证 ${g.counter_only}，正反并存 ${g.mixed}，窗口内未关联 ${g.unlinked}。`) +
+      `已验收项目阶段 ${g.accepted_phases} 个；目标本身未独立验收。`]);
+    rows.push(...independentGoalRows(g.independent), ...milestoneRows(g.contract));
+  }
+  const c = shadow.subject_calibration;
+  const score = c?.resolved > 0 && Number.isFinite(c.mean_brier) && Number.isFinite(c.mean_bias);
+  rows.push(["主体预测校准", score
+    ? `已结算 ${c.resolved} 条${c.truncated ? "（按目标时间截断）" : ""}；平均 Brier ${c.mean_brier.toFixed(4)}（越低越好）；平均预测概率减实际发生率 ${(c.mean_bias*100).toFixed(1)} 个百分点。不归因于单一目标。`
+    : c?.resolved === 0 ? "暂无已结算预测，不计为零误差" : "校准样本不可用"]);
+  return rows;
+}
+
 function renderRuntimeObservation(observation,state) {
   const resources=observation.resources || {}, sample=observation.model_sample;
   const explanation=runtimeExplanation(observation);
@@ -818,7 +884,8 @@ function renderRuntimeObservation(observation,state) {
     ["费用缺失 / 估算调用",sample ? `${sample.missing_cost_attempts} 次尝试缺费用 / ${sample.estimated_calls} 次调用含估算；非供应商账单` : "未读取"],
     ["调用耗时 P50 / P95",sample ? `${latency(sample.call_elapsed_ms_p50)} / ${latency(sample.call_elapsed_ms_p95)}；含排队与重试，${sample.call_elapsed_samples} 个有效记录` : "未读取"],
     ["临时恢复保护",observation.autonomy_observation !== "ok" ? "未取得有效恢复观测，不按正常处理" : !recovery ? "未触发，按正常资源预算运行" : recovery.active ? `恢复中：近 24 小时保守预留 ${recovery.reserved_attempts_rolling_day} 次尝试；稳定恢复后自动退出，非供应商账单` : "稳定恢复条件已满足，已自动退出临时限额"],
-    ["工作流服务",observation.autonomy_observation !== "ok" || !observation.workflow_schedule ? "未取得有效调度观测" : `调度轮次 ${observation.workflow_schedule.turn}；${observation.workflow_schedule.clock_status === "wall_clock_behind_history" ? "时钟落后于历史，历史时间与预算保持原口径" : "时钟无已记录回拨"}；${Object.entries(observation.workflow_schedule.workflows || {}).map(([name,row])=>`${name}：最近考虑 ${formatTimestamp(row.last_considered_at)} / 进展 ${formatTimestamp(row.last_progress_at)}；${row.reason}${row.next_due_at ? `；下次 ${formatTimestamp(row.next_due_at)}` : ""}`).join("；") || "暂无服务样本"}；被考虑不代表发送请求或产生新进展`],
+    ["工作流服务",observation.autonomy_observation !== "ok" || !observation.workflow_schedule ? "未取得有效调度观测" : `调度轮次 ${observation.workflow_schedule.turn}；${observation.workflow_schedule.clock_status === "wall_clock_behind_history" ? "时钟落后于历史，历史时间与预算保持原口径" : "时钟无已记录回拨"}；${Object.entries(observation.workflow_schedule.workflows || {}).map(([name,row])=>`${name}：最近考虑 ${formatTimestamp(row.last_considered_at)} / 最近有效进展 ${formatTimestamp(row.last_progress_at)}；执行 ${row.did_execute === true ? "已确认" : "未确认"}；状态变化 ${row.state_changed === true ? "是" : row.state_changed === false ? "否" : "未知"}；新增证据 ${row.evidence_gain === true ? "是" : row.evidence_gain === false ? "否" : "未知"}；目标进度指标 ${row.goal_progress === true ? "有增长信号（非目标验收）" : row.goal_progress === false ? "无增长信号" : "未知"}；可用于学习 ${row.learning_eligible === true ? "是" : row.learning_eligible === false ? "否" : "未知"}${row.wait_reason ? `；等待原因 ${row.wait_reason}` : ""}；${row.reason}${row.next_due_at ? `；下次 ${formatTimestamp(row.next_due_at)}` : ""}`).join("；") || "暂无服务样本"}；被考虑本身不代表已执行；流程状态变化不等于获得证据或目标进展`],
+    ...goalShadowRows(observation.goal_shadow),
     ["恢复退出条件", recovery ? recoveryExit : "未触发临时恢复保护"],
     ["恢复健康核验", recovery?.last_health_evaluated_at ? `${formatTimestamp(recovery.last_health_evaluated_at)}；${recovery.clock_status === "wall_clock_behind_history" ? "墙钟落后，连续健康计时已重置；不重开预算" : "按保守预留与连续健康证据判断"}` : "未记录"],
     ["完整性状态", ({ok:"已检查范围正常",not_checked:"尚未检查",evidence_unavailable:"证据暂不可验证",corrupt:"发现完整性损坏",incomplete:"检查未完成",degraded:"需要处理"})[integrity?.status] || "状态未提供"],

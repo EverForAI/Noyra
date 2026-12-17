@@ -39,6 +39,7 @@ from ._integrity import (
 )
 from .attention import attention_batch
 from .decision_evidence import DecisionValidationError, rejection_receipt
+from .result_kinds import committed_result
 from .settings import CognitionSettings
 from .thought_context import escape_context_data, fit_context
 from .thought_rounds import ThoughtRounds
@@ -348,7 +349,7 @@ class IntrinsicThought:
         # Recovery consumes only the existing verified response, including when
         # today's new-request budget is exhausted. The real episode and agenda
         # mutation are still atomic; no failure is represented as a fake thought.
-        return f"intrinsic_thought_{record.disposition}"
+        return committed_result(f"intrinsic_thought_{record.disposition}", record.model_call_id)
 
     def inspect_agenda(
         self, agenda_id: str, *, allow_new_calls: bool | None = None

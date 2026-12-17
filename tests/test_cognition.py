@@ -35,6 +35,10 @@ from noyra.world import SafeWebReader
 from noyra.world.types import ObservationRecord
 
 
+class SimulatedProcessExit(BaseException):
+    """Fault injection that bypasses normal exception-recovery handlers."""
+
+
 class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self: Self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -348,6 +352,85 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(queries), 1)
         self.assertEqual(len(queries[0]), MAX_RECALL_QUERY_CHARS)
+
+    def test_world_prompt_has_a_combined_size_bound_with_many_memory_blocks(self: Self) -> None:
+        from types import SimpleNamespace
+
+        cycle = self.cycle(FakeProvider([]))
+        cycle.bootstrap()
+        source = cycle.sources.active(self.subject_id)[0]
+        text = "Evidence body " + ("ç" * cycle.settings.max_observation_chars)
+        observation = ObservationRecord(
+            "observation-large-context",
+            self.subject_id,
+            source.source_id,
+            "event-large-context",
+            source.url,
+            "bounded context fixture",
+            text,
+            content_hash(text),
+            "text/html",
+            (),
+            self.clock_value,
+            "new",
+        )
+        blocks = [
+            SimpleNamespace(
+                block_id=f"block-{i}",
+                block_type="semantic",
+                label=f"block {i}",
+                content="memory " + "x" * 2000,
+                version=1,
+            )
+            for i in range(100)
+        ]
+        with patch.object(cycle.memory_blocks, "active", return_value=blocks):
+            _, message = cycle._messages(source, observation)
+        context_text = message.content.split("CONTEXT_JSON\n", 1)[1].split(
+            "\nBEGIN_UNTRUSTED_WORLD_DATA", 1
+        )[0]
+        context = json.loads(context_text)
+        data = json.loads(
+            message.content.split("BEGIN_UNTRUSTED_WORLD_DATA\n", 1)[1].split(
+                "\nEND_UNTRUSTED_WORLD_DATA", 1
+            )[0]
+        )
+        self.assertLessEqual(
+            len(context_text) + len(json.dumps(data, ensure_ascii=False, separators=(",", ":"))),
+            cycle.settings.max_observation_chars
+            + min(16_000, max(2_000, cycle.settings.max_observation_chars // 3))
+            + 128,
+        )
+        self.assertLessEqual(len(context["stateful_memory_blocks"]), 8)
+        self.assertEqual(context["observation"]["observation_id"], observation.observation_id)
+
+    def test_structured_world_feed_at_body_limit_keeps_context_allowance(self: Self) -> None:
+        cycle = self.cycle(FakeProvider([]))
+        cycle.bootstrap()
+        source = cycle.sources.active(self.subject_id)[0]
+        content = (
+            '{"feed_fingerprint_version":1,"data":"'
+            + ("x" * cycle.settings.max_observation_chars)
+            + '"}'
+        )
+        content = content[: cycle.settings.max_observation_chars]
+        observation = ObservationRecord(
+            "observation-structured-max",
+            self.subject_id,
+            source.source_id,
+            "event-structured-max",
+            source.url,
+            "bounded feed",
+            content,
+            content_hash(content),
+            "application/json",
+            (),
+            self.clock_value,
+            "new",
+        )
+        messages = cycle._messages(source, observation)
+        self.assertEqual(len(messages), 2)
+        self.assertIn("x" * 512, messages[1].content)
 
     async def test_world_cognition_commits_causal_state_and_skips_unchanged_content(
         self: Self,
@@ -812,6 +895,27 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stranger", second_data_message.content)
         self.assertIn("founder", second_data_message.content)
 
+    async def test_budget_denials_do_not_reject_observation_after_restart(self: Self) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(100, 10))]
+        )
+        cycle = self.cycle(provider, limits=BudgetLimits(0, 0, 0, 0))
+        self.assertEqual(await cycle.run_once(), "model_budget_exhausted")
+        pending = cycle._pending_observation()
+        assert pending is not None
+        source = cycle.sources.get(pending.source_id, subject_id=self.subject_id)
+        for _ in range(cycle.settings.max_model_calls_per_observation + 1):
+            self.assertEqual(await cycle._proposal_for(source, pending), "model_budget_exhausted")
+        self.assertFalse(provider.requests)
+        self.assertIsNotNone(cycle._pending_observation())
+        with self.kernel.database.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0], 1)
+        reopened = self.cycle(provider)
+        with patch("noyra.cognition.cycle.utc_now", return_value="2090-01-02T00:00:00Z"):
+            self.assertNotIsInstance(await reopened._proposal_for(source, pending), str)
+            self.assertNotIsInstance(await reopened._proposal_for(source, pending), str)
+        self.assertEqual(len(provider.requests), 1)
+
     async def test_budget_exhaustion_sets_hard_fatigue_without_committing_model_state(
         self: Self,
     ) -> None:
@@ -832,6 +936,350 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
                 ).fetchone()[0],
                 "new",
             )
+
+    def world_commit_counts(self: Self) -> dict[str, int]:
+        with self.kernel.database.connection() as connection:
+            return {
+                "appraisals": int(
+                    connection.execute("SELECT COUNT(*) FROM appraisals").fetchone()[0]
+                ),
+                "claims": int(
+                    connection.execute("SELECT COUNT(*) FROM world_claims").fetchone()[0]
+                ),
+                "predictions": int(
+                    connection.execute("SELECT COUNT(*) FROM predictions").fetchone()[0]
+                ),
+                "goals": int(connection.execute("SELECT COUNT(*) FROM goals").fetchone()[0]),
+                "genesis_cycles": int(
+                    connection.execute("SELECT COUNT(*) FROM genesis_cycles").fetchone()[0]
+                ),
+                "committed_events": int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM events WHERE event_type='cognition_committed'"
+                    ).fetchone()[0]
+                ),
+                "success_fatigue": int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM fatigue_transitions "
+                        "WHERE subject_id=? AND reason LIKE "
+                        "'completed world cognition for observation %'",
+                        (self.subject_id,),
+                    ).fetchone()[0]
+                ),
+                "analyzed_observations": int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM observations "
+                        "WHERE subject_id=? AND status='analyzed'",
+                        (self.subject_id,),
+                    ).fetchone()[0]
+                ),
+                "succeeded_calls": int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM model_calls WHERE subject_id=? "
+                        "AND purpose LIKE 'world_cognition:%' AND status='succeeded'",
+                        (self.subject_id,),
+                    ).fetchone()[0]
+                ),
+            }
+
+    async def test_world_commit_replays_partial_entity_write_after_clock_advance(
+        self: Self,
+    ) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+        original_create = cycle.claims.create
+
+        def crash_after_claim(*args: Any, **kwargs: Any) -> Any:
+            original_create(*args, **kwargs)
+            raise SimulatedProcessExit()
+
+        with (
+            patch.object(cycle.claims, "create", crash_after_claim),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+
+        partial = self.world_commit_counts()
+        self.assertEqual(partial["appraisals"], 1)
+        self.assertEqual(partial["claims"], 1)
+        self.assertEqual(partial["predictions"], 0)
+        self.assertEqual(partial["analyzed_observations"], 0)
+        self.assertEqual(len(provider.requests), 1)
+
+        self.clock_value = (datetime.fromisoformat(self.clock_value) + timedelta(days=3)).isoformat(
+            timespec="milliseconds"
+        )
+        restarted = self.cycle(provider)
+        self.assertEqual(await restarted.run_once(), "genesis_cycle_committed")
+        counts = self.world_commit_counts()
+        self.assertEqual(
+            counts,
+            {
+                "appraisals": 1,
+                "claims": 1,
+                "predictions": 1,
+                "goals": 1,
+                "genesis_cycles": 1,
+                "committed_events": 1,
+                "success_fatigue": 1,
+                "analyzed_observations": 1,
+                "succeeded_calls": 1,
+            },
+        )
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_world_commit_recovers_after_goal_seeding_transition_before_cycle_receipt(
+        self: Self,
+    ) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+        original_transition = cycle.genesis.transition
+
+        def crash_after_goal_seeding(*args: Any, **kwargs: Any) -> Any:
+            result = original_transition(*args, **kwargs)
+            if len(args) > 1 and args[1] == "goal_seeding":
+                raise SimulatedProcessExit()
+            return result
+
+        with (
+            patch.object(cycle.genesis, "transition", crash_after_goal_seeding),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        partial = self.world_commit_counts()
+        self.assertEqual(partial["appraisals"], 1)
+        self.assertEqual(partial["claims"], 1)
+        self.assertEqual(partial["predictions"], 1)
+        self.assertEqual(partial["committed_events"], 0)
+        self.assertEqual(partial["success_fatigue"], 0)
+        self.assertEqual(partial["genesis_cycles"], 0)
+        self.assertEqual(partial["analyzed_observations"], 0)
+
+        restarted = self.cycle(provider)
+        self.assertEqual(await restarted.run_once(), "genesis_cycle_committed")
+        counts = self.world_commit_counts()
+        self.assertEqual(counts["appraisals"], 1)
+        self.assertEqual(counts["claims"], 1)
+        self.assertEqual(counts["predictions"], 1)
+        self.assertEqual(counts["committed_events"], 1)
+        self.assertEqual(counts["success_fatigue"], 1)
+        self.assertEqual(counts["genesis_cycles"], 1)
+        self.assertEqual(counts["analyzed_observations"], 1)
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_world_commit_recovers_after_event_persisted_before_remaining_steps(
+        self: Self,
+    ) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+        original_record = cycle._record_commit_event
+
+        def crash_after_event(payload: dict[str, Any]) -> None:
+            original_record(payload)
+            raise SimulatedProcessExit()
+
+        with (
+            patch.object(cycle, "_record_commit_event", crash_after_event),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        self.assertEqual(self.world_commit_counts()["committed_events"], 1)
+        self.assertEqual(self.world_commit_counts()["success_fatigue"], 0)
+        self.assertEqual(self.world_commit_counts()["analyzed_observations"], 0)
+
+        restarted = self.cycle(provider)
+        self.assertEqual(await restarted.run_once(), "genesis_cycle_committed")
+        counts = self.world_commit_counts()
+        self.assertEqual(counts["committed_events"], 1)
+        self.assertEqual(counts["success_fatigue"], 1)
+        self.assertEqual(counts["genesis_cycles"], 1)
+        self.assertEqual(counts["analyzed_observations"], 1)
+        self.assertEqual(counts["succeeded_calls"], 1)
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_world_commit_fatigue_retry_is_idempotent_after_process_exit(
+        self: Self,
+    ) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+        original_record = cycle._record_success_fatigue
+
+        def crash_after_fatigue(*args: Any, **kwargs: Any) -> None:
+            original_record(*args, **kwargs)
+            raise SimulatedProcessExit()
+
+        with (
+            patch.object(cycle, "_record_success_fatigue", crash_after_fatigue),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        self.assertEqual(self.world_commit_counts()["success_fatigue"], 1)
+        self.assertEqual(self.world_commit_counts()["analyzed_observations"], 0)
+
+        attempt_day: str
+        with self.kernel.database.connection() as connection:
+            attempt_day = str(
+                connection.execute(
+                    "SELECT budget_day FROM model_attempts WHERE status='succeeded'"
+                ).fetchone()[0]
+            )
+        self.clock_value = (datetime.fromisoformat(self.clock_value) + timedelta(days=3)).isoformat(
+            timespec="milliseconds"
+        )
+        restarted = self.cycle(provider)
+        original_budget_status = restarted.gateway.ledger.budget_status
+        observed_budget_days: list[str | None] = []
+
+        def track_budget_day(*args: Any, **kwargs: Any) -> Any:
+            observed_budget_days.append(kwargs.get("budget_day"))
+            return original_budget_status(*args, **kwargs)
+
+        with patch.object(restarted.gateway.ledger, "budget_status", track_budget_day):
+            self.assertEqual(await restarted.run_once(), "genesis_cycle_committed")
+        self.assertEqual(observed_budget_days, [attempt_day])
+        counts = self.world_commit_counts()
+        self.assertEqual(counts["success_fatigue"], 1)
+        self.assertEqual(counts["committed_events"], 1)
+        self.assertEqual(counts["genesis_cycles"], 1)
+        self.assertEqual(counts["analyzed_observations"], 1)
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_validation_drift_does_not_reject_partially_committed_world_cognition(
+        self: Self,
+    ) -> None:
+        from noyra.cognition.types import CognitionValidationError
+
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+
+        def crash_before_commit_receipts(_: dict[str, Any]) -> None:
+            raise SimulatedProcessExit()
+
+        with (
+            patch.object(cycle, "_record_commit_event", crash_before_commit_receipts),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        self.assertEqual(self.world_commit_counts()["appraisals"], 1)
+        self.assertEqual(self.world_commit_counts()["analyzed_observations"], 0)
+
+        restarted = self.cycle(provider)
+        with patch.object(
+            restarted.supervisor,
+            "validate",
+            side_effect=CognitionValidationError("simulated post-restart policy drift"),
+        ):
+            self.assertEqual(await restarted.run_once(), "world_cognition_waiting_reconciliation")
+        with self.kernel.database.connection() as connection:
+            observation_status = connection.execute(
+                "SELECT status FROM observations WHERE subject_id = ?",
+                (self.subject_id,),
+            ).fetchone()[0]
+            rejected_events = connection.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type='cognition_rejected'"
+            ).fetchone()[0]
+        self.assertEqual(observation_status, "new")
+        self.assertEqual(rejected_events, 0)
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_world_commit_conflict_remains_pending_for_reconciliation(self: Self) -> None:
+        from noyra.mind.errors import MindStateConflictError
+
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+        with patch.object(
+            cycle,
+            "_commit_proposal",
+            side_effect=MindStateConflictError("persisted partial cognition differs"),
+        ):
+            self.assertEqual(await cycle.run_once(), "world_cognition_waiting_reconciliation")
+
+        with self.kernel.database.connection() as connection:
+            observation_status = connection.execute(
+                "SELECT status FROM observations WHERE subject_id = ?",
+                (self.subject_id,),
+            ).fetchone()[0]
+            rejected_events = connection.execute(
+                "SELECT COUNT(*) FROM events WHERE event_type='cognition_rejected'"
+            ).fetchone()[0]
+        self.assertEqual(observation_status, "new")
+        self.assertEqual(rejected_events, 0)
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_world_commit_recovers_after_genesis_receipt_before_observation_mark(
+        self: Self,
+    ) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+        original_record = cycle.genesis.record_cycle
+
+        def crash_after_cycle(*args: Any, **kwargs: Any) -> Any:
+            original_record(*args, **kwargs)
+            raise SimulatedProcessExit()
+
+        with (
+            patch.object(cycle.genesis, "record_cycle", crash_after_cycle),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        partial = self.world_commit_counts()
+        self.assertEqual(partial["genesis_cycles"], 1)
+        self.assertEqual(partial["committed_events"], 1)
+        self.assertEqual(partial["success_fatigue"], 1)
+        self.assertEqual(partial["analyzed_observations"], 0)
+
+        restarted = self.cycle(provider)
+        self.assertEqual(await restarted.run_once(), "genesis_cycle_committed")
+        counts = self.world_commit_counts()
+        self.assertEqual(counts["genesis_cycles"], 1)
+        self.assertEqual(counts["committed_events"], 1)
+        self.assertEqual(counts["success_fatigue"], 1)
+        self.assertEqual(counts["analyzed_observations"], 1)
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_world_commit_recovers_after_observation_mark_before_genesis_finalize(
+        self: Self,
+    ) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+        original_mark = cycle.observations.mark
+
+        def crash_after_mark(*args: Any, **kwargs: Any) -> Any:
+            original_mark(*args, **kwargs)
+            raise SimulatedProcessExit()
+
+        with (
+            patch.object(cycle.observations, "mark", crash_after_mark),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        before_restart = self.world_commit_counts()
+        self.assertEqual(before_restart["genesis_cycles"], 1)
+        self.assertEqual(before_restart["committed_events"], 1)
+        self.assertEqual(before_restart["success_fatigue"], 1)
+        self.assertEqual(before_restart["analyzed_observations"], 1)
+
+        restarted = self.cycle(provider)
+        self.assertEqual(await restarted.run_once(), "genesis_cycle_committed")
+        after_restart = self.world_commit_counts()
+        self.assertEqual(after_restart, before_restart)
+        self.assertEqual(len(provider.requests), 1)
 
     async def test_genesis_cycles_request_sleep_and_complete_with_same_identity(self: Self) -> None:
         provider = FakeProvider(

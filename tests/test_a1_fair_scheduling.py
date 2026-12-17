@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
@@ -13,7 +14,7 @@ from noyra.core.admission import OperationInvalidated, bind_lease
 from noyra.core.errors import IntegrityError
 from noyra.core.fair_scheduling import WORKFLOWS, FairScheduler, ScheduleState, WorkflowOutcome
 from noyra.core.scheduling_clock import CooldownClock
-from noyra.core.types import content_hash
+from noyra.core.types import canonical_json, content_hash
 from noyra.model import BudgetLimits, ModelLedger
 from noyra.model.errors import BudgetExhaustedError
 
@@ -79,6 +80,133 @@ async def test_wait_replay_and_budget_results_yield_without_claiming_activity(
     state = scheduler.state.read()
     assert not any(r["did_execute"] or r["made_progress"] for r in state["workflows"].values())
     assert state["workflows"]["motivation"]["next_due_at"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["world_fetch_failed", "world_observation_too_large"])
+async def test_world_failure_consumes_one_attempt_but_backs_off_without_progress(
+    database: Database, reason: str
+) -> None:
+    now = datetime(2026, 8, 15, tzinfo=UTC)
+    scheduler = FairScheduler(database, "one", clock=now.isoformat, monotonic_clock=lambda: 0.0)
+    visited: list[str] = []
+
+    async def dispatch(name: str) -> str | None:
+        visited.append(name)
+        return reason if name == "world_acquisition" else None
+
+    assert await scheduler.run(dispatch, active=lambda: True) == reason
+    assert visited[-1] == "world_acquisition"
+    record = scheduler.state.read()["workflows"]["world_acquisition"]
+    assert record["did_execute"]
+    assert not record["state_changed"] and not record["made_progress"]
+    assert not record["evidence_gain"] and not record["goal_progress"]
+    assert not record["learning_eligible"] and record["last_progress_at"] is None
+    assert record["next_due_at"] == (now + timedelta(seconds=60)).isoformat()
+    visited.clear()
+    await scheduler.run(dispatch, active=lambda: True)
+    assert visited[0] == "world_cognition" and "world_acquisition" not in visited
+
+
+@pytest.mark.asyncio
+async def test_project_wait_rotates_target_without_deferring_whole_lane(database: Database) -> None:
+    scheduler = FairScheduler(database, "one", monotonic_clock=lambda: 0.0)
+    targets: list[str] = []
+
+    async def dispatch(name: str) -> WorkflowOutcome | None:
+        if name != "project_review":
+            return None
+        target = scheduler.next_target(name, ["a", "b"])
+        assert target is not None
+        targets.append(target)
+        return replace(WorkflowOutcome.legacy("help_delivery_unknown"), target_id=target)
+
+    for _ in range(2):
+        await scheduler.run(dispatch, active=lambda: True)
+        record = scheduler.state.read()["workflows"]["project_review"]
+        assert record["wait_reason"] == "help_delivery_unknown" and record["next_due_at"] is None
+        assert not record["did_execute"] and not record["made_progress"]
+    assert targets == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_evaluation_persists_process_and_evidence_semantics(
+    database: Database,
+) -> None:
+    scheduler = FairScheduler(database, "one")
+
+    async def dispatch(name: str) -> str | None:
+        return "outcome_failure" if name == WORKFLOWS[0] else None
+
+    assert await scheduler.run(dispatch, active=lambda: True) == "outcome_failure"
+    state = scheduler.state.read()
+    result = state["workflows"][WORKFLOWS[0]]
+    assert result["did_execute"]
+    assert result["state_changed"]
+    assert result["made_progress"]
+    assert not result["evidence_gain"]
+    assert not result["goal_progress"]
+    assert result["learning_eligible"]
+    assert result["wait_reason"] is None
+    assert result["last_progress_at"] is None
+    assert state["cursor"] == 1
+
+
+@pytest.mark.asyncio
+async def test_workflow_only_progress_preserves_last_evidence_timestamp(database: Database) -> None:
+    now = datetime(2026, 8, 15, tzinfo=UTC)
+    scheduler = FairScheduler(
+        database, "one", clock=lambda: now.isoformat(), monotonic_clock=lambda: 0.0
+    )
+    outcome = WorkflowOutcome.legacy("world_observation_recorded")
+
+    async def dispatch(name: str) -> WorkflowOutcome | None:
+        return outcome if name == "world_acquisition" else None
+
+    first = now.isoformat()
+    for result in (outcome, WorkflowOutcome("legacy_step", made_progress=True)):
+        outcome = result
+        assert await scheduler.run(dispatch, active=lambda: True) == outcome.reason
+        record = scheduler.state.read()["workflows"]["world_acquisition"]
+        assert record["last_finished_at"] == now.isoformat()
+        assert record["last_progress_at"] == first
+        now += timedelta(minutes=1)
+
+
+@pytest.mark.asyncio
+async def test_schedule_state_reads_legacy_records_without_new_semantic_fields(
+    database: Database,
+) -> None:
+    scheduler = FairScheduler(database, "one")
+
+    async def dispatch(name: str) -> str | None:
+        return "outcome_no_change" if name == WORKFLOWS[0] else None
+
+    await scheduler.run(dispatch, active=lambda: True)
+    with database.transaction() as connection:
+        row = connection.execute(
+            "SELECT state_json FROM autonomy_schedule_state WHERE subject_id='one'"
+        ).fetchone()
+        from noyra.core.types import strict_json_loads
+
+        state = strict_json_loads(row["state_json"])
+        for record in state["workflows"].values():
+            for field in (
+                "state_changed",
+                "evidence_gain",
+                "goal_progress",
+                "wait_reason",
+                "learning_eligible",
+            ):
+                record.pop(field, None)
+        state_json = canonical_json(state)
+        connection.execute(
+            "UPDATE autonomy_schedule_state SET state_json=?,state_hash=? WHERE subject_id='one'",
+            (state_json, content_hash(state)),
+        )
+
+    loaded = scheduler.state.read()
+    assert "state_changed" not in loaded["workflows"][WORKFLOWS[0]]
 
 
 @pytest.mark.asyncio

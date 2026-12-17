@@ -85,6 +85,50 @@ class ControlledSelfModificationTestCase(unittest.TestCase):
                 ),
             )
 
+    def test_deadline_without_samples_reverts_once(self: Self) -> None:
+        proposal = self.manager.propose(
+            "thought_interval_seconds",
+            1500.0,
+            reason="shorter observation",
+            evidence_ids=(self.event.event_id,),
+        )
+        self.manager.apply(proposal.proposal_id)
+        self.assertIsNone(self.manager.run_due())
+        self.now = "2026-08-14T01:00:01.000+00:00"
+        self.assertEqual(self.manager.run_due(), "self_modification_rolled_back")
+        self.assertEqual(self.manager.effective(proposal.setting_key), proposal.old_value)
+        self.assertIsNone(self.manager.run_due())
+        self.assertEqual(self.manager.verify_integrity()["self_modification_revisions"], 2)
+        with self.kernel.database.connection() as db:
+            reason = db.execute(
+                "SELECT reason FROM self_modification_revisions WHERE action='rollback'"
+            ).fetchone()[0]
+        self.assertIn("no_evidence", reason)
+
+    def test_deadline_cannot_overwrite_a_newer_revision(self: Self) -> None:
+        proposal = self.manager.propose(
+            "thought_interval_seconds",
+            1500.0,
+            reason="shorter observation",
+            evidence_ids=(self.event.event_id,),
+        )
+        self.manager.apply(proposal.proposal_id)
+        self.now = "2026-08-14T01:00:01.000+00:00"
+        with self.kernel.database.transaction() as db:
+            db.execute(
+                "UPDATE self_modification_settings SET revision=2,state_hash=? WHERE proposal_id=?",
+                (
+                    content_hash(
+                        {"setting_key": proposal.setting_key, "value": 1500.0, "revision": 2}
+                    ),
+                    proposal.proposal_id,
+                ),
+            )
+        with self.assertRaises(IntegrityError):
+            self.manager.run_due()
+        self.assertEqual(self.manager.effective(proposal.setting_key), 1500.0)
+        self.assertEqual(self.manager.get(proposal.proposal_id).status, "applied")
+
     def test_safe_proposal_applies_and_rolls_back_after_harm(self: Self) -> None:
         proposal = self.manager.propose(
             "thought_interval_seconds",
@@ -141,15 +185,20 @@ class ControlledSelfModificationTestCase(unittest.TestCase):
             },
         )
 
-        with self.kernel.database.transaction() as connection:
-            connection.execute(
-                """INSERT INTO cognitive_strategy_profiles(
-                    profile_id, subject_id, strategy, attempts, productive, stagnant, failed,
-                    confidence, last_outcome, state_hash, current_revision, created_at, updated_at
-                ) VALUES ('think-profile', ?, 'think', 5, 1, 4, 0, 0.2, 'stagnant',
-                    'test-hash', 1, ?, ?)""",
-                (self.kernel.subject_id, self.now, self.now),
+        from noyra.cognition import MetacognitiveControl
+        from noyra.cognition.metacognition import _Candidate
+
+        control = MetacognitiveControl(
+            self.kernel.database,
+            self.kernel.subject_id,
+            self.manager.settings,
+            clock=lambda: "2026-08-13T23:00:00+00:00",
+        )
+        for _ in range(4):
+            control._commit_decision(
+                _Candidate("think", "none", None, "stagnation", 0.5, 0.5, 0.0), 0.5, 0.0
             )
+            control.record_result("intrinsic_thought_no_change")
         candidate = self.manager._stagnant_strategy_candidate()
         self.assertIsNotNone(candidate)
         assert candidate is not None

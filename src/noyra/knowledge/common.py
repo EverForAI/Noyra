@@ -874,37 +874,51 @@ class CommonKnowledgeStore:
                 (reason.strip(), self.subject_id, key_id),
             )
 
-    def usable(self, *, scope: str | None = None) -> list[CommonKnowledgePackage]:
-        with self.database.connection() as connection:
+    def usable(
+        self, *, scope: str | None = None, limit: int | None = None
+    ) -> list[CommonKnowledgePackage]:
+        """Return verified imports; limit bounds foreground advice, not full audits."""
+        bounded = None if limit is None else max(1, min(limit, 100))
+        usable: list[CommonKnowledgePackage] = []
+        cursor: tuple[str, str] | None = None
+        while bounded is None or len(usable) < bounded:
             params: list[Any] = [self.subject_id]
             clause = ""
             if scope is not None:
-                clause = " AND p.scope = ?"
+                clause += " AND p.scope = ?"
                 params.append(scope)
-            rows = connection.execute(
-                "SELECT p.package_id FROM common_knowledge_packages p "
-                "JOIN common_knowledge_imports i ON i.package_id = p.package_id "
-                "WHERE i.subject_id = ? AND i.status = 'accepted' "
-                "AND p.status = 'published'" + clause + " ORDER BY p.created_at DESC",
-                tuple(params),
-            ).fetchall()
-        usable: list[CommonKnowledgePackage] = []
-        for row in rows:
+            if cursor is not None:
+                clause += " AND (p.created_at < ? OR (p.created_at = ? AND p.package_id < ?))"
+                params.extend((cursor[0], cursor[0], cursor[1]))
+            params.append(32)
             with self.database.connection() as connection:
-                package_row = connection.execute(
-                    "SELECT * FROM common_knowledge_packages WHERE package_id = ?",
-                    (row["package_id"],),
-                ).fetchone()
-                if package_row is None:
-                    raise IntegrityError("accepted common knowledge package is missing")
-                record = self._record_from_row(package_row)
-                if self._verify_record(
-                    connection,
-                    record,
-                    require_compatible=True,
-                    allow_untrusted=True,
-                ):
-                    usable.append(record)
+                rows = connection.execute(
+                    "SELECT p.package_id,p.created_at FROM common_knowledge_packages p "
+                    "JOIN common_knowledge_imports i ON i.package_id=p.package_id "
+                    "WHERE i.subject_id=? AND i.status='accepted' AND p.status='published' "
+                    + clause
+                    + " ORDER BY p.created_at DESC,p.package_id DESC LIMIT ?",
+                    tuple(params),
+                ).fetchall()
+                if not rows:
+                    break
+                cursor = (str(rows[-1]["created_at"]), str(rows[-1]["package_id"]))
+                for row in rows:
+                    package_row = connection.execute(
+                        "SELECT * FROM common_knowledge_packages WHERE package_id=?",
+                        (row["package_id"],),
+                    ).fetchone()
+                    if package_row is None:
+                        raise IntegrityError("accepted common knowledge package is missing")
+                    record = self._record_from_row(package_row)
+                    if self._verify_record(
+                        connection, record, require_compatible=True, allow_untrusted=True
+                    ):
+                        usable.append(record)
+                        if bounded is not None and len(usable) >= bounded:
+                            break
+            if len(rows) < 32:
+                break
         return usable
 
     def advisories(
@@ -912,7 +926,7 @@ class CommonKnowledgeStore:
     ) -> list[CommonKnowledgeAdvisory]:
         bounded = max(1, min(limit, 100))
         advisories: list[CommonKnowledgeAdvisory] = []
-        for record in self.usable(scope=scope)[:bounded]:
+        for record in self.usable(scope=scope, limit=bounded):
             with self.database.connection() as connection:
                 provenance = connection.execute(
                     "SELECT envelope_hash FROM common_knowledge_import_provenance "

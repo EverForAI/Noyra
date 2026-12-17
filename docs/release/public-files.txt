@@ -571,6 +571,7 @@ src/noyra/cognition/thought.py
 src/noyra/cognition/thought_context.py
 src/noyra/cognition/thought_rounds.py
 src/noyra/cognition/types.py
+src/noyra/cognition/work_usage.py
 src/noyra/cognitive_wait_maintenance.py
 src/noyra/core/__init__.py
 src/noyra/core/actions.py
@@ -606,6 +607,10 @@ src/noyra/core/evidence_schema.py
 src/noyra/core/export_jobs.py
 src/noyra/core/external_gates.py
 src/noyra/core/fair_scheduling.py
+src/noyra/core/goal_contract.py
+src/noyra/core/goal_evidence.py
+src/noyra/core/goal_milestones.py
+src/noyra/core/goal_shadow.py
 src/noyra/core/http.py
 src/noyra/core/identity.py
 src/noyra/core/integrity.py
@@ -708,6 +713,7 @@ src/noyra/core/workflow_manifest.py
 src/noyra/core/workflow_publication_events.py
 src/noyra/core/workflow_publication_upgrade.py
 src/noyra/core/workflow_reconstruction.py
+src/noyra/core/workflow_results.py
 src/noyra/core/workflow_source_recovery.py
 src/noyra/core/xml.py
 src/noyra/deployment_setup.py
@@ -1105,6 +1111,7 @@ tests/test_gate2_storage_pressure.py
 tests/test_gate2_subject_boundaries.py
 tests/test_gate3_contract_ops.py
 tests/test_goal_governance.py
+tests/test_goal_shadow.py
 tests/test_http_access_logging.py
 tests/test_http_failure_boundary.py
 tests/test_i1_workflow_increment_catalog.py
@@ -1186,6 +1193,7 @@ tests/test_memory_lifecycle.py
 tests/test_memory_literal_search.py
 tests/test_memory_recovery_http.py
 tests/test_metacognitive_control.py
+tests/test_metacognitive_work_usage.py
 tests/test_migration_activation.py
 tests/test_migration_admin_ui.py
 tests/test_migration_agent.py
