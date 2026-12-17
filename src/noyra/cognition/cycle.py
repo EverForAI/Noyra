@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace as dataclass_replace
@@ -67,8 +68,9 @@ from noyra.world import (
     SourceRegistry,
     WorldClaimStore,
 )
-from noyra.world.errors import ObservationBudgetError
+from noyra.world.errors import ObservationBudgetError, WorldStateConflictError
 from noyra.world.poll import SourcePollStore
+from noyra.world.prediction import PredictionDeadlineError
 from noyra.world.types import GenesisRunRecord, ObservationRecord
 
 from .assistance import AutonomousAssistance
@@ -587,7 +589,6 @@ class CognitionCycle:
                 # These effects are individually idempotent. Persist them before
                 # the observation/cycle completion markers so a restart can safely
                 # replay the tail of a partially committed cognition cycle.
-                self._record_commit_event(outcome)
                 self._record_success_fatigue(
                     call.call_id,
                     observation_id=pending.observation_id,
@@ -613,11 +614,11 @@ class CognitionCycle:
                     current = self.genesis.get(genesis.run_id)
                     return self._finalize_genesis_cycle(current)
                 return "cognition_committed"
-        except MindStateConflictError:
+        except (MindStateConflictError, WorldStateConflictError):
             # A replay conflict is not a new semantic rejection: prior partial
             # writes may exist, so preserve the observation for reconciliation.
             return "world_cognition_waiting_reconciliation"
-        except (CognitionValidationError, CausalValidationError) as error:
+        except (CognitionValidationError, CausalValidationError, PredictionDeadlineError) as error:
             with self.kernel.admission.commit_scope(lease):
                 if self._has_partial_world_commit(pending.event_id, pending.observation_id):
                     return "world_cognition_waiting_reconciliation"
@@ -1129,9 +1130,9 @@ class CognitionCycle:
         with self.kernel.database.connection() as connection:
             succeeded = connection.execute(
                 "SELECT call_id FROM model_calls WHERE subject_id = ? AND purpose = ? "
-                "AND status = 'succeeded' ORDER BY created_at DESC, call_id DESC LIMIT 1",
+                "AND status = 'succeeded' LIMIT 2",
                 (self.subject_id, purpose),
-            ).fetchone()
+            ).fetchall()
             # A rejected admission creates a logical row but sends nothing. Count
             # each settled, dispatched logical failure once, not provider retries.
             counts = connection.execute(
@@ -1151,11 +1152,11 @@ class CognitionCycle:
                 },
             ).fetchone()
             call_count = int(counts["failures"])
-        if counts["blocked"] or counts["prepared"] > 1:
+        if counts["blocked"] or counts["prepared"] > 1 or len(succeeded) > 1:
             return "world_cognition_waiting_reconciliation"
         ledger = self.gateway.ledger
-        if succeeded is not None:
-            call = ledger.get_call(succeeded[0])
+        if succeeded:
+            call = ledger.get_call(succeeded[0][0])
             response = call.response
             if response is None or not isinstance(response.get("content"), str):
                 raise RuntimeError("successful cognition call has no validated content")
@@ -1368,51 +1369,83 @@ class CognitionCycle:
         proposal: ValidatedCognition,
         call: CallRecord,
     ) -> dict[str, Any]:
-        experience = self.mind.process_event(
-            self.subject_id,
-            observation.event_id,
-            proposal.appraisal,
-            proposal.affect_impulses,
-            proposal.goals,
-            idempotency_key=f"world-cognition:{observation.observation_id}",
-        )
-        claim_ids = []
-        for index, claim in enumerate(proposal.claims, start=1):
-            claim_record = self.claims.create(
-                self.subject_id,
-                claim,
-                evidence_observation_ids=(observation.observation_id,),
-                reason="Supervisor-validated model candidate from world observation",
-                idempotency_key=(
-                    f"world-cognition-claim:{observation.observation_id}:{index}:"
-                    f"{content_hash(claim.model_dump(mode='json'))[:16]}"
+        # The model has already settled outside this transaction. Publish the
+        # bounded business effects and their receipt together, before running
+        # the independently replayable fatigue/genesis/observation tail.
+        with self.kernel.database.transaction() as connection:
+            owner = connection.execute(
+                "SELECT call_id, response_hash FROM model_calls WHERE subject_id=? "
+                "AND purpose=? AND status='succeeded' LIMIT 2",
+                (self.subject_id, f"world_cognition:{observation.observation_id}"),
+            ).fetchall()
+            if (
+                len(owner) != 1
+                or owner[0]["call_id"] != call.call_id
+                or owner[0]["response_hash"] != call.response_hash
+                or not connection.execute(
+                    "SELECT 1 FROM observations WHERE subject_id=? AND observation_id=? "
+                    "AND event_id=? AND status='new'",
+                    (self.subject_id, observation.observation_id, observation.event_id),
+                ).fetchone()
+            ):
+                raise WorldStateConflictError("world cognition ownership changed")
+            prior = connection.execute(
+                "SELECT 1 FROM appraisals WHERE subject_id=? AND event_id=? AND processing_key=?",
+                (
+                    self.subject_id,
+                    observation.event_id,
+                    f"world-cognition:{observation.observation_id}",
                 ),
-            )
-            claim_ids.append(claim_record.claim_id)
-        prediction_ids = []
-        for index, prediction in enumerate(proposal.predictions, start=1):
-            prediction_record = self.predictions.create(
+            ).fetchone()
+            experience = self.mind._process_event_connection(
+                connection,
                 self.subject_id,
-                prediction,
-                evidence_observation_ids=(observation.observation_id,),
-                rationale="Supervisor-validated forecast from a world observation",
-                idempotency_key=(
-                    f"world-cognition-prediction:{observation.observation_id}:{index}:"
-                    f"{content_hash(prediction.model_dump(mode='json'))[:16]}"
-                ),
-                validation_time=call.completed_at or call.created_at,
+                observation.event_id,
+                proposal.appraisal,
+                proposal.affect_impulses,
+                proposal.goals,
+                idempotency_key=f"world-cognition:{observation.observation_id}",
             )
-            prediction_ids.append(prediction_record.prediction_id)
-        payload = {
-            "observation_id": observation.observation_id,
-            "model_call_id": call.call_id,
-            "appraisal_id": experience.appraisal.appraisal_id,
-            "claim_ids": claim_ids,
-            "prediction_ids": prediction_ids,
-            "goal_ids": [goal.goal_id for goal in experience.goals],
-            "summary_hash": content_hash(proposal.summary),
-        }
-        return payload
+            claim_ids = []
+            for index, claim in enumerate(proposal.claims, start=1):
+                claim_record = self.claims._create_connection(
+                    connection,
+                    self.subject_id,
+                    claim,
+                    evidence_observation_ids=(observation.observation_id,),
+                    reason="Supervisor-validated model candidate from world observation",
+                    idempotency_key=(
+                        f"world-cognition-claim:{observation.observation_id}:{index}:"
+                        f"{content_hash(claim.model_dump(mode='json'))[:16]}"
+                    ),
+                )
+                claim_ids.append(claim_record.claim_id)
+            prediction_ids = []
+            for index, prediction in enumerate(proposal.predictions, start=1):
+                prediction_record = self.predictions._create_connection(
+                    connection,
+                    self.subject_id,
+                    prediction,
+                    evidence_observation_ids=(observation.observation_id,),
+                    rationale="Supervisor-validated forecast from a world observation",
+                    idempotency_key=(
+                        f"world-cognition-prediction:{observation.observation_id}:{index}:"
+                        f"{content_hash(prediction.model_dump(mode='json'))[:16]}"
+                    ),
+                    validation_time=call.completed_at or call.created_at,
+                )
+                prediction_ids.append(prediction_record.prediction_id)
+            payload = {
+                "observation_id": observation.observation_id,
+                "model_call_id": call.call_id,
+                "appraisal_id": experience.appraisal.appraisal_id,
+                "claim_ids": claim_ids,
+                "prediction_ids": prediction_ids,
+                "goal_ids": sorted(goal.goal_id for goal in experience.goals),
+                "summary_hash": content_hash(proposal.summary),
+            }
+            self._record_commit_event(connection, payload, replay=prior is not None)
+            return payload
 
     def _has_partial_world_commit(self, event_id: str, observation_id: str) -> bool:
         with self.kernel.database.connection() as connection:
@@ -1423,22 +1456,56 @@ class CognitionCycle:
             ).fetchone()
         return row is not None
 
-    def _record_commit_event(self, payload: dict[str, Any]) -> None:
-        payload_hash = content_hash(payload)
-        with self.kernel.database.connection() as connection:
-            existing = connection.execute(
-                "SELECT 1 FROM events WHERE subject_id = ? AND event_type = ? "
-                "AND payload_hash = ? LIMIT 1",
-                (self.subject_id, "cognition_committed", payload_hash),
-            ).fetchone()
-        if existing is None:
-            self.events.append(
+    def _record_commit_event(
+        self, connection: sqlite3.Connection, payload: dict[str, Any], *, replay: bool
+    ) -> None:
+        # Only a pre-existing appraisal without the new keyed receipt needs
+        # the legacy hash lookup. Normal writes and replays use the primary key.
+        receipt_id = "evt_world_commit_" + content_hash(
+            [self.subject_id, payload["observation_id"]]
+        )
+        existing = connection.execute(
+            "SELECT subject_id,event_type,source,privacy_level,payload_hash "
+            "FROM events WHERE event_id=?",
+            (receipt_id,),
+        ).fetchone()
+        if existing is not None:
+            if not replay or tuple(existing) != (
                 self.subject_id,
                 "cognition_committed",
                 "cognition_supervisor",
-                payload,
-                privacy_level="private",
-            )
+                "private",
+                content_hash(payload),
+            ):
+                raise WorldStateConflictError(
+                    "world cognition receipt conflicts with durable effects"
+                )
+            return
+        if replay:
+            # At most two goals. Old first writes used proposal order, whereas
+            # replay loads previously generated goals by ID.
+            reverse = {**payload, "goal_ids": payload["goal_ids"][::-1]}
+            legacy = connection.execute(
+                "SELECT 1 FROM events WHERE subject_id=? AND event_type='cognition_committed' "
+                "AND source='cognition_supervisor' AND privacy_level='private' "
+                "AND payload_hash IN (?, ?) LIMIT 2",
+                (self.subject_id, content_hash(payload), content_hash(reverse)),
+            ).fetchall()
+            if len(legacy) > 1:
+                raise WorldStateConflictError("ambiguous legacy cognition receipts")
+            if legacy:
+                return
+        self.events._append_connection(
+            connection,
+            self.subject_id,
+            "cognition_committed",
+            "cognition_supervisor",
+            payload,
+            privacy_level="private",
+            causal_parent_ids=(),
+            occurred_at=None,
+            event_id=receipt_id,
+        )
 
     def _record_embedding_accounting(self, event: EmbeddingAccountingEvent) -> None:
         self.fatigue.set_pool_pressures(

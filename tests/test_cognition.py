@@ -982,45 +982,76 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
                 ),
             }
 
-    async def test_world_commit_replays_partial_entity_write_after_clock_advance(
-        self: Self,
-    ) -> None:
+    def _restart_world_kernel(self: Self) -> None:
+        path = self.kernel.database.path
+        self.kernel.close()
+        self.kernel = SubjectKernel(path, self.subject_id, content_hash({"seed": "cognition-test"}))
+        self.kernel.boot()
+        if self.kernel.lifecycle.current().state == "booting":
+            self.kernel.orient()
+            self.kernel.activate()
+
+    def _world_attempts(self: Self) -> list[tuple[Any, ...]]:
+        with self.kernel.database.connection() as connection:
+            return [
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT attempt_id, call_id, budget_day, status, input_tokens, output_tokens, "
+                    "cost_microusd FROM model_attempts ORDER BY attempt_id"
+                )
+            ]
+
+    async def _interrupt_world_write(self: Self, component: str, method: str) -> FakeProvider:
+        proposal = json.loads(self.proposal())
+        proposal["goals"].append({**proposal["goals"][0], "title": "Review later evidence"})
+        proposal["predictions"].append(
+            {**proposal["predictions"][0], "statement": "A second forecast"}
+        )
         provider = FakeProvider(
-            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+            [ProviderResponse(content=json.dumps(proposal), usage=ModelUsage(800, 300))]
         )
         cycle = self.cycle(provider)
-        original_create = cycle.claims.create
+        target = getattr(cycle, component) if component else cycle
+        original = getattr(target, method)
 
-        def crash_after_claim(*args: Any, **kwargs: Any) -> Any:
-            original_create(*args, **kwargs)
+        def interrupt(*args: Any, **kwargs: Any) -> None:
+            original(*args, **kwargs)
             raise SimulatedProcessExit()
 
-        with (
-            patch.object(cycle.claims, "create", crash_after_claim),
-            self.assertRaises(SimulatedProcessExit),
-        ):
+        with patch.object(target, method, interrupt), self.assertRaises(SimulatedProcessExit):
             await cycle.run_once()
-
-        partial = self.world_commit_counts()
-        self.assertEqual(partial["appraisals"], 1)
-        self.assertEqual(partial["claims"], 1)
-        self.assertEqual(partial["predictions"], 0)
-        self.assertEqual(partial["analyzed_observations"], 0)
-        self.assertEqual(len(provider.requests), 1)
-
-        self.clock_value = (datetime.fromisoformat(self.clock_value) + timedelta(days=3)).isoformat(
-            timespec="milliseconds"
-        )
-        restarted = self.cycle(provider)
-        self.assertEqual(await restarted.run_once(), "genesis_cycle_committed")
         counts = self.world_commit_counts()
+        self.assertEqual(counts.pop("succeeded_calls"), 1)
+        self.assertFalse(any(counts.values()), counts)
+        self.assertEqual(len(provider.requests), 1)
+        with self.kernel.database.connection() as connection:
+            for table in (
+                "goal_revisions",
+                "prediction_reviews",
+                "world_claim_revisions",
+                "affect_transitions",
+                "psychological_snapshots",
+            ):
+                self.assertEqual(
+                    connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table
+                )
+        return provider
+
+    async def _retry_before_deadline(self: Self, provider: FakeProvider) -> None:
+        attempts = self._world_attempts()
+        self.assertEqual(len(attempts), 1)
+        self._restart_world_kernel()
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+        ).isoformat()
+        self.assertEqual(await self.cycle(provider).run_once(), "genesis_cycle_committed")
         self.assertEqual(
-            counts,
+            self.world_commit_counts(),
             {
                 "appraisals": 1,
                 "claims": 1,
-                "predictions": 1,
-                "goals": 1,
+                "predictions": 2,
+                "goals": 2,
                 "genesis_cycles": 1,
                 "committed_events": 1,
                 "success_fatigue": 1,
@@ -1028,6 +1059,205 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
                 "succeeded_calls": 1,
             },
         )
+        self.assertEqual(self._world_attempts(), attempts)
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_world_commit_rolls_back_experience_and_goals(self: Self) -> None:
+        await self._retry_before_deadline(
+            await self._interrupt_world_write("mind", "_process_event_connection")
+        )
+
+    async def test_world_commit_rolls_back_one_of_two_predictions(self: Self) -> None:
+        await self._retry_before_deadline(
+            await self._interrupt_world_write("predictions", "_create_connection")
+        )
+
+    async def test_world_commit_rolls_back_uncommitted_receipt(self: Self) -> None:
+        await self._retry_before_deadline(
+            await self._interrupt_world_write("", "_record_commit_event")
+        )
+
+    async def test_world_commit_after_claim_exit_never_backfills_expired_predictions(
+        self: Self,
+    ) -> None:
+        provider = await self._interrupt_world_write("claims", "_create_connection")
+        attempts = self._world_attempts()
+        self._restart_world_kernel()
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=3)
+        ).isoformat()
+        self.assertEqual(
+            await self.cycle(provider).run_once(), "observation_rejected_by_supervisor"
+        )
+        counts = self.world_commit_counts()
+        self.assertEqual(counts.pop("succeeded_calls"), 1)
+        self.assertFalse(any(counts.values()), counts)
+        self.assertEqual(self._world_attempts(), attempts)
+        self.assertEqual(len(provider.requests), 1)
+        with self.kernel.database.connection() as connection:
+            self.assertEqual(
+                connection.execute("SELECT status FROM observations").fetchone()[0], "rejected"
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM events WHERE event_type='cognition_rejected'"
+                ).fetchone()[0],
+                1,
+            )
+
+    async def test_legacy_partial_world_write_waits_instead_of_backdating_or_rejecting(
+        self: Self,
+    ) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+
+        def old_writer(observation: ObservationRecord, proposal: Any, call: Any) -> None:
+            # Reproduce the previous release's two independent commits.
+            cycle.mind.process_event(
+                self.subject_id,
+                observation.event_id,
+                proposal.appraisal,
+                proposal.affect_impulses,
+                proposal.goals,
+                idempotency_key=f"world-cognition:{observation.observation_id}",
+            )
+            claim = proposal.claims[0]
+            digest = content_hash(claim.model_dump(mode="json"))[:16]
+            cycle.claims.create(
+                self.subject_id,
+                claim,
+                evidence_observation_ids=(observation.observation_id,),
+                idempotency_key=f"world-cognition-claim:{observation.observation_id}:1:{digest}",
+            )
+            raise SimulatedProcessExit()
+
+        with (
+            patch.object(cycle, "_commit_proposal", old_writer),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        before = self.world_commit_counts()
+        self.assertEqual((before["claims"], before["appraisals"], before["predictions"]), (1, 1, 0))
+        attempts = self._world_attempts()
+        self._restart_world_kernel()
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=3)
+        ).isoformat()
+        restarted = self.cycle(provider)
+        for _ in range(2):
+            self.assertEqual(await restarted.run_once(), "world_cognition_waiting_reconciliation")
+        self.assertEqual(self.world_commit_counts(), before)
+        self.assertEqual(self._world_attempts(), attempts)
+        self.assertEqual(len(provider.requests), 1)
+        with self.kernel.database.connection() as connection:
+            self.assertEqual(
+                connection.execute("SELECT status FROM observations").fetchone()[0], "new"
+            )
+
+    async def test_second_expired_forecast_rolls_back_first_without_rebilling(self: Self) -> None:
+        proposal = json.loads(self.proposal())
+        proposal["predictions"].insert(
+            0,
+            {
+                **proposal["predictions"][0],
+                "statement": "Longer horizon",
+                "target_at": (
+                    datetime.fromisoformat(self.clock_value) + timedelta(days=5)
+                ).isoformat(),
+            },
+        )
+        provider = FakeProvider(
+            [ProviderResponse(content=json.dumps(proposal), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+        with (
+            patch.object(cycle, "_commit_proposal", side_effect=SimulatedProcessExit()),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        attempts = self._world_attempts()
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=3)
+        ).isoformat()
+        self.assertEqual(
+            await self.cycle(provider).run_once(), "observation_rejected_by_supervisor"
+        )
+        counts = self.world_commit_counts()
+        self.assertEqual(counts.pop("succeeded_calls"), 1)
+        self.assertFalse(any(counts.values()), counts)
+        self.assertEqual(self._world_attempts(), attempts)
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_legacy_reverse_goal_order_reuses_receipt_across_restart(self: Self) -> None:
+        proposal = json.loads(self.proposal())
+        proposal["goals"].append({**proposal["goals"][0], "title": "Check other datasets"})
+        provider = FakeProvider(
+            [ProviderResponse(content=json.dumps(proposal), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+
+        def legacy_order(connection: Any, payload: dict[str, Any], *, replay: bool) -> None:
+            self.assertFalse(replay)
+            self.assertEqual(len(payload["goal_ids"]), 2)
+            cycle.events._append_connection(
+                connection,
+                self.subject_id,
+                "cognition_committed",
+                "cognition_supervisor",
+                {**payload, "goal_ids": payload["goal_ids"][::-1]},
+                privacy_level="private",
+                causal_parent_ids=(),
+                occurred_at=None,
+                event_id=None,
+            )
+
+        with (
+            patch.object(cycle, "_record_commit_event", legacy_order),
+            patch.object(cycle, "_record_success_fatigue", side_effect=SimulatedProcessExit()),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        attempts = self._world_attempts()
+        self._restart_world_kernel()
+        self.assertEqual(await self.cycle(provider).run_once(), "genesis_cycle_committed")
+        counts = self.world_commit_counts()
+        self.assertEqual(
+            (counts["goals"], counts["committed_events"], counts["genesis_cycles"]), (2, 1, 1)
+        )
+        self.assertEqual(self._world_attempts(), attempts)
+        self.assertEqual(len(provider.requests), 1)
+        EventStore(self.kernel.database).verify_chain(self.subject_id)
+
+    async def test_world_commit_conflicting_receipt_does_not_finish_or_rebill(self: Self) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        cycle = self.cycle(provider)
+        record = cycle._record_commit_event
+
+        def different(connection: Any, payload: dict[str, Any], *, replay: bool) -> None:
+            record(
+                connection, {**payload, "summary_hash": content_hash("different")}, replay=replay
+            )
+
+        with (
+            patch.object(cycle, "_record_commit_event", different),
+            patch.object(cycle, "_record_success_fatigue", side_effect=SimulatedProcessExit()),
+            self.assertRaises(SimulatedProcessExit),
+        ):
+            await cycle.run_once()
+        before = self.world_commit_counts()
+        attempts = self._world_attempts()
+        self._restart_world_kernel()
+        self.assertEqual(
+            await self.cycle(provider).run_once(), "world_cognition_waiting_reconciliation"
+        )
+        self.assertEqual(self.world_commit_counts(), before)
+        self.assertEqual(before["committed_events"], 1)
+        self.assertEqual(before["analyzed_observations"], 0)
+        self.assertEqual(self._world_attempts(), attempts)
         self.assertEqual(len(provider.requests), 1)
 
     async def test_world_commit_recovers_after_goal_seeding_transition_before_cycle_receipt(
@@ -1054,7 +1284,7 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(partial["appraisals"], 1)
         self.assertEqual(partial["claims"], 1)
         self.assertEqual(partial["predictions"], 1)
-        self.assertEqual(partial["committed_events"], 0)
+        self.assertEqual(partial["committed_events"], 1)
         self.assertEqual(partial["success_fatigue"], 0)
         self.assertEqual(partial["genesis_cycles"], 0)
         self.assertEqual(partial["analyzed_observations"], 0)
@@ -1078,14 +1308,14 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
             [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
         )
         cycle = self.cycle(provider)
-        original_record = cycle._record_commit_event
+        original_record = cycle._commit_proposal
 
-        def crash_after_event(payload: dict[str, Any]) -> None:
-            original_record(payload)
+        def crash_after_event(*args: Any, **kwargs: Any) -> None:
+            original_record(*args, **kwargs)
             raise SimulatedProcessExit()
 
         with (
-            patch.object(cycle, "_record_commit_event", crash_after_event),
+            patch.object(cycle, "_commit_proposal", crash_after_event),
             self.assertRaises(SimulatedProcessExit),
         ):
             await cycle.run_once()
@@ -1093,6 +1323,11 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.world_commit_counts()["success_fatigue"], 0)
         self.assertEqual(self.world_commit_counts()["analyzed_observations"], 0)
 
+        attempts = self._world_attempts()
+        self._restart_world_kernel()
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=3)
+        ).isoformat()
         restarted = self.cycle(provider)
         self.assertEqual(await restarted.run_once(), "genesis_cycle_committed")
         counts = self.world_commit_counts()
@@ -1102,6 +1337,8 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts["analyzed_observations"], 1)
         self.assertEqual(counts["succeeded_calls"], 1)
         self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(self._world_attempts(), attempts)
+        self.assertEqual(counts["predictions"], 1)
 
     async def test_world_commit_fatigue_retry_is_idempotent_after_process_exit(
         self: Self,
@@ -1162,11 +1399,11 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         )
         cycle = self.cycle(provider)
 
-        def crash_before_commit_receipts(_: dict[str, Any]) -> None:
+        def crash_before_fatigue(*args: Any, **kwargs: Any) -> None:
             raise SimulatedProcessExit()
 
         with (
-            patch.object(cycle, "_record_commit_event", crash_before_commit_receipts),
+            patch.object(cycle, "_record_success_fatigue", crash_before_fatigue),
             self.assertRaises(SimulatedProcessExit),
         ):
             await cycle.run_once()
