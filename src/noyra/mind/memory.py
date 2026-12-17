@@ -32,6 +32,19 @@ MEMORY_INTEGRATION_OPERATIONS = frozenset({"merge", "supersede", "contradict"})
 MEMORY_INTEGRATION_STATUSES = frozenset({"active", "reverted"})
 _OWNED_ID_SELECTORS = frozenset({("memories", "memory_id"), ("events", "event_id")})
 TOKEN_PATTERN = re.compile(r"[\w]+", re.UNICODE)
+# Local ranking hints only: never expand FTS, evidence or embedding requests.
+# Replace Han terms, not Latin substrings (e.g. AI inside RAID).
+_LOCAL_TERMS = {
+    "人工智能": "ai",
+    "中央处理器": "cpu",
+    "显卡": "gpu",
+    "图形处理器": "gpu",
+    "固态硬盘": "ssd",
+    "随机存取存储器": "ram",
+    "故障": "故障",
+    "失灵": "故障",
+}
+_LOCAL_TERM_PATTERN = re.compile("|".join(_LOCAL_TERMS))
 RETRIEVAL_MEMORY_TYPES = (
     "episodic",
     "autobiographical",
@@ -287,6 +300,7 @@ class MemoryStore:
         bounded = max(1, min(limit, 32))
         now = self._parse_time(self.clock())
         query_tokens = self._tokens(normalized_query)
+        local_query = self._local_terms(normalized_query, query_tokens)
         # Limit FTS expressions independently of local overlap features.
         # The existing Unicode index contains whole words, not Han bigrams.
         fts_terms = self._word_tokens(normalized_query)
@@ -296,7 +310,7 @@ class MemoryStore:
             diagnostics["semantic"] = (
                 "disabled" if self.embedding_index is None else "no_candidates"
             )
-            diagnostics["ranking"] = "hybrid-han-overlap-v2"
+            diagnostics["ranking"] = "hybrid-local-terms-v3"
             diagnostics["candidate_count"] = str(len(candidate_ids))
             diagnostics["fallback_count"] = str(len(candidate_ids) - len(fts_scores))
         if not candidate_ids:
@@ -361,10 +375,20 @@ class MemoryStore:
         for row in rows:
             memory = self._from_row(row)
             memory_tokens = self._tokens(memory.content)
-            lexical = max(
-                self._lexical_score(query_tokens, memory_tokens, normalized_query, memory.content),
-                fts_scores.get(memory.memory_id, 0.0),
+            lexical = self._lexical_score(
+                query_tokens, memory_tokens, normalized_query, memory.content
             )
+            if lexical < 1 and local_query:
+                local_content = self._local_terms(memory.content, memory_tokens)
+                if local_query != query_tokens or local_content != memory_tokens:
+                    # Keep exact spelling preferable to approximate equivalence.
+                    lexical = max(
+                        lexical, 0.9 * len(local_query & local_content) / len(local_query)
+                    )
+            # BM25 rank is relative to this batch. A sole partial hit should
+            # not receive the same lexical credit as a complete match.
+            fts = fts_scores.get(memory.memory_id, 0.0)
+            lexical = max(lexical, fts if len(fts_terms) == 1 else fts * (0.5 + 0.5 * lexical))
             age_days = max(
                 0.0, (now - self._parse_time(memory.updated_at)).total_seconds() / 86_400
             )
@@ -944,6 +968,15 @@ class MemoryStore:
         return words.union(fragments)
 
     @staticmethod
+    def _local_terms(value: str, original: frozenset[str]) -> frozenset[str]:
+        if value.isascii():
+            return original
+        normalized, count = _LOCAL_TERM_PATTERN.subn(
+            lambda match: f" {_LOCAL_TERMS[match[0]]} ", value[:MAX_RECALL_QUERY_CHARS]
+        )
+        return MemoryStore._tokens(normalized) if count else original
+
+    @staticmethod
     def _word_tokens(value: str) -> frozenset[str]:
         return frozenset(
             token.casefold() for token in TOKEN_PATTERN.findall(value) if len(token) > 1
@@ -956,7 +989,9 @@ class MemoryStore:
         query: str,
         content: str,
     ) -> float:
-        if query.casefold() in content.casefold():
+        if query.casefold() in content.casefold() and (
+            query_tokens <= memory_tokens or (not query[:1].isascii() and not query[-1:].isascii())
+        ):
             return 1.0
         if not query_tokens or not memory_tokens:
             return 0.0

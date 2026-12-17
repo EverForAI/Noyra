@@ -585,3 +585,66 @@ def test_local_language_ranking_with_fixed_candidate_budget(tmp_path: Path) -> N
         )
         assert diagnostic["candidate_count"] == "12"
         assert results[0].memory.memory_id == ids[i], query
+
+
+def test_multilingual_term_ranking_against_shared_distractors(tmp_path: Path) -> None:
+    db = Database(tmp_path / "terms.sqlite3")
+    subject = "terms"
+    IdentityStore(db).ensure(subject, content_hash(subject))
+    event = EventStore(db).append(subject, "evidence", "test", {})
+    pairs = [
+        ("GPU故障", "显卡失灵"),
+        ("中央处理器温度", "CPU 温度"),
+        ("AI推理", "人工智能推理"),
+        ("显卡温度", "GPU 温度"),
+        ("CPU失灵", "中央处理器故障"),
+        ("人工智能训练", "AI 训练"),
+        ("数据库故障", "数据库失灵"),
+        ("显卡驱动", "GPU 驱动"),
+        ("solar energy", "solar energy storage"),
+        ("ocean currents", "ocean currents forecast"),
+        ("GPU 42", "GPU 42 driver"),
+        ("GPU 420", "GPU 420 driver"),
+    ]
+    texts = [text for _, text in pairs] + ["RAID推理", "GPU2驱动", "solar forecast", "ocean energy"]
+    store = MemoryStore(db, clock=lambda: "2026-01-01T00:00:00+00:00")
+    numbers = iter(range(2 * len(texts)))
+    with patch(
+        "noyra.mind.memory.new_id", side_effect=lambda prefix: f"{prefix}_{next(numbers):032x}"
+    ):
+        ids = [
+            store.create(
+                subject,
+                "semantic",
+                text,
+                salience=0.5,
+                confidence=0.8,
+                source_event_ids=(event.event_id,),
+            ).memory_id
+            for text in texts
+        ]
+    for fts in (0, 8):
+        store = MemoryStore(
+            db,
+            clock=lambda: "2026-01-01T00:00:00+00:00",
+            retrieval_config=BoundedRetrievalConfig(
+                candidate_limit=16, fts_candidate_limit=fts, fallback_candidate_limit=16
+            ),
+        )
+        ranks = []
+        for i, (query, _) in enumerate(pairs):
+            diag: dict[str, str] = {}
+            hits = store.recall(
+                subject,
+                query,
+                context_type="test",
+                context_id=str(i),
+                limit=8,
+                record_access=False,
+                diagnostics=diag,
+            )
+            assert diag["candidate_count"] == "16"
+            ranks.append(
+                next((j for j, hit in enumerate(hits, 1) if hit.memory.memory_id == ids[i]), 0)
+            )
+        assert ranks == [1] * len(pairs)
