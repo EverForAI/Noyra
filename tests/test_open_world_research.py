@@ -691,6 +691,106 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             assert degraded["exploration"] == {"status": "unavailable"}
         assert (len(self.requests), len(provider.requests)) == before
 
+    async def test_three_day_rotating_research_trace_with_reopens_and_repeated_material(
+        self,
+    ) -> None:
+        from noyra.cognition.exploration_trace import exploration_trace
+        from noyra.cognition.result_kinds import track_decision
+        from noyra.core.types import utc_now
+        from noyra.learning import OutcomeEvaluator
+
+        self.grant()
+        goals = GoalStore(self.db)
+        candidate = goals.create_candidate(
+            self.subject,
+            GoalCandidate(
+                title="Second direction",
+                description="Compare evidence",
+                origin="self",
+                priority=0.1,
+                commitment=0.2,
+                motive_emotion="curiosity",
+            ),
+            causal_source_ids=(self.event.event_id,),
+            reason="test",
+        )
+        second = goals.activate(
+            candidate.goal_id, rationale="test", causal_source_ids=(self.event.event_id,)
+        )
+        start = datetime.fromisoformat(utc_now())
+        suggestions = []
+        receipts = []
+        for step in range(10):
+            now = (start + timedelta(hours=step * 8)).isoformat()
+
+            def clock(value: str = now) -> str:
+                return value
+
+            db = Database(self.db.path, initialize=False)
+            control = MetacognitiveControl(
+                db, self.subject, CognitionSettings(enabled=False), clock=clock
+            )
+            choice = next(c for c in control._candidates()[0] if c.strategy == "research")
+            assert choice.eligible
+            suggestions.append(choice.target_id)
+            decision = control._commit_decision(choice, 0.5, 0.0)
+            research, provider = self.researcher()
+            research.clock = clock
+            research.reading.clock = clock
+            provider.plan["query"] = f"unique question {step}"
+            provider.plan["evidence_event_ids"] = [
+                EventStore(db).append(self.subject, "interest", "self", {"step": step}).event_id
+            ]
+
+            async def search(request: httpx.Request, index: int = step) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    content=(
+                        f"<rss><channel><item><title>Report</title><link>https://source{index}.example/report</link><description>Result</description></item></channel></rss>"
+                    ).encode(),
+                )
+
+            async def read(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/html"},
+                    text="<title>Report</title><p>Same published material across domains.</p>",
+                )
+
+            async with (
+                httpx.AsyncClient(transport=httpx.MockTransport(search)) as sc,
+                httpx.AsyncClient(transport=httpx.MockTransport(read)) as rc,
+            ):
+                research.browser_search = BrowserSearchExecutor(db, client=sc, clock=clock)
+                research.explorer.reader = SafeWebReader(
+                    client=rc, resolver=self.resolve, verify_peer_address=False
+                )
+                with (
+                    track_decision(decision.decision_id),
+                    patch("noyra.model.ledger.utc_now", clock),
+                ):
+                    result = await research.run_due(suggested_goal_id=choice.target_id)
+                    assert result == "research_accepted", (step, result)
+                    control.record_result(result)
+            assert (
+                OutcomeEvaluator(db, self.subject, clock=clock, interval_seconds=0).run_due()
+                == "outcome_informative"
+            )
+            usage = control.work_usage(decision.decision_id)
+            assert usage and usage["actual_goal_id"] == self.goal.goal_id
+            assert usage["research_benefit"] == "candidate_sources_only"
+            receipts.append(usage["research_id"])
+        assert suggestions == [self.goal.goal_id, second.goal_id] * 5
+        assert len(set(receipts)) == 10
+        assert goals.get(self.goal.goal_id).progress == goals.get(second.goal_id).progress == 0
+        with db.read_transaction() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            trace = exploration_trace(conn, self.subject, None, float("inf"))
+            assert trace["truncated"] and trace["suggested_only"] == 1
+            assert [r["also_in_newer_runs"] for r in trace["runs"]] == [0] + [1] * 7
+            assert all(r["reads"] == 1 and r["tokens"] == "300" for r in trace["runs"])
+            assert conn.total_changes == 0
+
     async def test_read_evidence_survives_database_reopen_and_runtime_export(self) -> None:
         self.grant()
         research, _ = self.researcher()
