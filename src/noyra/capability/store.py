@@ -244,12 +244,17 @@ class CapabilityStore:
         rates: dict[str, bool] = {}
         with self.database.read_transaction() as connection:
             rows = self._active_grants(connection, subject_id, "web_read")
+            # Validate each encountered grant once in this immutable read snapshot.
+            # Never share this cache with subsequent candidate scans or dispatch.
+            verified: set[int] = set()
             return {
                 url
                 for url in urls
                 if isinstance(url, str)
                 and url.strip()
-                and self._match_grant(connection, rows, "web_read", url, False, current, rates)
+                and self._match_grant(
+                    connection, rows, "web_read", url, False, current, rates, verified=verified
+                )
                 is not None
             }
 
@@ -263,13 +268,18 @@ class CapabilityStore:
         side_effect: bool,
         current: datetime,
         rates: dict[str, bool],
+        *,
+        verified: set[int] | None = None,
     ) -> Any:
-        for row in rows:
+        for index, row in enumerate(rows):
             # Authorization decisions must be based on the same strictly
             # validated, integrity-checked state returned by get/list/use.
             # SQLite's dynamic typing can otherwise admit values such as a
             # fractional rate limit that bool()/int() would silently coerce.
-            cls._from_row(row)
+            if verified is None or index not in verified:
+                cls._from_row(row)
+                if verified is not None:
+                    verified.add(index)
             if row["expires_at"] is not None and cls._parse_time(row["expires_at"]) <= current:
                 continue
             if side_effect and not bool(row["side_effect"]):

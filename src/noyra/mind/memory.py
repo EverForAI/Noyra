@@ -310,7 +310,7 @@ class MemoryStore:
             diagnostics["semantic"] = (
                 "disabled" if self.embedding_index is None else "no_candidates"
             )
-            diagnostics["ranking"] = "hybrid-local-terms-v3"
+            diagnostics["ranking"] = "hybrid-local-phrase-v4"
             diagnostics["candidate_count"] = str(len(candidate_ids))
             diagnostics["fallback_count"] = str(len(candidate_ids) - len(fts_scores))
         if not candidate_ids:
@@ -428,11 +428,15 @@ class MemoryStore:
                     causal,
                 )
             )
+        # Only resolve ties. A closer phrase is not a verdict on which
+        # statement is true; keep counterevidence and all original scores.
+        phrase = self._phrase_pattern(normalized_query)
         recalls.sort(
             key=lambda item: (
                 -item.relevance,
                 -item.memory.salience,
                 -item.memory.confidence,
+                not bool(phrase and phrase.search(item.memory.content[:MAX_RECALL_QUERY_CHARS])),
                 item.memory.memory_id,
             )
         )
@@ -981,6 +985,21 @@ class MemoryStore:
         return frozenset(
             token.casefold() for token in TOKEN_PATTERN.findall(value) if len(token) > 1
         )
+
+    @staticmethod
+    def _phrase_pattern(query: str) -> re.Pattern[str] | None:
+        # Short literal queries only. Permit a single aspect marker between
+        # Han words, never arbitrary gaps or negation inside the phrase.
+        if not 2 <= len(query) <= 48:
+            return None
+        if re.fullmatch(r"[\u3400-\u9fff]+", query):
+            forms = [query]
+            if len(query) >= 4:
+                forms.extend(query[:i] + "已" + query[i:] for i in range(2, len(query) - 1))
+            return re.compile(r"(?<![不未非无勿禁])(?<!暂停)(?<!禁止)(?:" + "|".join(forms) + ")")
+        if re.fullmatch(r"[a-zA-Z0-9]+(?: [a-zA-Z0-9]+)+", query):
+            return re.compile(r"(?<!not )(?<!no )\b" + re.escape(query) + r"\b", re.IGNORECASE)
+        return None
 
     @staticmethod
     def _lexical_score(

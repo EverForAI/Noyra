@@ -648,3 +648,43 @@ def test_multilingual_term_ranking_against_shared_distractors(tmp_path: Path) ->
                 next((j for j, hit in enumerate(hits, 1) if hit.memory.memory_id == ids[i]), 0)
             )
         assert ranks == [1] * len(pairs)
+
+
+def test_phrase_ties_preserve_counterevidence_and_explicit_negative_queries(tmp_path: Path) -> None:
+    db = Database(tmp_path / "phrases.sqlite3")
+    subject = "phrases"
+    IdentityStore(db).ensure(subject, content_hash(subject))
+    event = EventStore(db).append(subject, "evidence", "test", {})
+    store = MemoryStore(
+        db,
+        clock=lambda: "2026-01-01T00:00:00+00:00",
+        retrieval_config=BoundedRetrievalConfig(
+            candidate_limit=4, fts_candidate_limit=0, fallback_candidate_limit=4
+        ),
+    )
+    numbers = iter(range(8))
+    texts = ["南门未开放", "南门已开放", "train not delayed", "train delayed"]
+    with patch(
+        "noyra.mind.memory.new_id", side_effect=lambda prefix: f"{prefix}_{next(numbers):032x}"
+    ):
+        for text in texts:
+            store.create(
+                subject,
+                "semantic",
+                text,
+                salience=0.5,
+                confidence=0.8,
+                source_event_ids=(event.event_id,),
+            )
+    for query, expected, other in [
+        ("南门开放", 1, 0),
+        ("南门未开放", 0, 1),
+        ("train delayed", 3, 2),
+        ("train not delayed", 2, 3),
+    ]:
+        hits = store.recall(
+            subject, query, context_type="test", context_id="phrase", record_access=False
+        )
+        assert hits[0].memory.content == texts[expected]
+        assert texts[other] in [hit.memory.content for hit in hits]
+    assert MemoryStore._phrase_pattern("哈" * 49) is None

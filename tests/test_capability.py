@@ -63,11 +63,17 @@ class CapabilityTestCase(unittest.TestCase):
             ),
             actor="operator",
         )
-        with patch.object(
-            store.database, "read_transaction", wraps=store.database.read_transaction
-        ) as reads:
+        with (
+            patch.object(type(store), "_from_row", wraps=store._from_row) as verify,
+            patch.object(
+                store.database, "read_transaction", wraps=store.database.read_transaction
+            ) as reads,
+        ):
             assert store.web_read_candidates(self.subject_id, urls + extra, now=now) == set(urls)
             assert reads.call_count == 1
+            assert verify.call_count == 1
+            assert store.web_read_candidates(self.subject_id, urls[:1], now=now) == {urls[0]}
+            assert verify.call_count == 2
         store.use(self.subject_id, "web_read", urls[0], side_effect=False, now=now)
         assert not store.web_read_candidates(self.subject_id, urls, now=now)
         with self.assertRaises(CapabilityDeniedError):
