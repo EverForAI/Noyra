@@ -469,3 +469,94 @@ def test_capacity_query_cost_does_not_grow_with_history(tmp_path: Path) -> None:
         )
     assert RetentionManager(db).evidence_capacity(subject)["counts"]["model_calls"] == 10000
     assert query_steps() <= empty_steps + 20
+
+
+@pytest.mark.asyncio
+async def test_slow_external_work_never_owns_next_tick_or_outlives_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from noyra.core.admission import OperationInvalidated, assert_current_lease
+
+    service = NoyraService(
+        ServiceSettings(
+            data_dir=tmp_path,
+            subject_id="Noyra-slow-lanes",
+            genesis_hash="a" * 64,
+            port=0,
+            integrity_mode="off",
+        )
+    )
+    service.boot()
+    release = asyncio.Event()
+    release_sync = threading.Event()
+    entered = threading.Event()
+    sending = asyncio.Event()
+    calls = []
+
+    def sync(**kwargs: object) -> None:
+        calls.append("sync")
+        entered.set()
+        assert release_sync.wait(60)
+        with pytest.raises(OperationInvalidated):
+            assert_current_lease()
+        calls.append("sync-fenced")
+
+    async def deliver(*args: object, **kwargs: object) -> None:
+        calls.append("delivery")
+        sending.set()
+        await release.wait()
+        with pytest.raises(OperationInvalidated):
+            assert_current_lease()
+        calls.append("delivery-fenced")
+
+    cognition = AsyncMock(return_value="cognition_committed")
+    monkeypatch.setattr(service, "cognition", Mock(run_once=cognition))
+    monkeypatch.setattr(service, "_event_loop", asyncio.get_running_loop())
+    monkeypatch.setattr(service.http.common_knowledge, "sync_due", sync)
+    monkeypatch.setattr(service.http.deliveries, "deliver_pending", deliver)
+    try:
+        for _ in range(2):
+            assert await asyncio.wait_for(service._active_tick(), 20) == "cognition_committed"
+        await asyncio.wait_for(sending.wait(), 5)
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert sorted(calls) == ["delivery", "sync"] and cognition.await_count == 2
+        service.kernel.admission.begin_drain()
+        draining = asyncio.create_task(service._drain_external_work())
+        await asyncio.sleep(0)
+        assert not draining.done()
+        release.set()
+        release_sync.set()
+        await asyncio.wait_for(draining, 10)
+        assert sorted(calls) == ["delivery", "delivery-fenced", "sync", "sync-fenced"]
+        assert service.kernel.admission.active_operations == 0
+    finally:
+        release.set()
+        release_sync.set()
+        service.kernel.admission.begin_drain()
+        await service._drain_external_work()
+        service.http.close()
+        service.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_external_failure_is_observed_before_replacement() -> None:
+    service = object.__new__(NoyraService)
+    service._event_loop = asyncio.get_running_loop()
+    service._external_work = {}
+    sends = []
+
+    async def batch(kind: str, epoch: int) -> None:
+        if kind == "interaction_delivery":
+            sends.append(epoch)
+            raise RuntimeError("synthetic delivery error")
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(service, "_external_batch", batch)
+        await service._dispatch_external_work(1)
+        await asyncio.sleep(0)
+        with pytest.raises(RuntimeError, match="synthetic delivery error"):
+            await service._dispatch_external_work(1)
+        await service._drain_external_work()
+        assert sends == [1]

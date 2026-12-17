@@ -2045,6 +2045,7 @@ class NoyraService:
         self._stop_event: asyncio.Event | None = None
         self._integrity_worker: asyncio.Task[Any] | None = None
         self._thread_workers: set[asyncio.Task[Any]] = set()
+        self._external_work: dict[str, asyncio.Task[None]] = {}
         self._boot_recovery_pending = False
         self._boot_recovery_restart_required = False
         self._last_retention_run_at: datetime | None = None
@@ -2590,6 +2591,7 @@ class NoyraService:
             # blocking join outside the service event loop so a handler that
             # is synchronously waiting on ``run_coroutine_threadsafe`` can
             # finish its coroutine while shutdown drains it.
+            await self._drain_external_work()
             await self._tracked_to_thread(self.http.close)
             await self._drain_thread_workers()
             if self.cognition is not None:
@@ -2827,6 +2829,70 @@ class NoyraService:
             self.http.runtime_observer.invalidate()
         return None
 
+    async def _external_batch(self, kind: str, epoch: int) -> None:
+        # A batch can span ticks, never a pause/resume or ownership change.
+        started = time.monotonic()
+        try:
+            with self.kernel.admission.operation(kind) as lease, bind_lease(lease):
+                if lease.epoch != epoch:
+                    return
+                lease.assert_current()
+                if kind == "knowledge_sync":
+                    await self._tracked_to_thread(
+                        self.http.common_knowledge.sync_due,
+                        yield_after=1.0,
+                        checkpoint=lease.assert_current,
+                    )
+                else:
+                    await self.http.deliveries.deliver_pending(
+                        self.kernel.subject_id, yield_after=1.0
+                    )
+        except OperationInvalidated:
+            return
+        except Exception as error:
+            if kind != "knowledge_sync":
+                # Preserve delivery failures for the autonomy loop rather than
+                # silently starting a replacement after an unexpected error.
+                raise
+            LOGGER.warning("External maintenance deferred: %s (%s)", kind, type(error).__name__)
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed >= 3:
+                LOGGER.info("Slow external maintenance: %s %.3fs", kind, elapsed)
+
+    async def _dispatch_external_work(self, epoch: int) -> None:
+        # Only run() owns a persistent event loop and a shutdown join. Direct
+        # one-shot ticks must not leave tasks behind when their loop closes.
+        for kind in ("knowledge_sync", "interaction_delivery"):
+            if self._event_loop is None:
+                await self._external_batch(kind, epoch)
+                continue
+            prior = self._external_work.get(kind)
+            if prior is not None:
+                if not prior.done():
+                    continue
+                del self._external_work[kind]
+                if not prior.cancelled():
+                    prior.result()
+            self._external_work[kind] = asyncio.create_task(
+                self._external_batch(kind, epoch), name="noyra-" + kind
+            )
+
+    async def _drain_external_work(self) -> None:
+        # Never cancel a send to make a shutdown deadline. The transport owns
+        # its timeout and the durable outcome of any already dispatched request.
+        for task in tuple(self._external_work.values()):
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not task.cancelled() and (error := task.exception()) is not None:
+                LOGGER.warning("External maintenance stopped: %s", type(error).__name__)
+        self._external_work.clear()
+
     async def _active_tick(self) -> str | None:
         if self._integrity_stop.is_set():
             return "shutdown_pending"
@@ -2941,18 +3007,6 @@ class NoyraService:
                 # Refresh the free-space sample along with the live recovery signal.
                 self.http.runtime_observer.invalidate()
             maintenance_start = time.monotonic()
-            try:
-                with bind_lease(lease):
-                    await self._tracked_to_thread(
-                        self.http.common_knowledge.sync_due,
-                        yield_after=1.0,
-                        checkpoint=lease.assert_current,
-                    )
-                lease.assert_current()
-            except OperationInvalidated:
-                return "shutdown_pending"
-            except Exception as error:
-                LOGGER.warning("common knowledge sync deferred: %s", type(error).__name__)
             with bind_lease(lease):
                 await self._tracked_to_thread(
                     self.http.wallet_economy.maintain_expired_bounties,
@@ -2975,16 +3029,10 @@ class NoyraService:
                         limit=20,
                     )
                 lease.assert_current()
-            delivery_start = time.monotonic()
-            with bind_lease(lease):
-                await self.http.deliveries.deliver_pending(self.kernel.subject_id, yield_after=1.0)
-            finished = time.monotonic()
-            if finished - maintenance_start >= 3:
-                LOGGER.info(
-                    "Slow pre-cognition work: maintenance=%.3fs delivery=%.3fs",
-                    delivery_start - maintenance_start,
-                    finished - delivery_start,
-                )
+            await self._dispatch_external_work(lease.epoch)
+            elapsed = time.monotonic() - maintenance_start
+            if elapsed >= 3:
+                LOGGER.info("Slow pre-cognition work: %.3fs", elapsed)
             lease.assert_current()
             if cognition_capacity_blocked:
                 return "evidence_capacity_reached"
