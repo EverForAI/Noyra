@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import logging
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -881,6 +882,9 @@ class CommonKnowledgeStore:
         bounded = None if limit is None else max(1, min(limit, 100))
         usable: list[CommonKnowledgePackage] = []
         cursor: tuple[str, str] | None = None
+        # Limit verified candidates as well as output. Unbounded integrity
+        # callers still traverse every page. One lookahead detects truncation.
+        remaining = None if bounded is None else max(32, 4 * bounded)
         while bounded is None or len(usable) < bounded:
             params: list[Any] = [self.subject_id]
             clause = ""
@@ -890,7 +894,8 @@ class CommonKnowledgeStore:
             if cursor is not None:
                 clause += " AND (p.created_at < ? OR (p.created_at = ? AND p.package_id < ?))"
                 params.extend((cursor[0], cursor[0], cursor[1]))
-            params.append(32)
+            size = 32 if remaining is None else min(32, remaining)
+            params.append(size + 1)
             with self.database.connection() as connection:
                 rows = connection.execute(
                     "SELECT p.package_id,p.created_at FROM common_knowledge_packages p "
@@ -902,6 +907,8 @@ class CommonKnowledgeStore:
                 ).fetchall()
                 if not rows:
                     break
+                more = len(rows) > size
+                rows = rows[:size]
                 cursor = (str(rows[-1]["created_at"]), str(rows[-1]["package_id"]))
                 for row in rows:
                     package_row = connection.execute(
@@ -917,8 +924,16 @@ class CommonKnowledgeStore:
                         usable.append(record)
                         if bounded is not None and len(usable) >= bounded:
                             break
-            if len(rows) < 32:
+            if not more:
                 break
+            if remaining is not None and bounded is not None:
+                remaining -= len(rows)
+                if not remaining:
+                    if len(usable) < bounded:
+                        logging.getLogger(__name__).info(
+                            "Knowledge advisory sample incomplete: scan budget reached"
+                        )
+                    break
         return usable
 
     def advisories(

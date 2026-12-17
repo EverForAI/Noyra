@@ -484,11 +484,9 @@ class AutonomousResearch:
 
     def _active_goals(self, binding: tuple[str, str, str] | None = None) -> list[GoalRecord]:
         binding = binding or self._project_binding
-        return [
-            goal
-            for goal in self.goals.ranked(self.subject_id, statuses=("active",))
-            if goal.origin != "human_proposal" and (binding is None or goal.goal_id == binding[2])
-        ][:8]
+        return self.goals.top_ranked(
+            self.subject_id, limit=8, autonomous=True, goal_id=binding[2] if binding else None
+        )
 
     def _context(
         self, goals: list[GoalRecord], providers: list[SearchProviderRecord]

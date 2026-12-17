@@ -338,6 +338,8 @@ def test_poll_hash_drift_and_missing_schema_fail_closed(
         connection.execute("UPDATE world_poll_state SET checks=500")
     with pytest.raises(IntegrityError):
         SourcePollStore(database).last_checked_at(SUBJECT, source.source_id)
+    with pytest.raises(IntegrityError):
+        SourcePollStore(database).last_checked_batch(SUBJECT, [source.source_id])
     with database.transaction() as connection:
         connection.execute("DROP TABLE world_poll_state")
     with pytest.raises(sqlite3.OperationalError):
@@ -1045,3 +1047,20 @@ def test_inflight_wall_clock_regression_rolls_back_new_data_then_recovers_once(
     assert store.ingest(
         SUBJECT, source.source_id, document(source, rss(item(), item("new")), T3)
     ) == (None, False)
+
+
+def test_poll_batch_one_snapshot_with_legacy_and_missing_sources(
+    context: tuple[Database, SourceRecord, ObservationStore],
+) -> None:
+    db, source, store = context
+    store.ingest(SUBJECT, source.source_id, document(source, rss(item())))
+    polls = SourcePollStore(db)
+    polls.failed(SUBJECT, source.source_id, T2)
+    ids = [f"missing-{n}" for n in range(1024)] + [source.source_id] * 2
+    with patch.object(db, "read_transaction", wraps=db.read_transaction) as reads:
+        result = polls.last_checked_batch(SUBJECT, ids)
+        assert reads.call_count == 1 and len(result) == 1025
+        assert result[source.source_id] == T2 and result[ids[0]] is None
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM world_poll_state")
+    assert polls.last_checked_batch(SUBJECT, ids)[source.source_id] == T1

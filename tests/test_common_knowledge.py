@@ -204,3 +204,36 @@ def test_trusted_key_is_bound_to_the_signed_publisher_subject() -> None:
         finally:
             reader_kernel.close()
             publisher_kernel.close()
+
+
+def test_advice_scan_budget_does_not_limit_full_verification(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    from unittest.mock import MagicMock
+
+    kernel, reader = make_store(tmp_path, "Noyra-advice-bound")
+    rows = [{"package_id": str(i), "created_at": "same"} for i in range(33)]
+    conn = MagicMock()
+
+    def execute(query: str, params: tuple[object, ...]) -> MagicMock:
+        result = MagicMock()
+        if "JOIN common_knowledge_imports" in query:
+            result.fetchall.return_value = rows if len(params) == 2 else rows[32:]
+        else:
+            result.fetchone.return_value = {"package_id": params[0]}
+        return result
+
+    conn.execute.side_effect = execute
+    with (
+        patch.object(reader.database, "connection") as connect,
+        patch.object(reader, "_record_from_row", side_effect=lambda row: row),
+        patch.object(reader, "_verify_record", return_value=False) as verify,
+        caplog.at_level(logging.INFO),
+    ):
+        connect.return_value.__enter__.return_value = conn
+        assert reader.usable(limit=1) == [] and verify.call_count == 32
+        assert "scan budget reached" in caplog.text
+        verify.reset_mock()
+        assert reader.usable() == [] and verify.call_count == 33
+    kernel.close()

@@ -388,3 +388,33 @@ def test_corrupt_history_is_not_ignored_to_start_a_new_round(case: Case, older: 
         assert connection.execute("SELECT COUNT(*) FROM memory_consolidation_runs").fetchone()[
             0
         ] == (2 if older else 1)
+
+
+def test_stale_cluster_work_is_linear_and_preserves_summary(case: Case) -> None:
+    store = MemoryStore(case.database, clock=case.clock)
+    event = EventStore(case.database).append(
+        case.subject, "experience", "synthetic", {}, occurred_at=case.clock()
+    )
+    ids = [
+        store.create(
+            case.subject,
+            "episodic",
+            f"stale item {i}",
+            salience=0.1,
+            confidence=0.2,
+            source_event_ids=(event.event_id,),
+        ).memory_id
+        for i in range(32)
+    ]
+    case.now += timedelta(days=200)
+    worker = MemoryConsolidator(
+        case.database, case.subject, clock=case.clock, minimum_active_memories=0
+    )
+    with patch.object(worker, "_parse_time", wraps=worker._parse_time) as parsed:
+        worker.run_due()
+        assert parsed.call_count <= 2 * len(ids) + 2
+    with case.database.connection() as db:
+        assert [
+            row[0] for row in db.execute("SELECT content FROM memories WHERE status='active'")
+        ] == ["Consolidated memory cluster: " + ", ".join(sorted(ids)[:8])]
+    store.verify_lifecycle_integrity(case.subject)

@@ -276,11 +276,7 @@ class ActionDeliberation:
         return len(rows)
 
     def _active_goals(self) -> list[GoalRecord]:
-        return [
-            goal
-            for goal in self.goals.ranked(self.subject_id, statuses=("active",))
-            if goal.origin != "human_proposal"
-        ][:8]
+        return self.goals.top_ranked(self.subject_id, limit=8, autonomous=True)
 
     def _authorized_sources(self) -> list[SourceRecord]:
         return [

@@ -1447,11 +1447,7 @@ class AutonomousProjectManager:
         return f"autonomous_project_{project.status}"
 
     def _formation_context(self) -> _FormationContext:
-        goals = [
-            goal
-            for goal in self.goals.ranked(self.subject_id, statuses=("active",))
-            if goal.origin != "human_proposal"
-        ][:8]
+        goals = self.goals.top_ranked(self.subject_id, limit=8, autonomous=True)
         with self.database.connection() as connection:
             existing_goal_ids = {
                 str(row["goal_id"])

@@ -109,6 +109,18 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
         governance = self.governance(FakeProvider([]))
         goals = governance._eligible_goals()
         self.assertEqual(len(goals), 12)
+        statuses = ("active", "candidate", "paused", "reconsidering")
+        baseline = goal_store.ranked(self.subject_id, statuses=statuses)
+        self.assertEqual(goals, sorted(baseline, key=lambda g: g.status != "active")[:12])
+        self.assertEqual(
+            goal_store.top_ranked(self.subject_id, limit=8, statuses=statuses), baseline[:8]
+        )
+        self.assertEqual(
+            goal_store.top_ranked(
+                self.subject_id, limit=1, statuses=statuses, goal_id=baseline[-1].goal_id
+            ),
+            [baseline[-1]],
+        )
         legacy_query = " ".join(f"{goal.title} {goal.description}" for goal in goals)
         self.assertGreater(len(legacy_query), MAX_RECALL_QUERY_CHARS)
         query = governance._memory_recall_query(goals)

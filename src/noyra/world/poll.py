@@ -113,6 +113,35 @@ class SourcePollStore:
             raise IntegrityError(f"{context} history is inconsistent")
         return payload
 
+    def last_checked_batch(self, subject_id: str, source_ids: list[str]) -> dict[str, str | None]:
+        """One read snapshot; absent poll rows alone may use legacy observations."""
+        result: dict[str, str | None] = dict.fromkeys(source_ids)
+        ids = list(result)
+        if not ids:
+            return result
+        with self.database.read_transaction() as connection:
+            for start in range(0, len(ids), 128):
+                batch = ids[start : start + 128]
+                markers = ",".join("?" for _ in batch)
+                for row in connection.execute(
+                    "SELECT p.*,s.subject_id AS source_subject_id FROM world_poll_state p "
+                    "LEFT JOIN world_sources s ON s.source_id=p.source_id "
+                    f"WHERE p.source_id IN ({markers}) AND (p.subject_id=? OR s.subject_id=?)",
+                    (*batch, subject_id, subject_id),
+                ):
+                    state = self.verified_payload(row, subject_id)
+                    result[row["source_id"]] = str(state["last_attempt_at"])
+                missing = [sid for sid in batch if result[sid] is None]
+                if missing:
+                    markers = ",".join("?" for _ in missing)
+                    for sid, stamp in connection.execute(
+                        "SELECT source_id,MAX(fetched_at) FROM observations WHERE subject_id=? "
+                        f"AND source_id IN ({markers}) GROUP BY source_id",
+                        (subject_id, *missing),
+                    ):
+                        result[sid] = stamp
+        return result
+
     def last_checked_at(self, subject_id: str, source_id: str) -> str | None:
         with self.database.connection() as connection:
             state = self._read(connection, subject_id, source_id)

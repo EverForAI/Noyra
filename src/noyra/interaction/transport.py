@@ -1635,7 +1635,12 @@ class DeliveryDispatcher:
             raise PermissionError("private push consent withdrawn")
         return str(consent[0])
 
-    async def deliver_pending(self, subject_id: str, *, limit: int = 10) -> list[DeliveryRecord]:
+    async def deliver_pending(
+        self, subject_id: str, *, limit: int = 10, yield_after: float | None = None
+    ) -> list[DeliveryRecord]:
+        # Never cancel a dispatched request to meet a scheduling budget.
+        # Recheck between receipts and leave the remaining rows untouched.
+        deadline = None if yield_after is None else time.monotonic() + yield_after
         if self._closed:
             raise asyncio.CancelledError
         if subject_id not in self._recovered_subjects:
@@ -1661,6 +1666,8 @@ class DeliveryDispatcher:
         for row in rows:
             if self._closed:
                 raise asyncio.CancelledError
+            if results and deadline is not None and time.monotonic() >= deadline:
+                break
             results.append(await self._deliver(self.get_delivery(str(row["delivery_id"]))))
         return results
 

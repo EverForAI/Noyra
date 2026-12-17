@@ -1084,19 +1084,20 @@ class CognitionCycle:
     def _select_source(self) -> SourceRecord | None:
         self._source_wait_reason = "world_sources_waiting"
         now = self._parse_time(self.clock())
-        candidates: list[tuple[datetime | None, SourceRecord]] = []
-        for source in self.sources.active(self.subject_id):
-            if not self.capabilities.allows(
-                self.subject_id,
-                "web_read",
-                source.url,
-                side_effect=False,
-                now=self.clock(),
-            ):
-                continue
-            checked = SourcePollStore(self.kernel.database).last_checked_at(
-                self.subject_id, source.source_id
+        authorized = [
+            source
+            for source in self.sources.active(self.subject_id)
+            if self.capabilities.allows(
+                self.subject_id, "web_read", source.url, side_effect=False, now=self.clock()
             )
+        ]
+        checks = SourcePollStore(self.kernel.database).last_checked_batch(
+            self.subject_id, [s.source_id for s in authorized]
+        )
+        best: SourceRecord | None = None
+        best_key: tuple[bool, datetime, float, str] | None = None
+        for source in authorized:
+            checked = checks[source.source_id]
             last = self._parse_time(checked) if checked else None
             # Retain an honest history high-water mark after wall-clock rollback.
             # Do not repeatedly fetch data that cannot be committed in order.
@@ -1106,18 +1107,15 @@ class CognitionCycle:
             interval = self.settings.source_refresh_seconds
             remaining = 0.0 if last is None else interval - (now - last).total_seconds()
             if self._poll_clock.ready(source.source_id, str(checked) + str(interval), remaining):
-                candidates.append((last, source))
-        if not candidates:
-            return None
-        candidates.sort(
-            key=lambda item: (
-                item[0] is not None,
-                item[0] or datetime.min.replace(tzinfo=UTC),
-                -item[1].trust_score,
-                item[1].source_id,
-            )
-        )
-        return candidates[0][1]
+                key = (
+                    last is not None,
+                    last or datetime.min.replace(tzinfo=UTC),
+                    -source.trust_score,
+                    source.source_id,
+                )
+                if best_key is None or key < best_key:
+                    best_key, best = key, source
+        return best
 
     def _pending_observation(self) -> ObservationRecord | None:
         with self.kernel.database.connection() as connection:
@@ -1330,10 +1328,11 @@ class CognitionCycle:
                 "priority": item.priority,
                 "commitment": item.commitment,
             }
-            for item in self.goals.ranked(
+            for item in self.goals.top_ranked(
                 self.subject_id,
                 statuses=("active", "candidate", "reconsidering"),
-            )[:8]
+                limit=8,
+            )
         ]
         recall_parts = [observation.title or "", observation.content[:2_000]]
         recall_parts.extend(str(goal["title"]) for goal in goals)
