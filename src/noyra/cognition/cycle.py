@@ -1083,14 +1083,13 @@ class CognitionCycle:
 
     def _select_source(self) -> SourceRecord | None:
         self._source_wait_reason = "world_sources_waiting"
-        now = self._parse_time(self.clock())
-        authorized = [
-            source
-            for source in self.sources.active(self.subject_id)
-            if self.capabilities.allows(
-                self.subject_id, "web_read", source.url, side_effect=False, now=self.clock()
-            )
-        ]
+        stamp = self.clock()
+        now = self._parse_time(stamp)
+        active = self.sources.active(self.subject_id)
+        eligible = self.capabilities.web_read_candidates(
+            self.subject_id, [s.url for s in active], now=stamp
+        )
+        authorized = [s for s in active if s.url in eligible]
         checks = SourcePollStore(self.kernel.database).last_checked_batch(
             self.subject_id, [s.source_id for s in authorized]
         )

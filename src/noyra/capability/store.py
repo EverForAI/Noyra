@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -221,11 +222,48 @@ class CapabilityStore:
         approval_id: str | None,
         current: datetime,
     ) -> Any:
+        rows = cls._active_grants(connection, subject_id, capability_type)
+        return cls._match_grant(
+            connection, rows, capability_type, resource, side_effect, current, {}
+        )
+
+    @staticmethod
+    def _active_grants(connection: Any, subject_id: str, capability_type: str) -> Sequence[Any]:
         rows = connection.execute(
             "SELECT * FROM capability_grants WHERE subject_id = ? "
             "AND capability_type = ? AND status = 'active' ORDER BY created_at",
             (subject_id, capability_type),
         ).fetchall()
+        return list(rows)
+
+    def web_read_candidates(self, subject_id: str, urls: Sequence[str], *, now: str) -> set[str]:
+        """One read-only scheduling snapshot. Never substitutes for use() at dispatch."""
+        if not urls:
+            return set()
+        current = self._parse_time(now)
+        rates: dict[str, bool] = {}
+        with self.database.read_transaction() as connection:
+            rows = self._active_grants(connection, subject_id, "web_read")
+            return {
+                url
+                for url in urls
+                if isinstance(url, str)
+                and url.strip()
+                and self._match_grant(connection, rows, "web_read", url, False, current, rates)
+                is not None
+            }
+
+    @classmethod
+    def _match_grant(
+        cls,
+        connection: Any,
+        rows: Sequence[Any],
+        capability_type: str,
+        resource: str,
+        side_effect: bool,
+        current: datetime,
+        rates: dict[str, bool],
+    ) -> Any:
         for row in rows:
             # Authorization decisions must be based on the same strictly
             # validated, integrity-checked state returned by get/list/use.
@@ -244,12 +282,16 @@ class CapabilityStore:
             if not cls._scope_matches(row["capability_type"], row["scope_json"], resource):
                 continue
             if int(row["rate_limit_per_hour"]) > 0:
-                cutoff = (current - timedelta(hours=1)).isoformat(timespec="milliseconds")
-                used = connection.execute(
-                    "SELECT COUNT(*) FROM capability_uses WHERE grant_id = ? AND created_at > ?",
-                    (row["grant_id"], cutoff),
-                ).fetchone()[0]
-                if int(used) >= int(row["rate_limit_per_hour"]):
+                grant_id = row["grant_id"]
+                if grant_id not in rates:
+                    cutoff = (current - timedelta(hours=1)).isoformat(timespec="milliseconds")
+                    used = connection.execute(
+                        "SELECT COUNT(*) FROM capability_uses "
+                        "WHERE grant_id = ? AND created_at > ?",
+                        (grant_id, cutoff),
+                    ).fetchone()[0]
+                    rates[grant_id] = int(used) < int(row["rate_limit_per_hour"])
+                if not rates[grant_id]:
                     continue
             return row
         return None

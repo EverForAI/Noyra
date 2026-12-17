@@ -4,6 +4,7 @@ import base64
 import ipaddress
 import logging
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1145,6 +1146,7 @@ class CommonKnowledgeStore:
         *,
         client: CommonKnowledgeClientProtocol | None = None,
         max_events: int = 100,
+        deadline: float | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> CommonKnowledgeSyncResult:
         if not 1 <= max_events <= 1_000:
@@ -1202,7 +1204,11 @@ class CommonKnowledgeStore:
             latest_sequence, remote_etag = self._verify_discovery(peer_row, discovery)
             if latest_sequence < cursor:
                 raise IntegrityError("common knowledge peer cursor moved backwards")
+            # Always allow one event. Stop only after an atomic cursor advance;
+            # a partial run must not publish the final feed ETag.
             while cursor < latest_sequence and discovered < max_events:
+                if discovered and deadline is not None and time.monotonic() >= deadline:
+                    break
                 check()
                 page = active_client.feed(
                     cursor=cursor,
@@ -1218,7 +1224,9 @@ class CommonKnowledgeStore:
                 if not events:
                     raise IntegrityError("common knowledge peer feed ended before its cursor")
                 for event in events:
-                    if discovered >= max_events:
+                    if discovered >= max_events or (
+                        discovered and deadline is not None and time.monotonic() >= deadline
+                    ):
                         break
                     check()
                     sequence = self._apply_remote_event(
@@ -1273,8 +1281,10 @@ class CommonKnowledgeStore:
         *,
         max_peers: int = 2,
         max_events_per_peer: int = 100,
+        yield_after: float | None = None,
         checkpoint: Callable[[], None] | None = None,
     ) -> int:
+        deadline = None if yield_after is None else time.monotonic() + yield_after
         now = self.clock()
         if checkpoint is not None:
             checkpoint()
@@ -1286,13 +1296,16 @@ class CommonKnowledgeStore:
                 (self.subject_id, now, max(1, min(max_peers, 8))),
             ).fetchall()
         completed = 0
-        for row in rows:
+        for index, row in enumerate(rows):
+            if index and deadline is not None and time.monotonic() >= deadline:
+                break
             if checkpoint is not None:
                 checkpoint()
             try:
                 self.sync_peer(
                     str(row["peer_id"]),
                     max_events=max_events_per_peer,
+                    deadline=deadline,
                     checkpoint=checkpoint,
                 )
             except CommonKnowledgeSyncError:

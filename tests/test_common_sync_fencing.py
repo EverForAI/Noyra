@@ -466,3 +466,37 @@ def test_late_failure_preserves_changed_peer_configuration(tmp_path: Path, withd
     finally:
         rk.close()
         pk.close()
+
+
+def test_expired_batch_yields_after_one_atomic_event_then_resumes(tmp_path: Path) -> None:
+    pk, publisher = _store(tmp_path, "publisher-budget")
+    rk, reader = _store(tmp_path, "reader-budget")
+    try:
+        publisher.publish(_proposal("one"))
+        publisher.publish(_proposal("two"))
+        peer = reader.register_peer(
+            CommonKnowledgePeerInput(
+                label="peer",
+                endpoint="https://example.com",
+                publisher_subject_id=publisher.subject_id,
+                public_key=publisher.public_key,
+            ),
+            actor="operator",
+        )
+        first = reader.sync_peer(peer.peer_id, client=_PublisherClient(publisher), deadline=0)
+        assert (first.outcome, first.cursor_after, first.imported, first.remote_etag) == (
+            "partial",
+            1,
+            1,
+            None,
+        )
+        second = reader.sync_peer(peer.peer_id, client=_PublisherClient(publisher))
+        assert (second.outcome, second.cursor_before, second.cursor_after, second.imported) == (
+            "succeeded",
+            1,
+            2,
+            1,
+        )
+    finally:
+        rk.close()
+        pk.close()

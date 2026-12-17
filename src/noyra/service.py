@@ -2945,6 +2945,7 @@ class NoyraService:
                 with bind_lease(lease):
                     await self._tracked_to_thread(
                         self.http.common_knowledge.sync_due,
+                        yield_after=1.0,
                         checkpoint=lease.assert_current,
                     )
                 lease.assert_current()

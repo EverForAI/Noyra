@@ -418,3 +418,61 @@ def test_stale_cluster_work_is_linear_and_preserves_summary(case: Case) -> None:
             row[0] for row in db.execute("SELECT content FROM memories WHERE status='active'")
         ] == ["Consolidated memory cluster: " + ", ".join(sorted(ids)[:8])]
     store.verify_lifecycle_integrity(case.subject)
+
+
+def test_changed_winner_cannot_archive_a_distinct_memory(case: Case) -> None:
+    first = case.memory("shared content", salience=0.1)
+    winner = case.memory("SHARED   content", salience=0.9)
+    worker = case.worker()
+    plan = worker._candidates
+    store = MemoryStore(case.database, clock=case.clock)
+
+    def change() -> Any:
+        result = plan()
+        store.revise(
+            winner.memory_id,
+            content="entirely different",
+            salience=0.9,
+            confidence=0.8,
+            status="active",
+            reason="corrected before commit",
+            source_event_ids=store.source_event_ids(winner.memory_id),
+        )
+        return result
+
+    with patch.object(worker, "_candidates", side_effect=change):
+        assert worker.run_due() is None
+    assert worker.latest() is None
+    assert store.get(first.memory_id).status == "active"
+    assert case.worker().run_due() == "memory_consolidation_no_change"
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_cross_page_duplicates_and_interrupted_apply_replay_once(case: Case) -> None:
+    first = case.memory("repeated fact", salience=0.1)
+    case.memory("other fact")
+    winner = case.memory("Repeated    FACT", salience=0.9)
+    worker = case.worker()
+    before = snapshot(case)
+    original = worker._recheck_pages
+
+    def interrupt(*args: Any) -> Any:
+        for number, item in enumerate(original(*args)):
+            if number == 2:
+                raise RuntimeError("page interruption")
+            yield item
+
+    with patch("noyra.mind.consolidation._PAGE_SIZE", 1):
+        assert all(not c.memory.content for c in worker._candidates())
+        with (
+            patch.object(worker, "_recheck_pages", side_effect=interrupt),
+            pytest.raises(RuntimeError, match="page interruption"),
+        ):
+            worker.run_due()
+        assert snapshot(case) == before
+        assert case.worker().run_due() == "memory_consolidation_committed"
+        assert case.worker().run_due() is None
+    store = MemoryStore(case.database)
+    assert store.get(first.memory_id).status == "archived"
+    assert store.get(winner.memory_id).status == "active"
+    store.verify_lifecycle_integrity(case.subject)

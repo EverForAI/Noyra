@@ -43,6 +43,36 @@ class CapabilityTestCase(unittest.TestCase):
         self.kernel.close()
         self.temp_dir.cleanup()
 
+    def test_web_selection_snapshot_never_reserves_or_reuses_spent_grants(self: Self) -> None:
+        from unittest.mock import patch
+
+        from noyra.core.types import utc_now
+
+        now = utc_now()
+        urls = [f"https://example.com/{i}" for i in range(1000)]
+        extra = ["https://other.example/", "http://example.com/"]
+        store = self.capabilities
+        store.grant(
+            self.subject_id,
+            CapabilityGrant(
+                capability_type="web_read",
+                scope={"hosts": ["example.com"]},
+                issuer="fixture",
+                rate_limit_per_hour=1,
+                side_effect=False,
+            ),
+            actor="operator",
+        )
+        with patch.object(
+            store.database, "read_transaction", wraps=store.database.read_transaction
+        ) as reads:
+            assert store.web_read_candidates(self.subject_id, urls + extra, now=now) == set(urls)
+            assert reads.call_count == 1
+        store.use(self.subject_id, "web_read", urls[0], side_effect=False, now=now)
+        assert not store.web_read_candidates(self.subject_id, urls, now=now)
+        with self.assertRaises(CapabilityDeniedError):
+            store.use(self.subject_id, "web_read", urls[-1], side_effect=False, now=now)
+
     def test_authorized_atomic_write_and_read_with_rate_limit(self: Self) -> None:
         with self.assertRaises(ValueError):
             self.capabilities.grant(

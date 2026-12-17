@@ -4,8 +4,8 @@ import json
 import sqlite3
 from bisect import insort
 from collections import defaultdict
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from noyra.core.database import Database
@@ -17,13 +17,19 @@ from noyra.core.types import canonical_json, content_hash, new_id, utc_now
 from .memory import MemoryStore
 from .types import MemoryConsolidationRecord, MemoryRecord
 
+_PAGE_SIZE = 64
 
-@dataclass(frozen=True)
+
+class _SnapshotChanged(Exception):
+    """The selected plan no longer describes the active memory set."""
+
+
+@dataclass(frozen=True, slots=True)
 class _ConsolidationCandidate:
-    memory: MemoryRecord
-    source_event_ids: tuple[str, ...]
+    memory: MemoryRecord  # Metadata only; never retain the body across pages.
+    normalized_hash: str
+    sources_hash: str
     access_count: int
-    last_accessed_at: str | None
 
 
 class MemoryConsolidator:
@@ -55,7 +61,12 @@ class MemoryConsolidator:
         if not self._due_after(latest, self.clock()):
             return None
         candidates = self._candidates()
-        return self._commit(self._round_key(latest), candidates)
+        try:
+            return self._commit(self._round_key(latest), candidates)
+        except _SnapshotChanged:
+            # The entire transaction rolled back, including earlier pages.
+            # Let the next tick replan rather than retrying under contention.
+            return None
 
     @staticmethod
     def _round_key(previous: MemoryConsolidationRecord | None) -> str:
@@ -98,60 +109,86 @@ class MemoryConsolidator:
         elapsed = self._parse_time(now) - self._parse_time(latest.created_at)
         return elapsed.total_seconds() >= self.interval_seconds
 
+    def _rows(self, connection: sqlite3.Connection, ids: list[str] | None = None) -> sqlite3.Cursor:
+        clause = ""
+        if ids is not None:
+            clause = " AND m.memory_id IN (" + ",".join("?" for _ in ids) + ")"
+        return connection.execute(
+            """SELECT m.*, COALESCE((SELECT SUM(a.access_count) FROM memory_accesses a
+                   WHERE a.memory_id=m.memory_id),0) AS total_access_count,
+                   r.source_event_ids_json
+               FROM memories m LEFT JOIN memory_revisions r
+                 ON r.memory_id=m.memory_id AND r.revision_number=m.current_revision
+               WHERE m.subject_id=? AND m.status='active'"""
+            + clause,
+            (self.subject_id, *(ids or [])),
+        )
+
+    @staticmethod
+    def _decode(row: sqlite3.Row) -> tuple[MemoryRecord, tuple[str, ...]]:
+        memory = MemoryStore._from_row(row)
+        if row["source_event_ids_json"] is None:
+            raise IntegrityError(f"memory revision is missing: {memory.memory_id}")
+        sources = json.loads(row["source_event_ids_json"])
+        if not isinstance(sources, list) or not all(isinstance(item, str) for item in sources):
+            raise IntegrityError(f"memory sources are invalid: {memory.memory_id}")
+        return memory, tuple(sources)
+
     def _candidates(self) -> list[_ConsolidationCandidate]:
-        with self.database.connection() as connection:
-            rows = connection.execute(
-                """SELECT m.*, COALESCE(SUM(a.access_count), 0) AS total_access_count,
-                          MAX(a.last_accessed_at) AS last_accessed_at,
-                          r.source_event_ids_json
-                   FROM memories m LEFT JOIN memory_accesses a ON a.memory_id = m.memory_id
-                   LEFT JOIN memory_revisions r
-                     ON r.memory_id = m.memory_id AND r.revision_number = m.current_revision
-                   WHERE m.subject_id = ? AND m.status = 'active'
-                   GROUP BY m.memory_id, r.source_event_ids_json
-                   ORDER BY m.updated_at, m.memory_id""",
-                (self.subject_id,),
-            )
-            candidates = []
-            for row in rows:
-                if row["source_event_ids_json"] is None:
-                    raise IntegrityError(f"memory revision is missing: {row['memory_id']}")
-                sources = json.loads(row["source_event_ids_json"])
-                if not isinstance(sources, list) or not all(
-                    isinstance(item, str) for item in sources
-                ):
-                    raise IntegrityError(f"memory sources are invalid: {row['memory_id']}")
+        candidates = []
+        with self.database.read_transaction() as connection:
+            for row in self._rows(connection):
+                memory, sources = self._decode(row)
+                normalized = " ".join(memory.content.casefold().split())
                 candidates.append(
                     _ConsolidationCandidate(
-                        MemoryStore._from_row(row),
-                        tuple(sources),
+                        replace(memory, content=""),
+                        content_hash(normalized),
+                        content_hash(sources),
                         int(row["total_access_count"]),
-                        row["last_accessed_at"],
                     )
                 )
+        candidates.sort(key=lambda c: (c.memory.updated_at, c.memory.memory_id))
         return candidates
 
+    def _recheck_pages(
+        self, connection: sqlite3.Connection, candidates: list[_ConsolidationCandidate]
+    ) -> Iterator[tuple[_ConsolidationCandidate, MemoryRecord, tuple[str, ...]]]:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM memories WHERE subject_id=? AND status='active'",
+            (self.subject_id,),
+        ).fetchone()[0]
+        if count != len(candidates):
+            raise _SnapshotChanged
+        for offset in range(0, len(candidates), _PAGE_SIZE):
+            page = candidates[offset : offset + _PAGE_SIZE]
+            rows = {
+                row["memory_id"]: row
+                for row in self._rows(connection, [item.memory.memory_id for item in page])
+            }
+            for item in page:
+                row = rows.get(item.memory.memory_id)
+                if row is None:
+                    raise _SnapshotChanged
+                memory, sources = self._decode(row)
+                if (
+                    replace(memory, content="") != item.memory
+                    or content_hash(sources) != item.sources_hash
+                    or int(row["total_access_count"]) != item.access_count
+                ):
+                    raise _SnapshotChanged
+                yield item, memory, sources
+            rows.clear()
+
     def _commit(self, key: str, candidates: list[_ConsolidationCandidate]) -> str | None:
-        by_hash: dict[tuple[str, str], list[_ConsolidationCandidate]] = defaultdict(list)
-        for candidate in candidates:
-            normalized = " ".join(candidate.memory.content.casefold().split())
-            by_hash[(candidate.memory.memory_type, content_hash(normalized))].append(candidate)
-        duplicate_losers: dict[str, str] = {}
-        for group in by_hash.values():
-            if len(group) < 2:
-                continue
-            group.sort(
-                key=lambda item: (
-                    -item.memory.confidence,
-                    -item.memory.salience,
-                    -item.access_count,
-                    item.memory.created_at,
-                    item.memory.memory_id,
-                )
-            )
-            keeper = group[0].memory.memory_id
-            for duplicate in group[1:]:
-                duplicate_losers[duplicate.memory.memory_id] = keeper
+        # Compute one global winner, including duplicates on opposite pages.
+        winners: dict[tuple[str, str], tuple[float, float, int, str, str]] = {}
+        for item in candidates:
+            m = item.memory
+            group = (m.memory_type, item.normalized_hash)
+            rank = (-m.confidence, -m.salience, -item.access_count, m.created_at, m.memory_id)
+            if group not in winners or rank < winners[group]:
+                winners[group] = rank
 
         archived: list[str] = []
         strengthened: list[str] = []
@@ -203,9 +240,7 @@ class MemoryConsolidator:
                 event_id=None,
             )
             dispositions: list[tuple[str, str | None, str, str]] = []
-            for candidate in candidates:
-                memory = candidate.memory
-                revision_sources = candidate.source_event_ids
+            for candidate, memory, revision_sources in self._recheck_pages(connection, candidates):
                 if len(revision_sources) < MAX_SOURCE_EVENT_IDS:
                     revision_sources = (*revision_sources, event.event_id)
                 # At capacity the consolidation run and member still record the operation.
@@ -213,8 +248,8 @@ class MemoryConsolidator:
                     0.0,
                     (current - self._parse_time(memory.updated_at)).total_seconds() / 86_400,
                 )
-                duplicate_keeper = duplicate_losers.get(memory.memory_id)
-                if duplicate_keeper is not None:
+                duplicate_keeper = winners[(memory.memory_type, candidate.normalized_hash)][-1]
+                if duplicate_keeper != memory.memory_id:
                     self.memories._revise_connection(
                         connection,
                         memory.memory_id,
