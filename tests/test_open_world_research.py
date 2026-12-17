@@ -625,6 +625,72 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(research.eligible)
         self.assertFalse(next(item for item in candidates if item.strategy == "action").eligible)
 
+    async def test_exploration_trace_survives_reopen_and_exposes_no_private_data(self) -> None:
+        from noyra.cognition.exploration_trace import exploration_trace
+        from noyra.cognition.result_kinds import track_decision
+        from noyra.core.runtime_observation import RuntimeObserver
+
+        self.grant()
+        research, provider = self.researcher()
+        control = MetacognitiveControl(self.db, self.subject, CognitionSettings(enabled=False))
+        candidate = next(c for c in control._candidates()[0] if c.strategy == "research")
+        decision = control._commit_decision(candidate, 0.5, 0.0)
+        with track_decision(decision.decision_id):
+            result = await research.run_due()
+            assert result == "research_accepted"
+            control.record_result(result)
+        record = research.latest()
+        assert record is not None
+        before = (len(self.requests), len(provider.requests))
+        with self.db.read_transaction() as db:
+            db.execute("PRAGMA query_only=ON")
+            sample = exploration_trace(db, self.subject, None, float("inf"))
+            assert db.total_changes == 0
+            assert exploration_trace(db, "other", None, float("inf"))["runs"] == []
+            with self.assertRaises(TimeoutError):
+                exploration_trace(db, self.subject, None, 0)
+        trace = sample["runs"][0]
+        assert trace["suggested"] == trace["actual"] and trace["verified"]
+        assert trace["reads"] == trace["distinct"] == 1 and trace["analyzed"] == 0
+        assert trace["support"] is None and trace["counter"] is None
+        assert trace["benefit"] == "pending_evaluation"
+        for private in (
+            self.subject,
+            record.research_id,
+            self.goal.goal_id,
+            decision.decision_id,
+            "first.example",
+            self.goal.title,
+        ):
+            assert private not in json.dumps(sample)
+        observed = RuntimeObserver(self.db.path, self.root, self.subject).snapshot(
+            cognition_enabled=True, interval_seconds=30
+        )
+        assert observed["exploration"]["runs"][0]["reads"] == 1
+        from noyra.core.goal_evidence import Receipt, ReviewHistory
+
+        oid = self.rounds()[-1]["readings"][0]["observation_id"]
+        ObservationStore(self.db).mark(oid, "analyzed", subject_id=self.subject)
+        history = ReviewHistory(complete=True)
+        citation = Receipt(datetime.fromisoformat(record.created_at), 1)
+        history.support[oid] = {"belief": citation}
+        history.counter[oid] = {"belief": citation}
+        reopened = Database(self.db.path, initialize=False)
+        with reopened.read_transaction() as db:
+            after = exploration_trace(db, self.subject, history, float("inf"))["runs"][0]
+            assert after["support"] == after["counter"] == after["analyzed"] == 1
+            assert after["missing_receipts"] == 1 and after["forecasts"] == 0
+            assert after["tokens"] == trace["tokens"]
+        with patch.object(
+            AutonomousResearch, "verified_readings", side_effect=IntegrityError("fixture")
+        ):
+            degraded = RuntimeObserver(self.db.path, self.root, self.subject).snapshot(
+                cognition_enabled=True, interval_seconds=30
+            )
+            assert degraded["database_observation"] == "ok"
+            assert degraded["exploration"] == {"status": "unavailable"}
+        assert (len(self.requests), len(provider.requests)) == before
+
     async def test_read_evidence_survives_database_reopen_and_runtime_export(self) -> None:
         self.grant()
         research, _ = self.researcher()

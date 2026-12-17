@@ -463,6 +463,57 @@ class AutonomousResearch:
         if self._owns_browser_search:
             await self.browser_search.aclose()
 
+    @classmethod
+    def verified_readings(
+        cls, connection: Any, subject_id: str, row: Any
+    ) -> list[dict[str, Any]] | None:
+        """Validate one retained run with the same rules as the full audit."""
+        if row["subject_id"] != subject_id:
+            raise IntegrityError("research subject mismatch")
+        record = cls._from_row(row)
+        plan = cls._json_object(row["plan_json"])
+        if content_hash(plan) != row["plan_hash"]:
+            raise IntegrityError("research plan hash mismatch")
+        accepted = cls._string_list(row["accepted_source_ids_json"], "accepted sources")
+        rounds = cls._json_list(row["rounds_json"], "rounds")
+        if record.result_count != sum(
+            durable_int(item["result_count"], "research round", row["research_id"])
+            for item in rounds
+        ):
+            raise IntegrityError("research result count mismatch")
+        with durable_boundary("research run", row["research_id"]):
+            expected = cls._state_hash(
+                row["planner_call_id"],
+                row["goal_id"],
+                row["status"],
+                row["initial_method"],
+                row["final_method"],
+                row["provider_config_id"],
+                row["query_hash"],
+                tuple(accepted),
+                tuple(rounds),
+                row["plan_hash"],
+                row["created_at"],
+            )
+        if expected != row["state_hash"]:
+            raise IntegrityError("research state hash mismatch")
+        verified = verify_reading_evidence(
+            connection,
+            subject_id,
+            rounds,
+            accepted,
+            goal_id=row["goal_id"],
+            project_id=row["project_id"],
+            phase_id=row["phase_id"],
+        )
+        call = connection.execute(
+            "SELECT subject_id, status FROM model_calls WHERE call_id = ?",
+            (row["planner_call_id"],),
+        ).fetchone()
+        if call is None or call["subject_id"] != subject_id or call["status"] != "succeeded":
+            raise IntegrityError("research planner call is invalid")
+        return list(rounds[-1]["readings"]) if verified else None
+
     def verify_integrity(self) -> int:
         with self.database.connection() as connection:
             rows = connection.execute(
@@ -470,52 +521,7 @@ class AutonomousResearch:
                 (self.subject_id,),
             ).fetchall()
             for row in rows:
-                record = self._from_row(row)
-                plan = self._json_object(row["plan_json"])
-                if content_hash(plan) != row["plan_hash"]:
-                    raise IntegrityError("research plan hash mismatch")
-                accepted = self._string_list(row["accepted_source_ids_json"], "accepted sources")
-                rounds = self._json_list(row["rounds_json"], "rounds")
-                if record.result_count != sum(
-                    durable_int(item["result_count"], "research round", row["research_id"])
-                    for item in rounds
-                ):
-                    raise IntegrityError("research result count mismatch")
-                with durable_boundary("research run", row["research_id"]):
-                    expected = self._state_hash(
-                        row["planner_call_id"],
-                        row["goal_id"],
-                        row["status"],
-                        row["initial_method"],
-                        row["final_method"],
-                        row["provider_config_id"],
-                        row["query_hash"],
-                        tuple(accepted),
-                        tuple(rounds),
-                        row["plan_hash"],
-                        row["created_at"],
-                    )
-                if expected != row["state_hash"]:
-                    raise IntegrityError("research state hash mismatch")
-                verify_reading_evidence(
-                    connection,
-                    self.subject_id,
-                    rounds,
-                    accepted,
-                    goal_id=row["goal_id"],
-                    project_id=row["project_id"],
-                    phase_id=row["phase_id"],
-                )
-                call = connection.execute(
-                    "SELECT subject_id, status FROM model_calls WHERE call_id = ?",
-                    (row["planner_call_id"],),
-                ).fetchone()
-                if (
-                    call is None
-                    or call["subject_id"] != self.subject_id
-                    or call["status"] != "succeeded"
-                ):
-                    raise IntegrityError("research planner call is invalid")
+                self.verified_readings(connection, self.subject_id, row)
             configured_store = getattr(self, "providers", None)
             provider_store = object.__new__(SearchProviderStore)
             provider_store.database = self.database

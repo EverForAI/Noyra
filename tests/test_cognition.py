@@ -1359,6 +1359,34 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._world_attempts(), attempts)
         self.assertEqual(len(provider.requests), 1)
 
+    async def test_exploration_forecast_requires_exact_observation(self: Self) -> None:
+        from noyra.cognition.exploration_trace import _forecasts
+
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(800, 300))]
+        )
+        await self.cycle(provider).run_once()
+        with self.kernel.database.read_transaction() as db:
+            oid = db.execute("SELECT observation_id FROM observations").fetchone()[0]
+            assert _forecasts(db, self.subject_id, oid) == (1, 0)
+            assert _forecasts(db, "other", oid) is None
+            assert _forecasts(db, self.subject_id, "unrelated") is None
+
+            pid = db.execute("SELECT prediction_id FROM predictions").fetchone()[0]
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=3)
+        ).isoformat()
+        self._restart_world_kernel()
+        self.cycle(provider).predictions.resolve(
+            pid,
+            outcome=False,
+            evidence_observation_ids=(oid,),
+            rationale="synthetic negative feedback",
+        )
+        with self.kernel.database.read_transaction() as db:
+            assert _forecasts(db, self.subject_id, oid) == (1, 1)
+        assert len(provider.requests) == 1
+
     async def test_world_commit_recovers_after_goal_seeding_transition_before_cycle_receipt(
         self: Self,
     ) -> None:

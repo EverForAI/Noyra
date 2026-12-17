@@ -1466,3 +1466,16 @@ test("goal progress comparison is conservative and uses fixed display labels", (
   assert.ok(render("review_evidence").includes("不自动下调"));
   assert.ok(!render("<private>").includes("<private>"));
 });
+
+
+test("exploration separates verified reads, review links, settlement and unknown usage", () => {
+  const {sandbox}=observationContext();
+  const run={suggested:"aaaaaaaaaa",actual:"bbbbbbbbbb",benefit:"candidate_sources_only",verified:true,
+    reads:4,clean:3,distinct:2,also_in_newer_runs:1,analyzed:2,support:1,counter:1,forecasts:2,resolved:1,missing_receipts:1,tokens:"590",usage_complete:false,unsettled:1};
+  const render = r => JSON.stringify(sandbox.explorationRows({status:"ok",runs:[r],limit:8,suggested_only:1,truncated:true}));
+  for (const text of ["已截断","发现候选信源","同目标较新轮次","支持引用 1、反证引用 1","已结算 1","用量不完整","不代表预测正确"]) assert.ok(render(run).includes(text),text);
+  assert.ok(render({...run,verified:false}).includes("不推断后续收益"));
+  assert.ok(render({...run,support:null}).includes("信念历史未就绪"));
+  assert.ok(render({...run,resolved:9}).includes("不按零处理"));
+  assert.ok(!render({...run,actual:"private text"}).includes("private text"));
+});

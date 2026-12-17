@@ -546,6 +546,7 @@ src/noyra/cognition/epistemic_recovery.py
 src/noyra/cognition/epistemic_rounds.py
 src/noyra/cognition/execution.py
 src/noyra/cognition/execution_recovery.py
+src/noyra/cognition/exploration_trace.py
 src/noyra/cognition/expression.py
 src/noyra/cognition/governance.py
 src/noyra/cognition/interaction.py

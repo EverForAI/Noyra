@@ -567,6 +567,7 @@ class RuntimeObserver:
             "model_sample": None,
             "waiting_sample": None,
             "queue_sample": {"status": "unavailable"},
+            "exploration": {"status": "unavailable"},
             "attention": None,
             "sleep": {"available": False},
             "evidence_capacity": {"available": False, "blocked": None, "blocking_tables": []},
@@ -953,6 +954,29 @@ class RuntimeObserver:
                 TimeoutError,
             ):
                 pass  # Preserve loop health and leave optional counters unavailable.
+            try:
+                if time.monotonic() < deadline and connection.in_transaction:
+                    from noyra.cognition.exploration_trace import exploration_trace
+
+                    history = (
+                        self._review_history
+                        if result["goal_shadow"].get("review_history") == "complete"
+                        else None
+                    )
+                    result["exploration"] = exploration_trace(
+                        connection, self.subject_id, history, deadline
+                    )
+            except (
+                sqlite3.Error,
+                IntegrityError,
+                KeyError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                RecursionError,
+                TimeoutError,
+            ):
+                pass  # An incomplete trace says nothing about service health.
         except (OSError, sqlite3.Error, IntegrityError):
             # Incomplete queries never masquerade as zero usage or healthy state.
             pass

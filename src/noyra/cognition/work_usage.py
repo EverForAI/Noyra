@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import sqlite3
 from collections import Counter
+from contextlib import nullcontext
 from typing import Any
 
 from noyra.core.database import Database
@@ -13,14 +15,22 @@ from noyra.learning.outcomes import OutcomeEvaluator
 class CognitiveWorkUsageProjection:
     """Read-only retained-call attribution; this is not a billing ledger."""
 
-    def __init__(self, database: Database, subject_id: str):
+    def __init__(self, database: Database | sqlite3.Connection, subject_id: str):
         self.database = database
         self.subject_id = subject_id
 
     def for_decision(self, decision_id: str) -> dict[str, Any] | None:
         if not decision_id.strip() or len(decision_id) > 256:
             raise ValueError("metacognitive decision ID is invalid")
-        with self.database.read_transaction() as connection:
+        # The admin observer supplies its existing query-only snapshot. Do not
+        # load legacy response bodies there: absent attempt evidence stays unknown.
+        snapshot = isinstance(self.database, sqlite3.Connection)
+        scope = (
+            nullcontext(self.database)
+            if isinstance(self.database, sqlite3.Connection)
+            else self.database.read_transaction()
+        )
+        with scope as connection:
             outcome = connection.execute(
                 "SELECT o.strategy,o.source_type,o.source_id,o.token_cost,"
                 "d.target_type,d.target_id "
@@ -175,8 +185,9 @@ class CognitiveWorkUsageProjection:
                 call_rows: list[Any] = []
             else:
                 marks = ",".join("?" for _ in call_ids)
+                response = "response_json" if not snapshot else "NULL AS response_json"
                 call_rows = connection.execute(
-                    f"SELECT call_id,status,response_json,usage_estimated FROM model_calls "
+                    f"SELECT call_id,status,{response},usage_estimated FROM model_calls "
                     f"WHERE subject_id=? AND call_id IN ({marks}) ORDER BY call_id",
                     (self.subject_id, *call_ids),
                 ).fetchall()

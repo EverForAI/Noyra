@@ -826,6 +826,30 @@ function milestoneRows(contract) {
   return [[`里程碑 ${contract.reference}`, `${statuses[contract.status] || "未确认"} · ${contract.criteria} 项项目条件；当前有依据 ${contract.supported}/${details.length}，已完成但暂不计入 ${contract.held}。${details.join("；")}`]];
 }
 
+function explorationRows(sample) {
+  const missing = [["自主探索追踪", "未取得完整样本，不按零处理"]];
+  if (sample?.status !== "ok" || sample.limit !== 8 || !Array.isArray(sample.runs) || sample.runs.length > 8 ||
+      !Number.isInteger(sample.suggested_only) || sample.suggested_only < 0 || sample.suggested_only > sample.runs.length) return missing;
+  if (!sample.runs.length) return [["自主探索追踪", "未采到有关联回执的独立研究，不代表没有其他探索活动"]];
+  const labels = new Map([["pending_evaluation","等待评价"],["candidate_sources_only","发现候选信源"],
+    ["no_new_sources","未发现新信源"],["failed","研究失败"],["ignored","未参与学习"],["not_evaluated","暂无正式评价"]]);
+  const rows = [["自主探索追踪", `按提交顺序展示最近 ${sample.runs.length} 次有关联回执的独立研究${sample.truncated ? "（已截断）" : ""}。窗口内有 ${sample.suggested_only} 个目标仅被建议、未见实际选择。信念引用可以重叠，预测结算不代表预测正确或目标达成。`]];
+  const ref = value => typeof value === "string" && /^[a-f0-9]{10}$/.test(value);
+  for (const [index, run] of sample.runs.entries()) {
+    if (!run || !ref(run.suggested) || (run.actual !== null && !ref(run.actual)) || typeof run.tokens !== "string" || !/^\d{1,24}$/.test(run.tokens) ||
+        ![run.reads,run.clean,run.distinct,run.analyzed,run.forecasts,run.resolved,run.missing_receipts,run.unsettled].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        run.clean > run.reads || run.distinct > run.clean || run.analyzed > run.clean || run.resolved > run.forecasts || run.missing_receipts > run.analyzed) return missing;
+    const links = [run.support,run.counter].every(n => Number.isInteger(n) && n >= 0 && n <= run.analyzed)
+      ? `支持引用 ${run.support}、反证引用 ${run.counter}` : "信念历史未就绪";
+    const evidence = run.verified === true
+      ? `阅读 ${run.reads}，无注入信号 ${run.clean}，本轮去重 ${run.distinct}${Number.isInteger(run.also_in_newer_runs) && run.also_in_newer_runs > 0 && run.also_in_newer_runs <= run.distinct ? `（其中 ${run.also_in_newer_runs} 份也见于同目标较新轮次）` : ""}，已分析 ${run.analyzed}；${links}；可核对预测 ${run.forecasts}，已结算 ${run.resolved}${run.missing_receipts ? `，另有 ${run.missing_receipts} 条观察缺少创建回执` : ""}`
+      : "缺少可核对的阅读回执，不推断后续收益";
+    const cost = run.usage_complete === true ? `${run.tokens} Tokens` : `已知 ${run.tokens} Tokens（用量不完整）`;
+    rows.push([`研究 ${index+1} · ${labels.get(run.benefit) || "未确认"}`,`建议 ${run.suggested} → 实际 ${run.actual || "未绑定"}。${evidence}。${cost}，未决尝试 ${run.unsettled}；非账单。`]);
+  }
+  return rows;
+}
+
 function cognitionQueueRows(sample) {
   const missing = [["认知队列", "本次未取得可靠队列样本，不按零处理"]];
   if (sample?.status !== "ok" || sample.limit !== 32) return missing;
@@ -911,6 +935,7 @@ function renderRuntimeObservation(observation,state) {
     ["临时恢复保护",observation.autonomy_observation !== "ok" ? "未取得有效恢复观测，不按正常处理" : !recovery ? "未触发，按正常资源预算运行" : recovery.active ? `恢复中：近 24 小时保守预留 ${recovery.reserved_attempts_rolling_day} 次尝试；稳定恢复后自动退出，非供应商账单` : "稳定恢复条件已满足，已自动退出临时限额"],
     ["工作流服务",observation.autonomy_observation !== "ok" || !observation.workflow_schedule ? "未取得有效调度观测" : `调度轮次 ${observation.workflow_schedule.turn}；${observation.workflow_schedule.clock_status === "wall_clock_behind_history" ? "时钟落后于历史，历史时间与预算保持原口径" : "时钟无已记录回拨"}；${Object.entries(observation.workflow_schedule.workflows || {}).map(([name,row])=>`${name}：最近考虑 ${formatTimestamp(row.last_considered_at)} / 最近有效进展 ${formatTimestamp(row.last_progress_at)}；执行 ${row.did_execute === true ? "已确认" : "未确认"}；状态变化 ${row.state_changed === true ? "是" : row.state_changed === false ? "否" : "未知"}；新增证据 ${row.evidence_gain === true ? "是" : row.evidence_gain === false ? "否" : "未知"}；目标进度指标 ${row.goal_progress === true ? "有增长信号（非目标验收）" : row.goal_progress === false ? "无增长信号" : "未知"}；可用于学习 ${row.learning_eligible === true ? "是" : row.learning_eligible === false ? "否" : "未知"}${row.wait_reason ? `；等待原因 ${row.wait_reason}` : ""}；${row.reason}${row.next_due_at ? `；下次 ${formatTimestamp(row.next_due_at)}` : ""}`).join("；") || "暂无服务样本"}；被考虑本身不代表已执行；流程状态变化不等于获得证据或目标进展`],
     ...cognitionQueueRows(observation.queue_sample),
+    ...explorationRows(observation.exploration),
     ...goalShadowRows(observation.goal_shadow),
     ["恢复退出条件", recovery ? recoveryExit : "未触发临时恢复保护"],
     ["恢复健康核验", recovery?.last_health_evaluated_at ? `${formatTimestamp(recovery.last_health_evaluated_at)}；${recovery.clock_status === "wall_clock_behind_history" ? "墙钟落后，连续健康计时已重置；不重开预算" : "按保守预留与连续健康证据判断"}` : "未记录"],
