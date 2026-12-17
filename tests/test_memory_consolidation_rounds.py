@@ -528,3 +528,63 @@ def test_stale_early_page_cannot_override_revision_and_replans_once(case: Case) 
     assert worker.run_due() == "memory_consolidation_no_change"
     assert store.get(first.memory_id).content == "corrected"
     store.verify_lifecycle_integrity(case.subject)
+
+
+def test_recheck_page_cost_does_not_scale_with_unrelated_active_memories(case: Case) -> None:
+    worker = case.worker()
+    target = case.memory("page target")
+    ids = [target.memory_id] + [f"missing-{i}" for i in range(63)]
+
+    def steps() -> int:
+        count = 0
+
+        def progress() -> int:
+            nonlocal count
+            count += 1
+            return 0
+
+        with case.database.connection() as db:
+            db.execute("SELECT 1 FROM memories LIMIT 1").fetchone()
+            db.set_progress_handler(progress, 1)
+            rows = worker._rows(db, ids).fetchall()
+            db.set_progress_handler(None, 0)
+        assert [row["memory_id"] for row in rows] == [target.memory_id]
+        return count
+
+    baseline = steps()
+    sources = worker.memories.source_event_ids(target.memory_id)
+    with case.database.transaction() as db:
+        for i in range(512):
+            worker.memories._create_connection(
+                db,
+                case.subject,
+                "semantic",
+                f"background {i}",
+                salience=0.5,
+                confidence=0.8,
+                source_event_ids=sources,
+            )
+    measured = steps()
+    assert measured <= baseline * 2 + 100, (baseline, measured)
+
+
+def test_second_member_failure_rolls_back_batch_and_retries_once(case: Case) -> None:
+    import sqlite3
+
+    case.memory("repeat", salience=0.1)
+    case.memory("REPEAT", salience=0.9)
+    before = snapshot(case)
+    with case.database.transaction() as db:
+        db.execute("""CREATE TRIGGER fail_second_member BEFORE INSERT
+            ON memory_consolidation_members
+            WHEN EXISTS (SELECT 1 FROM memory_consolidation_members)
+            BEGIN SELECT RAISE(ABORT, 'second member interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="second member interrupted"):
+        case.worker().run_due()
+    assert snapshot(case) == before
+    with case.database.transaction() as db:
+        db.execute("DROP TRIGGER fail_second_member")
+    assert case.worker().run_due() == "memory_consolidation_committed"
+    assert case.worker().run_due() is None
+    assert len(snapshot(case)["memory_consolidation_members"]) == 2
+    MemoryStore(case.database).verify_lifecycle_integrity(case.subject)

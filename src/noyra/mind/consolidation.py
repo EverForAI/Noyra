@@ -185,7 +185,11 @@ class MemoryConsolidator:
         clause = ""
         args: list[str | int] = [self.subject_id]
         if ids is not None:
-            clause = " AND m.memory_id IN (" + ",".join("?" for _ in ids) + ")"
+            # SQLite can prefer the subject/status index for a 64-ID IN list,
+            # rescanning the entire active set for every page. Resolve only the
+            # requested primary keys, then seek those rowids in this statement.
+            markers = ",".join("?" for _ in ids)
+            clause = f" AND m.rowid IN (SELECT rowid FROM memories WHERE memory_id IN ({markers}))"
             args.extend(ids)
         if after is not None:
             clause += " AND m.rowid>?"
@@ -194,7 +198,7 @@ class MemoryConsolidator:
             clause += " ORDER BY m.rowid LIMIT ?"
             args.append(limit + 1)
         # A rowid range scan avoids re-sorting the whole active set per tick.
-        scan = " NOT INDEXED" if limit is not None else ""
+        scan = " NOT INDEXED" if limit is not None or ids is not None else ""
         return connection.execute(
             f"""SELECT m.rowid AS position,m.*,
                    COALESCE((SELECT SUM(a.access_count) FROM memory_accesses a
@@ -477,21 +481,14 @@ class MemoryConsolidator:
                     now,
                 ),
             )
-            for source_id, result_id, disposition, reason in dispositions:
-                member_hash = content_hash(
-                    {
-                        "source_memory_id": source_id,
-                        "result_memory_id": result_id,
-                        "disposition": disposition,
-                        "reason": reason,
-                        "created_at": now,
-                    }
-                )
-                connection.execute(
-                    """INSERT INTO memory_consolidation_members(
-                        member_id, consolidation_id, source_memory_id, result_memory_id,
-                        disposition, reason, state_hash, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            # Stream members in the original order. A failed insert rolls back
+            # all prior rows, the parent receipt and every memory revision.
+            connection.executemany(
+                """INSERT INTO memory_consolidation_members(
+                    member_id, consolidation_id, source_memory_id, result_memory_id,
+                    disposition, reason, state_hash, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
                     (
                         new_id("mconmember"),
                         consolidation_id,
@@ -499,10 +496,20 @@ class MemoryConsolidator:
                         result_id,
                         disposition,
                         reason,
-                        member_hash,
+                        content_hash(
+                            {
+                                "source_memory_id": source_id,
+                                "result_memory_id": result_id,
+                                "disposition": disposition,
+                                "reason": reason,
+                                "created_at": now,
+                            }
+                        ),
                         now,
-                    ),
-                )
+                    )
+                    for source_id, result_id, disposition, reason in dispositions
+                ),
+            )
         return f"memory_consolidation_{status}"
 
     @staticmethod
