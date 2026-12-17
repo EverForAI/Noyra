@@ -5,7 +5,7 @@ import sqlite3
 from bisect import insort
 from collections import defaultdict
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from noyra.core.database import Database
@@ -25,11 +25,45 @@ class _SnapshotChanged(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class _ConsolidationCandidate:
-    memory: MemoryRecord  # Metadata only; never retain the body across pages.
-    normalized_hash: str
-    sources_hash: str
+class _Entry:
+    memory_id: str
+    fingerprint: bytes
     access_count: int
+    keeper: str
+
+
+class _Plan:
+    """Disposable private metadata only. No source text, no persistent sidecar."""
+
+    def __init__(self, key: str):
+        self.key = key
+        self.cursor: int | None = None
+        self.db = sqlite3.connect(":memory:", check_same_thread=False)
+        self.db.execute("PRAGMA temp_store=MEMORY")
+        self.db.execute("""CREATE TABLE plan (
+            id TEXT PRIMARY KEY, kind TEXT, digest BLOB, fingerprint BLOB,
+            confidence REAL, salience REAL, uses INTEGER, created TEXT, updated TEXT
+        ) WITHOUT ROWID""")
+
+    def __len__(self) -> int:
+        return int(self.db.execute("SELECT COUNT(*) FROM plan").fetchone()[0])
+
+    def finish(self) -> None:
+        # Rank globally before acquiring the subject write lock. Store only
+        # non-identity mappings so the common all-unique case stays small.
+        self.db.execute("""CREATE TABLE duplicates AS SELECT id,keeper FROM (
+            SELECT id,first_value(id) OVER (PARTITION BY kind,digest ORDER BY
+                confidence DESC,salience DESC,uses DESC,created,id) keeper FROM plan
+        ) WHERE id!=keeper""")
+        self.db.execute("CREATE UNIQUE INDEX duplicate_ids ON duplicates(id)")
+        self.db.execute("CREATE INDEX plan_order ON plan(updated,id)")
+        self.db.commit()
+
+    def pages(self) -> Iterator[list[_Entry]]:
+        cursor = self.db.execute("""SELECT p.id,p.fingerprint,p.uses,coalesce(d.keeper,p.id)
+            FROM plan p LEFT JOIN duplicates d ON d.id=p.id ORDER BY p.updated,p.id""")
+        while rows := cursor.fetchmany(_PAGE_SIZE):
+            yield [_Entry(*row) for row in rows]
 
 
 class MemoryConsolidator:
@@ -45,6 +79,7 @@ class MemoryConsolidator:
         stale_after_days: float = 30,
         archive_after_days: float = 180,
         minimum_active_memories: int = 24,
+        planning_batch: int | None = None,
     ):
         self.database = database
         self.subject_id = subject_id
@@ -55,18 +90,48 @@ class MemoryConsolidator:
         self.minimum_active_memories = minimum_active_memories
         self.memories = MemoryStore(database, clock=clock)
         self.events = EventStore(database)
+        self.planning_batch = planning_batch
+        self._plan: _Plan | None = None
+        self._retry_whole = False
+
+    def discard_plan(self) -> None:
+        if self._plan is not None:
+            self._plan.db.close()
+            self._plan = None
+        self._retry_whole = False
 
     def run_due(self) -> str | None:
         latest = self.latest()
-        if not self._due_after(latest, self.clock()):
+        key = self._round_key(latest)
+        due = self._due_after(latest, self.clock())
+        if self._plan is not None and (not due or self._plan.key != key):
+            self.discard_plan()
+        if not due:
             return None
-        candidates = self._candidates()
+        if self.planning_batch is None or self._retry_whole:
+            plan = self._candidates()
+        else:
+            plan = self._plan if self._plan is not None else _Plan(key)
+            self._plan = None
+            try:
+                if not self._extend(plan, max(1, self.planning_batch)):
+                    self._plan = plan
+                    return None
+                plan.finish()
+            except BaseException:
+                plan.db.close()
+                raise
         try:
-            return self._commit(self._round_key(latest), candidates)
+            result = self._commit(key, plan)
+            self._retry_whole = False
+            return result
         except _SnapshotChanged:
-            # The entire transaction rolled back, including earlier pages.
-            # Let the next tick replan rather than retrying under contention.
+            # On a busy subject a multi-tick snapshot may never stabilize.
+            # Retry from one fresh snapshot next time, never in a tight loop.
+            self._retry_whole = True
             return None
+        finally:
+            plan.db.close()
 
     @staticmethod
     def _round_key(previous: MemoryConsolidationRecord | None) -> str:
@@ -109,19 +174,37 @@ class MemoryConsolidator:
         elapsed = self._parse_time(now) - self._parse_time(latest.created_at)
         return elapsed.total_seconds() >= self.interval_seconds
 
-    def _rows(self, connection: sqlite3.Connection, ids: list[str] | None = None) -> sqlite3.Cursor:
+    def _rows(
+        self,
+        connection: sqlite3.Connection,
+        ids: list[str] | None = None,
+        *,
+        after: int | None = None,
+        limit: int | None = None,
+    ) -> sqlite3.Cursor:
         clause = ""
+        args: list[str | int] = [self.subject_id]
         if ids is not None:
             clause = " AND m.memory_id IN (" + ",".join("?" for _ in ids) + ")"
+            args.extend(ids)
+        if after is not None:
+            clause += " AND m.rowid>?"
+            args.append(after)
+        if limit is not None:
+            clause += " ORDER BY m.rowid LIMIT ?"
+            args.append(limit + 1)
+        # A rowid range scan avoids re-sorting the whole active set per tick.
+        scan = " NOT INDEXED" if limit is not None else ""
         return connection.execute(
-            """SELECT m.*, COALESCE((SELECT SUM(a.access_count) FROM memory_accesses a
+            f"""SELECT m.rowid AS position,m.*,
+                   COALESCE((SELECT SUM(a.access_count) FROM memory_accesses a
                    WHERE a.memory_id=m.memory_id),0) AS total_access_count,
                    r.source_event_ids_json
-               FROM memories m LEFT JOIN memory_revisions r
+               FROM memories m{scan} LEFT JOIN memory_revisions r
                  ON r.memory_id=m.memory_id AND r.revision_number=m.current_revision
                WHERE m.subject_id=? AND m.status='active'"""
             + clause,
-            (self.subject_id, *(ids or [])),
+            args,
         )
 
     @staticmethod
@@ -134,62 +217,68 @@ class MemoryConsolidator:
             raise IntegrityError(f"memory sources are invalid: {memory.memory_id}")
         return memory, tuple(sources)
 
-    def _candidates(self) -> list[_ConsolidationCandidate]:
-        candidates = []
+    @staticmethod
+    def _fingerprint(row: sqlite3.Row) -> bytes:
+        # Include raw content, stored hashes, provenance and access count.
+        # Ignore only the transient SQLite row position.
+        return bytes.fromhex(content_hash(tuple(row)[1:]))
+
+    def _extend(self, plan: _Plan, limit: int | None) -> bool:
         with self.database.read_transaction() as connection:
-            for row in self._rows(connection):
-                memory, sources = self._decode(row)
-                normalized = " ".join(memory.content.casefold().split())
-                candidates.append(
-                    _ConsolidationCandidate(
-                        replace(memory, content=""),
-                        content_hash(normalized),
-                        content_hash(sources),
+            for index, row in enumerate(self._rows(connection, after=plan.cursor, limit=limit)):
+                if index == limit:
+                    return False
+                m, _ = self._decode(row)
+                digest = bytes.fromhex(content_hash(" ".join(m.content.casefold().split())))
+                plan.db.execute(
+                    "INSERT INTO plan VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        m.memory_id,
+                        m.memory_type,
+                        digest,
+                        self._fingerprint(row),
+                        m.confidence,
+                        m.salience,
                         int(row["total_access_count"]),
-                    )
+                        m.created_at,
+                        m.updated_at,
+                    ),
                 )
-        candidates.sort(key=lambda c: (c.memory.updated_at, c.memory.memory_id))
-        return candidates
+                plan.cursor = row["position"]
+        return True
+
+    def _candidates(self) -> _Plan:
+        plan = _Plan("")
+        try:
+            self._extend(plan, None)
+            plan.finish()
+            return plan
+        except BaseException:
+            plan.db.close()
+            raise
 
     def _recheck_pages(
-        self, connection: sqlite3.Connection, candidates: list[_ConsolidationCandidate]
-    ) -> Iterator[tuple[_ConsolidationCandidate, MemoryRecord, tuple[str, ...]]]:
+        self, connection: sqlite3.Connection, candidates: _Plan
+    ) -> Iterator[tuple[_Entry, sqlite3.Row]]:
         count = connection.execute(
             "SELECT COUNT(*) FROM memories WHERE subject_id=? AND status='active'",
             (self.subject_id,),
         ).fetchone()[0]
         if count != len(candidates):
             raise _SnapshotChanged
-        for offset in range(0, len(candidates), _PAGE_SIZE):
-            page = candidates[offset : offset + _PAGE_SIZE]
+        for page in candidates.pages():
             rows = {
                 row["memory_id"]: row
-                for row in self._rows(connection, [item.memory.memory_id for item in page])
+                for row in self._rows(connection, [item.memory_id for item in page])
             }
             for item in page:
-                row = rows.get(item.memory.memory_id)
-                if row is None:
+                row = rows.get(item.memory_id)
+                if row is None or self._fingerprint(row) != item.fingerprint:
                     raise _SnapshotChanged
-                memory, sources = self._decode(row)
-                if (
-                    replace(memory, content="") != item.memory
-                    or content_hash(sources) != item.sources_hash
-                    or int(row["total_access_count"]) != item.access_count
-                ):
-                    raise _SnapshotChanged
-                yield item, memory, sources
+                yield item, row
             rows.clear()
 
-    def _commit(self, key: str, candidates: list[_ConsolidationCandidate]) -> str | None:
-        # Compute one global winner, including duplicates on opposite pages.
-        winners: dict[tuple[str, str], tuple[float, float, int, str, str]] = {}
-        for item in candidates:
-            m = item.memory
-            group = (m.memory_type, item.normalized_hash)
-            rank = (-m.confidence, -m.salience, -item.access_count, m.created_at, m.memory_id)
-            if group not in winners or rank < winners[group]:
-                winners[group] = rank
-
+    def _commit(self, key: str, candidates: _Plan) -> str | None:
         archived: list[str] = []
         strengthened: list[str] = []
         summary_ids: list[str] = []
@@ -216,16 +305,15 @@ class MemoryConsolidator:
             # Clusters describe the original snapshot, not the shrinking set
             # of active rows. Preserve the eight smallest IDs across all pages.
             clusters: dict[str, list[str]] = defaultdict(list)
-            for item in candidates:
-                m = item.memory
-                if item.access_count or m.salience >= 0.3 or m.confidence >= 0.55:
-                    continue
+            for kind, identifier, updated in candidates.db.execute(
+                "SELECT kind,id,updated FROM plan WHERE uses=0 AND salience<0.3 AND confidence<0.55"
+            ):
                 if (
-                    max(0.0, (current - self._parse_time(m.updated_at)).total_seconds() / 86400)
+                    max(0.0, (current - self._parse_time(updated)).total_seconds() / 86400)
                     >= self.stale_after_days
                 ):
-                    group_ids = clusters[m.memory_type]
-                    insort(group_ids, m.memory_id)
+                    group_ids = clusters[kind]
+                    insort(group_ids, identifier)
                     del group_ids[8:]
             summaries: dict[str, str] = {}
             event = self.events._append_connection(
@@ -240,15 +328,31 @@ class MemoryConsolidator:
                 event_id=None,
             )
             dispositions: list[tuple[str, str | None, str, str]] = []
-            for candidate, memory, revision_sources in self._recheck_pages(connection, candidates):
+            for candidate, row in self._recheck_pages(connection, candidates):
+                # The fingerprint proves equality with the validated snapshot.
+                # Do not rebuild a full record for an unchanged member.
+                age_days = max(
+                    0.0, (current - self._parse_time(row["updated_at"])).total_seconds() / 86400
+                )
+                duplicate_keeper = candidate.keeper
+                strengthen = candidate.access_count >= 3 and row["salience"] < 0.95
+                archive = (
+                    row["memory_type"] in {"episodic", "reflection", "prediction"}
+                    and age_days >= self.archive_after_days
+                    and candidate.access_count == 0
+                    and row["salience"] < 0.3
+                    and row["confidence"] < 0.55
+                    and active_count > self.minimum_active_memories
+                )
+                if duplicate_keeper == candidate.memory_id and not strengthen and not archive:
+                    dispositions.append(
+                        (candidate.memory_id, candidate.memory_id, "retained", "retained")
+                    )
+                    continue
+                memory, revision_sources = self._decode(row)
                 if len(revision_sources) < MAX_SOURCE_EVENT_IDS:
                     revision_sources = (*revision_sources, event.event_id)
                 # At capacity the consolidation run and member still record the operation.
-                age_days = max(
-                    0.0,
-                    (current - self._parse_time(memory.updated_at)).total_seconds() / 86_400,
-                )
-                duplicate_keeper = winners[(memory.memory_type, candidate.normalized_hash)][-1]
                 if duplicate_keeper != memory.memory_id:
                     self.memories._revise_connection(
                         connection,
@@ -272,7 +376,7 @@ class MemoryConsolidator:
                         )
                     )
                     continue
-                if candidate.access_count >= 3 and memory.salience < 0.95:
+                if strengthen:
                     revised = self.memories._revise_connection(
                         connection,
                         memory.memory_id,
@@ -291,10 +395,7 @@ class MemoryConsolidator:
                         (memory.memory_id, memory.memory_id, "strengthened", "repeated recall")
                     )
                     continue
-                forgettable = memory.memory_type in {"episodic", "reflection", "prediction"}
-                stale = age_days >= self.archive_after_days and candidate.access_count == 0
-                weak = memory.salience < 0.3 and memory.confidence < 0.55
-                if forgettable and stale and weak and active_count > self.minimum_active_memories:
+                if archive:
                     cluster = clusters[memory.memory_type]
                     summary_memory_id = summaries.get(memory.memory_type)
                     if len(cluster) >= 2 and summary_memory_id is None:
@@ -340,10 +441,6 @@ class MemoryConsolidator:
                             "summarized",
                             "archived without deleting history",
                         )
-                    )
-                else:
-                    dispositions.append(
-                        (memory.memory_id, memory.memory_id, "retained", "retained")
                     )
             status = "committed" if archived or strengthened or summary_ids else "no_change"
             summary = (

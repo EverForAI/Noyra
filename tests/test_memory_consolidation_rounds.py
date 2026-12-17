@@ -463,7 +463,12 @@ def test_cross_page_duplicates_and_interrupted_apply_replay_once(case: Case) -> 
             yield item
 
     with patch("noyra.mind.consolidation._PAGE_SIZE", 1):
-        assert all(not c.memory.content for c in worker._candidates())
+        plan = worker._candidates()
+        try:
+            assert len(plan) == 3
+            assert all("repeated fact" not in line.lower() for line in plan.db.iterdump())
+        finally:
+            plan.db.close()
         with (
             patch.object(worker, "_recheck_pages", side_effect=interrupt),
             pytest.raises(RuntimeError, match="page interruption"),
@@ -475,4 +480,51 @@ def test_cross_page_duplicates_and_interrupted_apply_replay_once(case: Case) -> 
     store = MemoryStore(case.database)
     assert store.get(first.memory_id).status == "archived"
     assert store.get(winner.memory_id).status == "active"
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_partial_plan_is_disposable_and_preserves_global_winner(case: Case) -> None:
+    first = case.memory("identical", salience=0.1)
+    case.memory("middle")
+    worker = case.worker()
+    worker.planning_batch = 1
+    before = snapshot(case)
+    assert worker.run_due() is None
+    worker.discard_plan()
+    assert snapshot(case) == before
+    winner = case.memory("IDENTICAL", salience=0.9)
+    worker = case.worker()
+    worker.planning_batch = 1
+    assert worker.run_due() is None
+    assert worker.run_due() is None
+    assert worker.latest() is None
+    assert worker.run_due() == "memory_consolidation_committed"
+    assert worker.run_due() is None
+    store = MemoryStore(case.database)
+    assert store.get(first.memory_id).status == "archived"
+    assert store.get(winner.memory_id).status == "active"
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_stale_early_page_cannot_override_revision_and_replans_once(case: Case) -> None:
+    first = case.memory("same fact", salience=0.1)
+    case.memory("same FACT", salience=0.9)
+    worker = case.worker()
+    worker.planning_batch = 1
+    assert worker.run_due() is None
+    store = MemoryStore(case.database, clock=case.clock)
+    store.revise(
+        first.memory_id,
+        content="corrected",
+        salience=0.2,
+        confidence=0.8,
+        status="active",
+        reason="changed",
+        source_event_ids=store.source_event_ids(first.memory_id),
+    )
+    before = snapshot(case)
+    assert worker.run_due() is None
+    assert snapshot(case) == before
+    assert worker.run_due() == "memory_consolidation_no_change"
+    assert store.get(first.memory_id).content == "corrected"
     store.verify_lifecycle_integrity(case.subject)

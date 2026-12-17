@@ -255,6 +255,7 @@ class CognitionCycle:
             stale_after_days=self.settings.memory_stale_after_days,
             archive_after_days=self.settings.memory_archive_after_days,
             minimum_active_memories=self.settings.minimum_active_memories,
+            planning_batch=1024,
         )
         self.memory_integrator = SemanticMemoryIntegrator(
             kernel.database,
@@ -791,6 +792,7 @@ class CognitionCycle:
                 timeout=embedding_timeout
             ):
                 raise EmbeddingShutdownIncompleteError()
+            self.memory_consolidator.discard_plan()
             await self.autonomous_research.aclose()
             await self.reader.aclose()
             close_gateway = getattr(self.gateway, "aclose", None)
