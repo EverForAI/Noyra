@@ -1179,7 +1179,38 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self._restart_world_kernel()
         resumed = self.cycle(provider)
         # Regular selection can advance B, but active genesis still owns A.
-        self.assertEqual(resumed._runnable_observation(), independent)
+        from noyra.core.runtime_observation import RuntimeObserver
+
+        path = self.kernel.database.path
+        sample = RuntimeObserver(path, path.parent, self.subject_id).snapshot(
+            cognition_enabled=True, interval_seconds=30
+        )["queue_sample"]
+        self.assertEqual(
+            sample["world"],
+            dict(
+                records=3,
+                candidate=1,
+                deferred=1,
+                dependent=1,
+                successful=1,
+                blocked=0,
+                cooling=0,
+                truncated=False,
+            ),
+        )
+        self.assertIsNone(sample["last_recovered_at"])
+        for private in (original.observation_id, other.source_id, self.subject_id, self.web_text):
+            self.assertNotIn(private, json.dumps(sample))
+        origin = datetime.fromisoformat(self.clock_value)
+        # A continuously available independent source must not starve local replay.
+        for hour in range(72):
+            self.clock_value = (origin + timedelta(hours=hour)).isoformat()
+            if hour in (24, 48):
+                self._restart_world_kernel()
+                resumed = self.cycle(provider)
+            expected = original if hour % 8 == 7 else independent
+            self.assertEqual(resumed._runnable_observation(), expected)
+        self.assertEqual(self._world_attempts(), attempts)
         self.assertEqual(await resumed.run_once(), "world_cognition_waiting_reconciliation")
         self.assertEqual(len(provider.requests), 1)
         self.assertEqual(
@@ -1193,6 +1224,36 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
                 ).fetchone()[0],
                 1,
             )
+
+    async def test_multiple_deferred_sources_rotate_without_resending(self: Self) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(100, 10)) for _ in range(2)]
+        )
+        cycle = self.cycle(provider)
+        held = []
+        for index in range(2):
+            source = cycle.sources.register(
+                self.subject_id,
+                f"Source {index}",
+                f"https://example.com/report/{index}",
+                "news",
+                status="active",
+            )
+            observation, _ = cycle.observations.record(
+                self.subject_id, source.source_id, await self.reader.fetch(source)
+            )
+            self.assertNotIsInstance(await cycle._proposal_for(source, observation), str)
+            cycle._hold_world_commit(observation)
+            held.append(observation)
+        attempts = self._world_attempts()
+        held.sort(key=lambda o: (o.fetched_at, o.observation_id))
+        for expected in held * 3:
+            selected = cycle._runnable_observation()
+            self.assertEqual(selected, expected)
+            source = cycle.sources.get(expected.source_id, subject_id=self.subject_id)
+            self.assertNotIsInstance(await cycle._proposal_for(source, expected), str)
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(self._world_attempts(), attempts)
 
     async def test_second_expired_forecast_rolls_back_first_without_rebilling(self: Self) -> None:
         proposal = json.loads(self.proposal())
@@ -1466,6 +1527,21 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observation_status, "new")
         self.assertEqual(rejected_events, 0)
         self.assertEqual(len(provider.requests), 1)
+
+        from noyra.core.runtime_observation import RuntimeObserver
+
+        attempts = self._world_attempts()
+        self._restart_world_kernel()
+        self.assertEqual(await self.cycle(provider).run_once(), "genesis_cycle_committed")
+        self.assertEqual(self._world_attempts(), attempts)
+        self.assertEqual(len(provider.requests), 1)
+        path = self.kernel.database.path
+        sample = RuntimeObserver(path, path.parent, self.subject_id).snapshot(
+            cognition_enabled=True, interval_seconds=30
+        )["queue_sample"]
+        self.assertEqual(sample["world"]["records"], 0)
+        self.assertIsNotNone(sample["last_recovered_at"])
+        self.assertEqual(sample["review"]["records"], 1)
 
     async def test_world_commit_conflict_remains_pending_for_reconciliation(self: Self) -> None:
         from noyra.mind.errors import MindStateConflictError

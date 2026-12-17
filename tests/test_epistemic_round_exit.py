@@ -472,6 +472,21 @@ async def test_review_backoff_does_not_redirect_a_bound_decision(case: Any) -> N
     assert await review.run_due() == "epistemic_review_budget_exhausted"
     case.clock_value = "2026-08-12T12:00:10.000+00:00"
     second = case.observation("available")
+    from datetime import datetime, timedelta
+    from time import monotonic
+
+    from noyra.core.runtime_observation import _queue_sample
+
+    with case.kernel.database.read_transaction() as db:
+        now = datetime.fromisoformat(case.clock_value)
+        before = db.total_changes
+        for offset in (0, 49, 50):
+            sample = _queue_sample(
+                db, case.subject_id, now + timedelta(seconds=offset), monotonic() + 1
+            )
+            assert sample["review"]["cooling"] == int(offset < 50)
+            assert sample["review"]["candidate"] == 2 - int(offset < 50)
+        assert db.total_changes == before
     review.gateway.limits = BudgetLimits(10, 100000, 100000, 100000)
     control = MetacognitiveControl(
         case.kernel.database, case.subject_id, case.settings(), clock=lambda: case.clock_value

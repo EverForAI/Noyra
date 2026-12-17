@@ -1439,3 +1439,20 @@ test("unrelated upgrade status stops automatic polling without releasing the ori
   assert.equal(nodes.get("#start-upgrade").disabled,true);
   assert.match(nodes.get("#upgrade-status-label").textContent,/未知/);
 });
+
+
+test("runtime queue distinguishes sample, ledger holds, genesis and missing evidence", () => {
+  const {sandbox,nodes}=observationContext();
+  vm.runInContext(functionsBetween("function summaryRows(", "const integerFormatter"),sandbox);
+  const lane={records:32,truncated:true,candidate:25,blocked:2,cooling:3,deferred:1,dependent:1,successful:4};
+  const sample={status:"ok",limit:32,world:lane,review:{...lane,candidate:27,deferred:0,dependent:0},phase:"goal_seeding",last_recovered_at:null};
+  const render = queue_sample => {
+    sandbox.renderRuntimeObservation({database_observation:"ok",resources:{},cognition:{},queue_sample},null);
+    return nodes.get("#cognition-summary").innerHTML;
+  };
+  const html=render(sample);
+  for (const text of ["待处理 32（已截断，非总量）","同源等待 1","退避 3","已有成功调用 4","候选 27","须核对当前周期回执","未见延期后"]) assert.ok(html.includes(text),text);
+  for (const invalid of [undefined,{status:"unavailable"},{...sample,review:null},{...sample,world:{...lane,candidate:30}}]) {
+    assert.ok(render(invalid).includes("未取得可靠队列样本"));
+  }
+});

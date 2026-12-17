@@ -109,6 +109,9 @@ _AUTOMATIC_ENVIRONMENT_WORLD_REVOKE_REASONS = frozenset(
 )
 
 
+_WORLD_REPLAY_INTERVAL = 8
+
+
 class CognitionCycle:
     """Bounded world observation -> model proposal -> causal state commit cycle."""
 
@@ -137,6 +140,10 @@ class CognitionCycle:
         self.clock = clock
         self.scheduler = FairScheduler(kernel.database, self.subject_id, clock=clock)
         self._poll_clock = CooldownClock()
+        # Only preference is process-local. Eligibility and ownership always
+        # come from durable evidence; no extra writes per scheduling tick.
+        self._world_turns = 0
+        self._last_world_replay: tuple[str, str] | None = None
         self.recovery = AutonomyRecovery(
             kernel.database,
             self.subject_id,
@@ -1124,8 +1131,7 @@ class CognitionCycle:
         )
 
     def _hold_world_commit(self, observation: ObservationRecord) -> str:
-        # A hint, never a terminal decision. Retry locally when other independent
-        # work drains. The deterministic event cannot grow on every wake-up.
+        # A hint, never a terminal decision. Repeated checks reuse one event.
         self.events.append(
             self.subject_id,
             "world_commit_deferred",
@@ -1147,11 +1153,15 @@ class CognitionCycle:
         )
 
     def _runnable_observation(self, owner: str | None = None) -> ObservationRecord | None:
-        deferred = cooling = None
+        ordinary = cooling = None
+        first = following = None
+        turns = getattr(self, "_world_turns", 0)
+        cursor = getattr(self, "_last_world_replay", None)
+        prefer_replay = owner is None and turns >= _WORLD_REPLAY_INTERVAL - 1
         held_sources: set[str] = set()
         with self.kernel.database.connection() as connection:
             rows = connection.execute(
-                "SELECT o.observation_id,o.source_id,e.event_id FROM observations o "
+                "SELECT o.observation_id,o.source_id,e.event_id,o.fetched_at FROM observations o "
                 "LEFT JOIN events e ON e.event_id='evt_world_deferred_'||o.observation_id "
                 "AND e.subject_id=o.subject_id AND e.event_type='world_commit_deferred' "
                 "WHERE o.subject_id=:subject AND o.status='new' "
@@ -1159,8 +1169,10 @@ class CognitionCycle:
                 "ORDER BY o.fetched_at,o.observation_id",
                 {"subject": self.subject_id, "owner": owner},
             )
-            for identifier, source, hold in rows:
-                if source in held_sources:
+            for identifier, source, hold, fetched in rows:
+                # On a replay turn keep just the first ordinary fallback. Do not
+                # query the ledger for the rest of a large ordinary backlog.
+                if source in held_sources or (ordinary and not hold):
                     continue
                 if hold:
                     held_sources.add(source)
@@ -1182,19 +1194,33 @@ class CognitionCycle:
                     continue
                 if hold or owner:
                     # Never resend a model request to reconstruct missing evidence.
-                    if counts[1] == 1 and deferred is None:
-                        deferred = identifier
+                    if counts[1] == 1:
+                        key = (fetched, identifier)
+                        first = first or key
+                        if following is None and (cursor is None or key > cursor):
+                            following = key
+                            if prefer_replay or owner:
+                                break
                     continue
                 if not counts[1] and not counts[2] and self._budget_cooling(counts[3]):
                     cooling = cooling or identifier
                     continue
-                deferred = identifier
-                break
-        deferred = deferred or cooling
+                ordinary = ordinary or identifier
+                if not prefer_replay:
+                    break
+        replay = following or first
+        selected = ordinary or cooling
+        if replay and (prefer_replay or ordinary is None):
+            selected = replay[1]
+            if owner is None:
+                self._last_world_replay = replay
+                self._world_turns = 0
+        elif ordinary:
+            self._world_turns = (turns + 1) % _WORLD_REPLAY_INTERVAL
         return (
             None
-            if deferred is None
-            else self.observations.get(deferred, subject_id=self.subject_id)
+            if selected is None
+            else self.observations.get(selected, subject_id=self.subject_id)
         )
 
     async def _proposal_for(
