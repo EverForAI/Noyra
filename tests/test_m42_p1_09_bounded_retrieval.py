@@ -442,3 +442,146 @@ def test_large_embedding_table_scores_one_hard_bounded_candidate_query() -> None
                 for row in connection.execute(f"EXPLAIN QUERY PLAN {final_select}").fetchall()
             ]
         assert any("sqlite_autoindex_memories_1 (memory_id=?)" in detail for detail in final_plan)
+
+
+def test_duplicate_fts_hits_do_not_spend_fallback_slots(tmp_path: Path) -> None:
+    db = Database(tmp_path / "pool.sqlite3")
+    subject = "pool"
+    IdentityStore(db).ensure(subject, content_hash(subject))
+    event = EventStore(db).append(subject, "evidence", "test", {})
+    store = MemoryStore(
+        db,
+        retrieval_config=BoundedRetrievalConfig(
+            candidate_limit=4, fts_candidate_limit=2, fallback_candidate_limit=2
+        ),
+    )
+    ids = [
+        store.create(
+            subject,
+            "semantic",
+            text,
+            salience=0.6,
+            confidence=0.8,
+            source_event_ids=(event.event_id,),
+        ).memory_id
+        for text in ("older", "middle", "hit1", "hit2")
+    ]
+    assert (
+        store._candidate_memory_ids(subject, {ids[3]: 1.0, ids[2]: 0.7}, {"semantic"}) == ids[::-1]
+    )
+
+
+def test_mixed_script_local_ranking_and_channel_recovery(tmp_path: Path) -> None:
+    import pytest
+
+    from noyra.core.admission import OperationInvalidated
+    from noyra.model.errors import EmbeddingProviderError
+
+    db = Database(tmp_path / "channels.sqlite3")
+    subject = "channels"
+    IdentityStore(db).ensure(subject, content_hash(subject))
+    event = EventStore(db).append(subject, "evidence", "test", {})
+    index = MemoryEmbeddingIndex(db, ConstantEmbedding())
+    store = MemoryStore(db, embedding_index=index)
+    diag: dict[str, str] = {}
+
+    def recall() -> list[str]:
+        return [
+            item.memory.memory_id
+            for item in store.recall(
+                subject,
+                "GPU故障",
+                context_type="fixture",
+                context_id="read",
+                record_access=False,
+                diagnostics=diag,
+            )
+        ]
+
+    with patch.object(index, "similarities") as empty:
+        assert recall() == []
+        empty.assert_not_called()
+    assert diag["semantic"] == "no_candidates"
+    ids = [
+        store.create(
+            subject,
+            "semantic",
+            text,
+            salience=0.5,
+            confidence=0.8,
+            source_event_ids=(event.event_id,),
+        ).memory_id
+        for text in ("排查 GPU 的故障", "CPU 的耗电记录")
+    ]
+    with patch.object(
+        index,
+        "similarities",
+        side_effect=[
+            EmbeddingProviderError("private", usage_unknown=True),
+            {ids[0]: 0.9},
+            OperationInvalidated("stale"),
+            sqlite3.DatabaseError("corruption"),
+        ],
+    ):
+        assert recall()[0] == ids[0] and diag["semantic"] == "provider_unavailable"
+        assert "private" not in str(diag)
+        assert recall()[0] == ids[0] and diag["semantic"] == "matched"
+        with pytest.raises(OperationInvalidated):
+            recall()
+        with pytest.raises(sqlite3.DatabaseError):
+            recall()
+    assert not store.access_history(ids[0])
+
+
+def test_local_language_ranking_with_fixed_candidate_budget(tmp_path: Path) -> None:
+    db = Database(tmp_path / "language.sqlite3")
+    subject = "language"
+    IdentityStore(db).ensure(subject, content_hash(subject))
+    event = EventStore(db).append(subject, "evidence", "test", {})
+    # The target for each query is its paired document. Keep metadata equal,
+    # disable semantic/FTS reranking and mix confusable distractors in one pool.
+    pairs = [
+        ("GPU故障", "维修 GPU 的故障"),
+        ("CPU温度", "记录 CPU 的温度"),
+        ("SQLite备份", "定期备份 SQLite 数据"),
+        ("HTTP请求", "HTTP 网络请求处理"),
+        ("中文语序调整", "调整中文语序的示例"),
+        ("长期记忆检索", "检索长期记忆的方法"),
+        ("coral reefs", "healthy coral reefs"),
+        ("solar energy", "renewable solar energy"),
+        ("GPU温度", "GPU 的温度变化"),
+        ("CPU故障", "排查 CPU 的故障"),
+        ("HTTP超时", "HTTP 的超时策略"),
+        ("SQLite索引", "维护 SQLite 的索引"),
+    ]
+    store = MemoryStore(
+        db,
+        clock=lambda: "2026-01-01T00:00:00+00:00",
+        retrieval_config=BoundedRetrievalConfig(
+            candidate_limit=12, fts_candidate_limit=0, fallback_candidate_limit=12
+        ),
+    )
+    ids = [
+        store.create(
+            subject,
+            "semantic",
+            text,
+            salience=0.5,
+            confidence=0.8,
+            source_event_ids=(event.event_id,),
+        ).memory_id
+        for _, text in pairs
+    ]
+    for i, (query, _) in enumerate(pairs):
+        diagnostic: dict[str, str] = {}
+        results = store.recall(
+            subject,
+            query,
+            context_type="test",
+            context_id=str(i),
+            limit=8,
+            record_access=False,
+            diagnostics=diagnostic,
+        )
+        assert diagnostic["candidate_count"] == "12"
+        assert results[0].memory.memory_id == ids[i], query

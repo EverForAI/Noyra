@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from noyra.core.database import Database
-from noyra.core.errors import IntegrityError, NotFoundError
+from noyra.core.errors import IntegrityError, InvalidTransitionError, NotFoundError
 from noyra.core.types import (
     canonical_json,
     content_hash,
@@ -293,26 +293,39 @@ class MemoryStore:
         fts_scores = self._fts_scores(subject_id, fts_terms, allowed_types, diagnostics)
         candidate_ids = self._candidate_memory_ids(subject_id, fts_scores, allowed_types)
         if diagnostics is not None:
-            diagnostics["semantic"] = "disabled" if self.embedding_index is None else "empty"
-            diagnostics["ranking"] = "hybrid-han-overlap-v1"
+            diagnostics["semantic"] = (
+                "disabled" if self.embedding_index is None else "no_candidates"
+            )
+            diagnostics["ranking"] = "hybrid-han-overlap-v2"
+            diagnostics["candidate_count"] = str(len(candidate_ids))
+            diagnostics["fallback_count"] = str(len(candidate_ids) - len(fts_scores))
+        if not candidate_ids:
+            return []
         semantic_scores: dict[str, float] = {}
         if self.embedding_index is not None:
+            from noyra.model.errors import (
+                EmbeddingBudgetExhaustedError,
+                EmbeddingCircuitOpenError,
+                EmbeddingProviderError,
+            )
+
             try:
                 semantic_scores = self.embedding_index.similarities(
-                    subject_id,
-                    normalized_query,
-                    candidate_ids,
+                    subject_id, normalized_query, candidate_ids
                 )
-                if diagnostics is not None and semantic_scores:
-                    diagnostics["semantic"] = "matched"
-            except IntegrityError:
-                raise
-            except Exception:
-                # Optional embedding backends can fail with provider-specific
-                # exceptions. Never propagate their text into diagnostics.
-                if diagnostics is not None:
-                    diagnostics["semantic"] = "unavailable"
-                semantic_scores = {}
+                state = "matched" if semantic_scores else "empty"
+            except EmbeddingBudgetExhaustedError:
+                state = "budget_exhausted"
+            except EmbeddingCircuitOpenError:
+                state = "circuit_open"
+            except InvalidTransitionError as error:
+                if str(error) != "evidence_capacity_reached":
+                    raise
+                state = "capacity_blocked"
+            except (EmbeddingProviderError, TimeoutError, ConnectionError):
+                state = "provider_unavailable"
+            if diagnostics is not None:
+                diagnostics["semantic"] = state
         entity_scores = self._entity_scores(subject_id, fts_terms, candidate_ids)
         causal_scores = self._causal_scores(subject_id, fts_terms, candidate_ids)
         candidate_ids = self._rank_candidate_ids(
@@ -430,6 +443,9 @@ class MemoryStore:
         )
         if remaining <= 0:
             return ranked
+        # Exclude existing hits before each per-type LIMIT. This keeps the
+        # round-robin mix without expanding the embedding or fallback budgets.
+        exclude = " AND memory_id NOT IN (" + ",".join("?" for _ in ranked) + ")" if ranked else ""
         buckets: list[list[str]] = []
         with self.database.connection() as connection:
             for memory_type in RETRIEVAL_MEMORY_TYPES:
@@ -438,8 +454,9 @@ class MemoryStore:
                 rows = connection.execute(
                     "SELECT memory_id FROM memories INDEXED BY idx_memories_subject_type "
                     "WHERE subject_id = ? AND memory_type = ? AND status = 'active' "
-                    "ORDER BY rowid DESC LIMIT ?",
-                    (subject_id, memory_type, remaining),
+                    + exclude
+                    + " ORDER BY rowid DESC LIMIT ?",
+                    (subject_id, memory_type, *ranked, remaining),
                 ).fetchall()
                 buckets.append([str(row["memory_id"]) for row in rows])
         fallback_ids: list[str] = []
@@ -451,7 +468,7 @@ class MemoryStore:
                         break
             if len(fallback_ids) >= remaining:
                 break
-        return list(dict.fromkeys([*ranked, *fallback_ids]))[: config.candidate_limit]
+        return [*ranked, *fallback_ids]
 
     def _rank_candidate_ids(
         self, candidate_ids: list[str], *score_maps: dict[str, float]
@@ -503,7 +520,9 @@ class MemoryStore:
                 rows = connection.execute(
                     sql + "ORDER BY rank LIMIT ?", (*params, limit)
                 ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as error:
+            if str(error) not in {"no such table: memory_fts", "no such module: fts5"}:
+                raise
             if diagnostics is not None:
                 diagnostics["fts"] = "unavailable"
             return {}
@@ -909,6 +928,13 @@ class MemoryStore:
         # Local lexical ranking only. Keep entity / causal matching exact and
         # avoid sending generated fragments to the embedding or FTS backend.
         fragments: set[str] = set()
+        # Split script boundaries locally, never rewrite FTS or provider input.
+        for word in TOKEN_PATTERN.findall(value[:MAX_RECALL_QUERY_CHARS].casefold()):
+            if re.search(r"[\u3400-\u9fff]", word) and re.search(r"[a-z0-9]", word):
+                for part in re.findall(r"[a-z0-9]{2,}|[\u3400-\u9fff]{2,}", word):
+                    fragments.add(part)
+                    if len(fragments) >= 128:
+                        return words.union(fragments)
         for match in re.finditer(r"[\u3400-\u9fff]{3,}", value[:MAX_RECALL_QUERY_CHARS]):
             text = match[0]
             for index in range(len(text) - 1):
