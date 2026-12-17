@@ -83,7 +83,13 @@ def read_progress(folder: Path, count: int) -> list[dict[str, int | bool | None]
     for index in range(count):
         try:
             data = json.loads((folder / f"shard-{index}.progress.json").read_text(encoding="utf-8"))
-            if data.get("shard") != index or data.get("shards") != count:
+            if (
+                not isinstance(data, dict)
+                or type(data.get("shard")) is not int
+                or type(data.get("shards")) is not int
+                or data["shard"] != index
+                or data["shards"] != count
+            ):
                 raise ValueError("progress identity mismatch")
             counts = {
                 key: data.get(key) for key in ("total", "completed", "passed", "failed", "skipped")
@@ -95,22 +101,33 @@ def read_progress(folder: Path, count: int) -> list[dict[str, int | bool | None]
             if sum(counts[key] for key in ("passed", "failed", "skipped")) != counts["completed"]:
                 raise ValueError("inconsistent progress result counts")
             active_since = data.get("active_since")
-            age = (
-                max(0, int(now - active_since)) if isinstance(active_since, (int, float)) else None
-            )
-            progress.append({**counts, "active": age is not None, "active_seconds": age})
-        except (OSError, ValueError, TypeError, KeyError):
+            updated = data.get("updated_at")
+            if (
+                type(updated) is not int
+                or updated < 0
+                or (
+                    active_since is not None
+                    and (
+                        type(active_since) not in (int, float)
+                        or not 0 <= active_since <= updated + 1
+                    )
+                )
+            ):
+                raise ValueError("invalid progress timestamp")
+            age = max(0, int(now - active_since)) if active_since is not None else None
             progress.append(
                 {
-                    "total": 0,
-                    "completed": 0,
-                    "passed": 0,
-                    "failed": 0,
-                    "skipped": 0,
-                    "active": False,
-                    "active_seconds": None,
+                    "shard": index,
+                    "available": True,
+                    **counts,
+                    "active": age is not None,
+                    "active_seconds": age,
+                    "snapshot_age_seconds": max(0, int(now) - updated),
                 }
             )
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            # Never present a locked/missing snapshot as a reset to zero tests.
+            progress.append({"shard": index, "available": False})
     return progress
 
 
@@ -214,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
                 next_report = time.monotonic() + 60
             time.sleep(1)
         codes = [process.wait() for process in processes]
+        final = json.dumps(read_progress(folder, args.workers), separators=(",", ":"))
+        print(f"CI shard final progress: {final}", flush=True)
     finally:
         for process in processes:
             if process.poll() is None:

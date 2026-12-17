@@ -1479,3 +1479,54 @@ test("exploration separates verified reads, review links, settlement and unknown
   assert.ok(render({...run,resolved:9}).includes("不按零处理"));
   assert.ok(!render({...run,actual:"private text"}).includes("private text"));
 });
+
+function upgradeSubmissionContext(request) {
+  const { sandbox, nodes } = context({
+    crypto: { randomUUID: () => "request-1", subtle: require("node:crypto").webcrypto.subtle },
+    TextEncoder, AbortController, request, upgradeTaskId: null, upgradeStatusAvailable: true,
+    upgradeCheckResult: {update_available: true, latest: {sha: "a".repeat(40)}},
+    upgradePollController: null, upgradePollTimer: null, upgradePollDelay: 3000,
+    setTimeout: () => 1, clearTimeout: () => {},
+  });
+  vm.runInContext(functionsBetween("let upgradeTaskMismatchSince = null;", "function renderModelKey("), sandbox);
+  Object.assign(sandbox.$("#upgrade-confirmation"), {showModal() {}, close() {}});
+  sandbox.requestUpgradeConfirmation();
+  return {sandbox,nodes};
+}
+
+test("lost upgrade receipt reconciles only the pinned target and never resubmits", async () => {
+  const expected = "348f5a8d9e0b2c1722503f92f9f6812d";
+  let writes = 0, target = "b".repeat(40);
+  const {sandbox,nodes} = upgradeSubmissionContext(async (path, options) => {
+    if (options?.method === "POST") {
+      writes++;
+      assert.equal(JSON.parse(options.body).idempotency_key, "request-1");
+      throw new Error("lost receipt");
+    }
+    return {status:"failed", task_id:expected, target_sha:target};
+  });
+  await Promise.all([sandbox.confirmUpgrade(),sandbox.confirmUpgrade()]);
+  assert.equal(sandbox.upgradeTaskId, expected);
+  assert.match(nodes.get("#upgrade-status-label").textContent, /未知/);
+  await sandbox.pollUpgradeStatus();
+  assert.equal(sandbox.upgradeTaskId, expected);
+  assert.equal(nodes.get("#start-upgrade").disabled,true);
+  await sandbox.confirmUpgrade();
+  target = "a".repeat(40);
+  await sandbox.pollUpgradeStatus();
+  assert.equal(sandbox.upgradeTaskId,null);
+  assert.equal(writes,1);
+});
+
+test("changed upgrade target or expired session cannot submit a stale confirmation", async () => {
+  let writes = 0;
+  const {sandbox,nodes} = upgradeSubmissionContext(async () => {writes++;});
+  sandbox.upgradeCheckResult.latest.sha = "b".repeat(40);
+  await sandbox.confirmUpgrade();
+  assert.match(nodes.get("#upgrade-status").textContent,/重新检查/);
+  sandbox.requestUpgradeConfirmation();
+  const submitting = sandbox.confirmUpgrade();
+  sandbox.adminSessionGeneration++;
+  await submitting;
+  assert.equal(writes,0);
+});

@@ -126,6 +126,30 @@ class UpgradeManagerTestCase(unittest.TestCase):
         request = json.loads(self.request.read_text(encoding="utf-8"))
         self.assertEqual(request["target_sha"], self.latest_sha)
 
+    def test_submission_identity_is_bound_to_target_across_handoff(self: Self) -> None:
+        self.manager.check_version()
+
+        def submit() -> str:
+            return str(self.manager.start(reason="update", idempotency_key="request-1")["task_id"])
+
+        identifier = submit()
+        self.assertEqual(identifier, "348f5a8d9e0b2c1722503f92f9f6812d")
+        pending = json.loads(self.request.read_text(encoding="utf-8"))
+        for path in (self.request, self.status_path):
+            if path == self.status_path:
+                self.request.unlink()
+                pending["status"] = "running"
+                path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(pending), encoding="utf-8")
+            self.assertEqual(submit(), identifier)
+            wrong = json.dumps({**pending, "target_sha": "b" * 40})
+            path.write_text(wrong, encoding="utf-8")
+            with self.assertRaises(UpgradeError) as error:
+                submit()
+            self.assertEqual(error.exception.code, "upgrade_unavailable")
+            self.assertEqual(path.read_text(encoding="utf-8"), wrong)
+        self.assertFalse(self.request.exists())
+
     def test_status_reports_queued_request_before_root_runner_starts(self: Self) -> None:
         self.manager.check_version()
         started = self.manager.start(reason="routine update", idempotency_key="request-1")

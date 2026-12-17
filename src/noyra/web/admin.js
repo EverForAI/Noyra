@@ -349,6 +349,23 @@ function formatTimestamp(value) { if (!value) return "无"; const parsed = new D
 function shortFingerprint(value) { const fingerprint = String(value || ""); return fingerprint ? `${fingerprint.slice(0, 12)}…` : "未知"; }
 
 let upgradeTaskMismatchSince = null;
+let upgradeSubmitting = false;
+let upgradeConfirmedTarget = null;
+async function expectedUpgradeId(target, key) {
+  // Same public request identity as UpgradeManager.start. No persisted key.
+  async function digest(text) {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return (await digest(`${target}:${await digest(key)}`)).slice(0, 32);
+}
+function matchesUpgradeTask(state) {
+  if (!state || !Object.hasOwn(upgradeStatusLabels, state.status)) return false;
+  if (state.status === "idle") return !upgradeTaskId;
+  if (typeof state.task_id !== "string" || !state.task_id) return false;
+  return !upgradeTaskId || (state.task_id === upgradeTaskId &&
+    (!upgradeConfirmedTarget || state.target_sha === upgradeConfirmedTarget));
+}
 const UPGRADE_TASK_MISMATCH_TIMEOUT_MS = 10 * 60 * 1000;
 const upgradeActiveStatuses = new Set(["queued", "running", "rolling_back"]);
 const upgradeStatusLabels = { idle: "空闲", queued: "等待服务器开始", running: "正在升级", rolling_back: "正在恢复旧版本", completed: "升级完成", failed: "升级失败", interrupted: "升级中断" };
@@ -368,7 +385,7 @@ function scheduleUpgradePoll() {
 function renderUpgradeCheck(result) {
   upgradeCheckResult = result;
   const latest = result.latest || {};
-  const busy = upgradeTaskId !== null;
+  const busy = upgradeSubmitting || upgradeTaskId !== null;
   $("#upgrade-current-version").textContent = result.current_sha
     ? `${result.current_release} · ${String(result.current_sha).slice(0, 12)}`
     : result.current_release || "未知";
@@ -414,11 +431,12 @@ function renderUpgradeStatus(result) {
     $("#start-upgrade").disabled = true;
   } else {
     upgradeTaskId = null;
+    upgradeConfirmedTarget = null;
     $("#start-upgrade").disabled = !upgradeCheckResult?.update_available || !upgradeStatusAvailable;
   }
 }
 async function pollUpgradeStatus() {
-  if (!csrfToken) return;
+  if (upgradeSubmitting || !csrfToken) return;
   const current = beginAdminRead("upgrade-poll");
   const controller = new AbortController();
   upgradePollController = controller;
@@ -426,12 +444,14 @@ async function pollUpgradeStatus() {
     const result = await request("/api/v1/admin/upgrade/status", { signal: controller.signal });
     if (!current() || controller.signal.aborted) return;
     upgradeStatusAvailable = true;
-    if (upgradeTaskId && result.task_id !== upgradeTaskId) {
+    if (!matchesUpgradeTask(result)) {
+      upgradeStatusAvailable = false;
+      $("#start-upgrade").disabled = true;
       upgradeTaskMismatchSince ??= Date.now();
       if (Date.now() - upgradeTaskMismatchSince >= UPGRADE_TASK_MISMATCH_TIMEOUT_MS) {
         stopUpgradePolling();
         $("#upgrade-status-label").textContent = "任务状态未知";
-        $("#upgrade-status").textContent = "服务器返回了不同任务编号；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
+        $("#upgrade-status").textContent = "服务器返回的任务编号或目标版本不匹配；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
         $("#start-upgrade").disabled = true;
       } else {
         $("#upgrade-status-label").textContent = "等待服务器开始";
@@ -441,7 +461,11 @@ async function pollUpgradeStatus() {
       return;
     }
     upgradeTaskMismatchSince = null;
-    if (!upgradeTaskId && upgradeActiveStatuses.has(result.status)) upgradeTaskId = result.task_id;
+    if (!upgradeTaskId && upgradeActiveStatuses.has(result.status)) {
+      upgradeTaskId = result.task_id;
+      upgradeConfirmedTarget = result.target_sha || null;
+    }
+    beginAdminRead("upgrade-panel");
     renderUpgradeStatus(result);
     if (upgradeActiveStatuses.has(result.status)) {
       upgradePollDelay = 3000;
@@ -475,7 +499,7 @@ async function loadUpgradeCheck(quiet = false) {
     const result = await request("/api/v1/admin/upgrade/check");
     if (!current()) return null;
     renderUpgradeCheck(result);
-    if (!quiet) setStatus("#upgrade-status", result.update_available ? "已找到可升级版本，请核对信息后手动确认。" : "当前已经是最新版本。");
+    if (!quiet && !upgradeTaskId && !upgradeSubmitting) setStatus("#upgrade-status", result.update_available ? "已找到可升级版本，请核对信息后手动确认。" : "当前已经是最新版本。");
     return result;
   } catch (error) {
     if (!current()) return null;
@@ -495,6 +519,7 @@ async function loadUpgradeCheck(quiet = false) {
   }
 }
 async function loadUpgradePanel() {
+  if (upgradeSubmitting) return;
   const current = beginAdminRead("upgrade-panel");
   try {
     const installed = await request("/api/v1/admin/upgrade/installed");
@@ -522,18 +547,24 @@ async function loadUpgradePanel() {
   if (statusResult.status === "fulfilled") {
     upgradeStatusAvailable = true;
     const state = statusResult.value;
-    if (upgradeTaskId && state.task_id !== upgradeTaskId) {
+    if (!matchesUpgradeTask(state)) {
+      upgradeStatusAvailable = false;
       upgradeTaskMismatchSince ??= Date.now();
       if (Date.now() - upgradeTaskMismatchSince >= UPGRADE_TASK_MISMATCH_TIMEOUT_MS) {
         stopUpgradePolling();
         $("#upgrade-status-label").textContent = "任务状态未知";
-        $("#upgrade-status").textContent = "服务器返回了不同任务编号；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
+        $("#upgrade-status").textContent = "服务器返回的任务编号或目标版本不匹配；为避免关联错误或重复升级，自动轮询已停止。请人工核对原任务状态。";
       } else startUpgradePolling();
       $("#start-upgrade").disabled = true;
       return;
     }
     upgradeTaskMismatchSince = null;
-    if (upgradeActiveStatuses.has(state.status)) upgradeTaskId = state.task_id;
+    if (!upgradeTaskId && upgradeActiveStatuses.has(state.status)) {
+      upgradeTaskId = state.task_id;
+      upgradeConfirmedTarget = state.target_sha || null;
+    }
+    beginAdminRead("upgrade-poll");
+    stopUpgradePolling();
     renderUpgradeStatus(state);
     if (upgradeActiveStatuses.has(state.status)) {
       upgradePollDelay = 3000;
@@ -564,39 +595,63 @@ async function checkUpgradeVersion() {
   }
 }
 function requestUpgradeConfirmation() {
-  if (!upgradeCheckResult?.update_available) return;
-  $("#upgrade-confirmation-sha").textContent = upgradeCheckResult.latest.short_sha || upgradeCheckResult.latest.sha;
+  if (!upgradeCheckResult?.update_available || upgradeSubmitting || upgradeTaskId || !upgradeStatusAvailable) return;
+  upgradeConfirmedTarget = upgradeCheckResult.latest.sha;
+  $("#upgrade-confirmation-sha").textContent = upgradeCheckResult.latest.short_sha || upgradeConfirmedTarget;
   $("#upgrade-confirmation").showModal();
 }
 async function confirmUpgrade() {
   const current = beginAdminAction();
   const button = $("#confirm-upgrade");
-  if (!upgradeCheckResult?.update_available || !csrfToken) return;
+  const target = upgradeConfirmedTarget;
+  if (upgradeSubmitting || upgradeTaskId || !upgradeStatusAvailable || !csrfToken) return;
+  if (!target || !upgradeCheckResult?.update_available || upgradeCheckResult.latest.sha !== target) {
+    $("#upgrade-confirmation").close();
+    setStatus("#upgrade-status", "目标版本已变化，请重新检查并确认。", true);
+    return;
+  }
+  upgradeSubmitting = true;
   button.disabled = true;
+  $("#start-upgrade").disabled = true;
+  stopUpgradePolling();
+  beginAdminRead("upgrade-poll");
+  beginAdminRead("upgrade-panel");
+  beginAdminRead("upgrade-check");
+  let expected = null;
   try {
+    const key = crypto.randomUUID();
+    expected = await expectedUpgradeId(target, key);
+    if (!current()) return;
     const result = await request("/api/v1/admin/upgrade", {
       method: "POST",
-      body: JSON.stringify({
-        target_sha: upgradeCheckResult.latest.sha,
-        reason: "管理员已确认升级",
-        idempotency_key: crypto.randomUUID(),
-      }),
+      body: JSON.stringify({target_sha: target, reason: "管理员已确认升级", idempotency_key: key}),
     });
     if (!current()) return;
-    $("#upgrade-confirmation").close();
-    upgradeTaskId = result.task_id;
+    if (result?.task_id !== expected || result.target_sha !== target) throw new Error("upgrade_receipt_unknown");
     setStatus("#upgrade-status", "升级任务已提交。服务器会在后台继续运行，页面关闭后不会取消。请勿再次发起升级。");
     $("#upgrade-status-label").textContent = upgradeStatusLabels[result.status] || "等待后台任务";
-    $("#start-upgrade").disabled = true;
-    upgradePollDelay = 1500;
-    startUpgradePolling();
   } catch (error) {
     if (!current()) return;
-    if (error.status === 401) await logout();
-    else setStatus("#upgrade-status", errorText(error), true);
+    if (error.status === 401) { await logout(); return; }
+    if (!expected || [400, 403, 409, 422].includes(error.status)) {
+      $("#upgrade-confirmation").close();
+      upgradeConfirmedTarget = null;
+      upgradeStatusAvailable = false;
+      setStatus("#upgrade-status", errorText(error), true);
+      startUpgradePolling();
+      return;
+    }
+    setStatus("#upgrade-status", "未能确认提交结果，正在按原任务编号核对。请勿重复提交。", true);
+    $("#upgrade-status-label").textContent = "任务状态未知";
   } finally {
-    if (current()) button.disabled = false;
+    if (current()) { upgradeSubmitting = false; button.disabled = false; }
   }
+  if (!current()) return;
+  $("#upgrade-confirmation").close();
+  upgradeTaskId = expected;
+  upgradeTaskMismatchSince = null;
+  upgradePollDelay = 1500;
+  startUpgradePolling();
 }
 
 function renderModelKey(item, key) {
@@ -620,7 +675,7 @@ async function login(event) {
     const result = await request("/admin/session", { method: "POST", body: JSON.stringify({ token }) });
     if (activeLoginAttempt !== attempt || attempt.session !== adminSessionGeneration) return;
     attempt.session = ++adminSessionGeneration;
-    stopUpgradePolling(); upgradeTaskId = null; upgradeStatusAvailable = false; upgradeCheckResult = null;
+    stopUpgradePolling(); upgradeSubmitting = false; upgradeConfirmedTarget = null; upgradeTaskMismatchSince = null; upgradeTaskId = null; upgradeStatusAvailable = false; upgradeCheckResult = null;
     csrfToken = result.csrf_token;
     $("#login-token").value = "";
     $("#login-shell").hidden = true; $("#admin-shell").hidden = false;
@@ -643,7 +698,7 @@ async function logout() {
   const previousToken=csrfToken;csrfToken="";
   stopUpgradePolling();stopRuntimeLogPolling();clearChat();clearWallet();clearPublicPublications();overviewLoadVersion++;modelLoadVersion++;
   renderedModels.clear();projectRecoveryRecords.clear();projectRecoveryPending.clear();
-  runtimeLogCursor=null;runtimeLogBrowsingHistory=false;upgradeTaskId=null;upgradeStatusAvailable=false;upgradeCheckResult=null;
+  runtimeLogCursor=null;runtimeLogBrowsingHistory=false;upgradeSubmitting=false;upgradeConfirmedTarget=null;upgradeTaskMismatchSince=null;upgradeTaskId=null;upgradeStatusAvailable=false;upgradeCheckResult=null;
   publicPostCursor="";publicPostRows=[];publicPostActionKeys.clear();publicPostLoadVersion++;
   channelBindings=[]; modelPageOffset=0; usageResourcePage=0; usageLoadVersion++; usageResourceVersion++; healthLoadVersion++; healthPages.model=0; healthPages.search=0; renderedModelQuery=null;
   for(const id of ["world-acquisition-summary","world-acquisition-status","model-list","runtime-log-list","lifecycle-summary","lifecycle-timeline","public-post-review-list","overview-attention","overview-observation","overview-events","overview-lifecycle","overview-metrics","cognition-summary","storage-summary","search-provider-list","capability-list","channel-list","binding-list","migration-policy-summary","migration-target-list","migration-proposal-list","migration-task-list","runtime-summary","project-recovery-list","public-post-usage","setup-guide-list","model-observability-summary","model-provider-health-list","search-provider-health-list","retention-summary","upgrade-log-summary","upgrade-confirmation-sha"])$("#"+id).replaceChildren();
