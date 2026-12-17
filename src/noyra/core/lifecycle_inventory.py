@@ -71,8 +71,8 @@ _GROUPS: dict[str, str] = {
     memory_block_revision_sources memory_block_revisions memory_blocks
     memory_consolidation_members memory_consolidation_runs memory_embedding_inputs
     memory_embeddings memory_fts memory_fts_config memory_fts_content memory_fts_data
-    memory_fts_docsize memory_fts_idx memory_integration_revisions memory_integrations
-    memory_revisions
+    memory_fts_docsize memory_fts_idx memory_fts_locator memory_integration_revisions
+    memory_integrations memory_revisions
     """,
     "migration": """
     migration_audit_events migration_backup_registry migration_epochs migration_policies
@@ -171,6 +171,7 @@ REPRESENTATION_CONTRACTS = MappingProxyType(
         "state_snapshots": "verified_snapshot_compaction",
         "model_calls": "lossless_model_payload_compaction",
         "memory_fts": "derived_index_rebuild",
+        "memory_fts_locator": "derived_index_rebuild",
         "memory_fts_config": "virtual_table_owned_shadow",
         "memory_fts_content": "virtual_table_owned_shadow",
         "memory_fts_data": "virtual_table_owned_shadow",

@@ -131,7 +131,7 @@ def test_public_schema_has_fixed_reviewed_fingerprints(
     archive: tuple[PublicArchive, SubjectKernel],
 ) -> None:
     _, kernel = archive
-    # Reviewed whole-database schema 125, including non-archive tables. Versions
+    # Reviewed whole-database schema 126 (FTS locator), including non-archive tables. Versions
     # 108-112 add acquisition state, its immutable-cache guard, an agenda
     # revision index, append-only thought-round closures and bounded scheduling state.
     # v113 adds explicit email identity versions and per-event mailbox evidence.
@@ -150,15 +150,15 @@ def test_public_schema_has_fixed_reviewed_fingerprints(
                 "SELECT value FROM schema_meta WHERE key='schema_version'"
             ).fetchone()[0]
             == str(CURRENT_SCHEMA_VERSION)
-            == "125"
+            == "126"
         )
         assert (
             kernel.database.schema_ddl_fingerprint(connection)
-            == "1aba05bf9fe7352da25714062ef8653795fd34a85b648b955c9e8f03153118a6"
+            == "24f8d4d11561a80c93883d7d66f19c0d493f21f55fdbd91cede32ba12f181bf1"
         )
         assert (
             kernel.database.schema_structure_fingerprint(connection)
-            == "712899cb5719568a995418cd14be9e497769cd0d7d8807dae815e6f1f6a1e333"
+            == "316358abc7056f95e1ceebe9801f306bc978452f01328943208643eca6ec7d01"
         )
 
 

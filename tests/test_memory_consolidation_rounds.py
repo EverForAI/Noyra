@@ -628,3 +628,77 @@ def test_metadata_revisions_preserve_fts_but_text_and_status_still_refresh(case:
         ).fetchone()
     assert len(store.revisions(item.memory_id)) == 5
     store.verify_lifecycle_integrity(case.subject)
+
+
+def test_locator_upgrade_survives_vacuum_reopen_and_archive(tmp_path: Path) -> None:
+    from noyra.core import database as database_module
+    from noyra.core.at_rest import BackupKeyring, EncryptedBackupManager
+
+    root = tmp_path / "data"
+    with patch.object(database_module, "CURRENT_SCHEMA_VERSION", 125):
+        db = Database(root / "noyra.sqlite3", strict_schema_contract=True)
+        case = Case(db, datetime(2026, 11, 15, 12, tzinfo=UTC))
+        IdentityStore(db).ensure(case.subject, content_hash("M03"))
+        first = case.memory("firsttoken")
+        second = case.memory("secondtoken")
+        with db.transaction() as c:
+            c.execute("UPDATE memories SET content=content WHERE memory_id=?", (first.memory_id,))
+            assert (
+                c.execute(
+                    "SELECT rowid FROM memory_fts WHERE memory_id=?", (first.memory_id,)
+                ).fetchone()[0]
+                != c.execute(
+                    "SELECT rowid FROM memories WHERE memory_id=?", (first.memory_id,)
+                ).fetchone()[0]
+            )
+    upgraded = Database(db.path, strict_schema_contract=True)
+    with upgraded.connection() as c:
+        c.execute("VACUUM")
+    keys = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keys)
+    manager = EncryptedBackupManager(root, keys)
+    backup = tmp_path / "locator.noyra-backup"
+    manager.create(backup)
+    target = manager.restore(backup, tmp_path / "restored")
+    restored = Database(target / "noyra.sqlite3", strict_schema_contract=True)
+    store = MemoryStore(restored)
+    store.revise(
+        first.memory_id,
+        content=first.content,
+        status="archived",
+        salience=0.5,
+        confidence=0.8,
+        reason="archive",
+        source_event_ids=store.source_event_ids(first.memory_id),
+    )
+    with restored.connection() as c:
+        assert [
+            tuple(r)
+            for r in c.execute(
+                "SELECT l.memory_id,f.content FROM memory_fts_locator l "
+                "JOIN memory_fts f ON f.rowid=l.document_id"
+            )
+        ] == [(second.memory_id, second.content)]
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_missing_locator_blocks_revision_without_partial_history(case: Case) -> None:
+    import sqlite3
+
+    item = case.memory("preserved")
+    store = MemoryStore(case.database)
+    with case.database.transaction() as c:
+        c.execute("DELETE FROM memory_fts_locator WHERE memory_id=?", (item.memory_id,))
+    with pytest.raises(sqlite3.IntegrityError, match="locator mismatch"):
+        store.revise(
+            item.memory_id,
+            content="replacement",
+            status="active",
+            salience=0.5,
+            confidence=0.8,
+            reason="edit",
+            source_event_ids=store.source_event_ids(item.memory_id),
+        )
+    assert store.get(item.memory_id) == item and len(store.revisions(item.memory_id)) == 1
+    with pytest.raises(IntegrityError, match="locator"):
+        Database(case.database.path)
