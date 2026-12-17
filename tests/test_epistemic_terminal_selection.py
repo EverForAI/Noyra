@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -256,7 +257,10 @@ async def test_unknown_round_keeps_identity_and_reservations_across_restart_and_
         case.clock_value = now
         context = restarted._context()
         assert context is not None and context.trigger_observation_id == second.observation_id
-        assert await restarted.run_due() == "epistemic_review_model_failed"
+        with patch.object(
+            restarted, "_context", side_effect=AssertionError("blocked context built")
+        ):
+            assert await restarted.run_due() == "epistemic_review_waiting_reconciliation"
     assert len(provider.requests) == 2
     assert snapshot(case, "model_calls") == calls
     assert snapshot(case, "model_attempts") == attempts

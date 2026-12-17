@@ -177,7 +177,7 @@ async def test_unknown_and_consumed_explicit_retry_remain_fenced_until_closed(ca
     before = snapshot(case, "model_attempts")
     call = review.gateway.ledger.unknown_calls(case.subject_id)[0]
     for _ in range(2):
-        assert await review.run_due() == "epistemic_review_model_failed"
+        assert await review.run_due() == "epistemic_review_waiting_reconciliation"
     assert len(provider.requests) == 1 and snapshot(case, "model_attempts") == before
     review.gateway.ledger.prepare_unknown_retry(
         call.call_id, actor="operator", reason="Synthetic explicit retry"
@@ -189,7 +189,7 @@ async def test_unknown_and_consumed_explicit_retry_remain_fenced_until_closed(ca
     assert len(provider.requests) == 2
     assert snapshot(case, "model_attempts")[0] == before[0]
     for _ in range(2):
-        assert await review.run_due() == "epistemic_review_model_failed"
+        assert await review.run_due() == "epistemic_review_waiting_reconciliation"
     review.gateway.ledger.close_failed_unknown_retry(
         call.call_id,
         actor="operator",
@@ -401,7 +401,7 @@ async def test_routed_epistemic_failure_exits_but_unknown_never_rotates_or_close
     before = snapshot(case, "model_calls"), snapshot(case, "model_attempts")
     if unknown:
         for _ in range(2):
-            assert await review.run_due() == "epistemic_review_model_failed"
+            assert await review.run_due() == "epistemic_review_waiting_reconciliation"
         assert before == (snapshot(case, "model_calls"), snapshot(case, "model_attempts"))
         call = review.gateway.ledger.unknown_calls(case.subject_id)[0]
         review.gateway.ledger.prepare_unknown_retry(
@@ -459,3 +459,35 @@ async def test_exit_observation_remains_eligible_evidence_in_next_valid_review(c
         == second.observation_id
     )
     assert len(provider.requests) == 2 and review.verify_integrity() == 1
+
+
+@pytest.mark.asyncio
+async def test_review_backoff_does_not_redirect_a_bound_decision(case: Any) -> None:
+    from noyra.cognition import MetacognitiveControl
+    from noyra.model import BudgetLimits
+
+    review, provider = setup_review(case, [no_change()])
+    first = case.observation("cooldown")
+    review.gateway.limits = BudgetLimits(0, 100000, 100000, 100000)
+    assert await review.run_due() == "epistemic_review_budget_exhausted"
+    case.clock_value = "2026-08-12T12:00:10.000+00:00"
+    second = case.observation("available")
+    review.gateway.limits = BudgetLimits(10, 100000, 100000, 100000)
+    control = MetacognitiveControl(
+        case.kernel.database, case.subject_id, case.settings(), clock=lambda: case.clock_value
+    )
+    assert [c.target_id for c in control._candidates()[0] if c.strategy == "epistemic_review"] == [
+        second.observation_id
+    ]
+    assert (
+        await review.run_due(target_id=first.observation_id)
+        == "epistemic_review_waiting_reconciliation"
+    )
+    assert not provider.requests
+    assert await review.run_due(target_id=second.observation_id) == "epistemic_review_no_change"
+    assert (
+        snapshot(case, "epistemic_review_runs")[0]["trigger_observation_id"]
+        == second.observation_id
+    )
+    assert await review.run_due() == "epistemic_review_budget_exhausted"
+    assert len(provider.requests) == 1

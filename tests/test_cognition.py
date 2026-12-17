@@ -911,6 +911,12 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         with self.kernel.database.connection() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0], 1)
         reopened = self.cycle(provider)
+        self.assertEqual(reopened._runnable_observation(), pending)
+        self.web_text = "A separate observation arriving during backoff."
+        later, _ = reopened.observations.record(
+            self.subject_id, source.source_id, await self.reader.fetch(source)
+        )
+        self.assertEqual(reopened._runnable_observation(), later)
         with patch("noyra.cognition.cycle.utc_now", return_value="2090-01-02T00:00:00Z"):
             self.assertNotIsInstance(await reopened._proposal_for(source, pending), str)
             self.assertNotIsInstance(await reopened._proposal_for(source, pending), str)
@@ -1154,6 +1160,38 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         with self.kernel.database.connection() as connection:
             self.assertEqual(
                 connection.execute("SELECT status FROM observations").fetchone()[0], "new"
+            )
+
+        original = restarted._pending_observation()
+        assert original is not None
+        source = restarted.sources.get(original.source_id, subject_id=self.subject_id)
+        self.web_text = "Same source follow-up must not pass a partial write."
+        dependent, _ = restarted.observations.record(
+            self.subject_id, source.source_id, await self.reader.fetch(source)
+        )
+        other = restarted.sources.register(
+            self.subject_id, "Independent", "https://example.com/other", "news", status="active"
+        )
+        self.web_text = "A different report."
+        independent, _ = restarted.observations.record(
+            self.subject_id, other.source_id, await self.reader.fetch(other)
+        )
+        self._restart_world_kernel()
+        resumed = self.cycle(provider)
+        # Regular selection can advance B, but active genesis still owns A.
+        self.assertEqual(resumed._runnable_observation(), independent)
+        self.assertEqual(await resumed.run_once(), "world_cognition_waiting_reconciliation")
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(
+            resumed.observations.get(dependent.observation_id, subject_id=self.subject_id).status,
+            "new",
+        )
+        with self.kernel.database.connection() as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM events WHERE event_type='world_commit_deferred'"
+                ).fetchone()[0],
+                1,
             )
 
     async def test_second_expired_forecast_rolls_back_first_without_rebilling(self: Self) -> None:
@@ -1512,8 +1550,18 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before_restart["success_fatigue"], 1)
         self.assertEqual(before_restart["analyzed_observations"], 1)
 
+        # A new arrival cannot take over the tail of the recorded cycle.
+        with self.kernel.database.connection() as db:
+            source_id = db.execute("SELECT source_id FROM observations").fetchone()[0]
+        source = cycle.sources.get(source_id, subject_id=self.subject_id)
+        self.web_text = "A separate arrival during recovery."
+        later, _ = cycle.observations.record(
+            self.subject_id, source_id, await self.reader.fetch(source)
+        )
+        self._restart_world_kernel()
         restarted = self.cycle(provider)
         self.assertEqual(await restarted.run_once(), "genesis_cycle_committed")
+        self.assertEqual(restarted._pending_observation(), later)
         after_restart = self.world_commit_counts()
         self.assertEqual(after_restart, before_restart)
         self.assertEqual(len(provider.requests), 1)
