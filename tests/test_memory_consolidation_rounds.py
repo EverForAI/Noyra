@@ -735,9 +735,11 @@ def test_optimistic_recheck_never_commits_stale_plan(case: Case, change: str) ->
     with (
         patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1),
         patch.object(worker, "_recheck_pages", side_effect=intervene),
+        patch.object(worker, "_compare_snapshots", wraps=worker._compare_snapshots) as compare,
     ):
         result = worker.run_due()
-    assert checks == (1 if change == "none" else 2)
+    assert checks == 1
+    assert compare.call_count == (0 if change == "none" else 1)
     if change == "memory":
         assert result is None and worker.latest() is None
         assert store.get(first.memory_id).status == "active"
@@ -745,6 +747,56 @@ def test_optimistic_recheck_never_commits_stale_plan(case: Case, change: str) ->
     else:
         assert result == "memory_consolidation_committed"
         assert store.get(first.memory_id).status == "archived"
+    assert worker.run_due() is None
+    store.verify_lifecycle_integrity(case.subject)
+
+
+@pytest.mark.parametrize("change", ["append", "recall", "other_subject", "interrupt"])
+def test_wal_revalidation_checks_all_inputs_and_rolls_back(case: Case, change: str) -> None:
+    from collections.abc import Iterator
+
+    worker = case.worker()
+    first = case.memory("shared knowledge", salience=0.1)
+    case.memory("SHARED KNOWLEDGE", salience=0.9)
+    store = MemoryStore(case.database, clock=case.clock)
+    original = worker._recheck_pages
+    before = snapshot(case)
+
+    def intervene(*args: Any) -> Iterator[Any]:
+        nonlocal before
+        yield from original(*args)
+        if change == "append":
+            case.memory("extra")
+        elif change == "recall":
+            store.recall(case.subject, "shared knowledge", context_type="synthetic", context_id="1")
+        else:
+            other = Case(case.database, case.now, "second")
+            IdentityStore(case.database).ensure(other.subject, content_hash("second"))
+            other.memory("shared knowledge")
+        before = snapshot(case)
+
+    with (
+        patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1),
+        patch.object(worker, "_recheck_pages", side_effect=intervene),
+        patch.object(worker, "_compare_snapshots", wraps=worker._compare_snapshots) as compare,
+    ):
+        if change == "interrupt":
+            with (
+                patch.object(
+                    worker.memories, "_revise_connection", side_effect=RuntimeError("stop")
+                ),
+                pytest.raises(RuntimeError, match="stop"),
+            ):
+                worker.run_due()
+        elif change == "other_subject":
+            assert worker.run_due() == "memory_consolidation_committed"
+        else:
+            assert worker.run_due() is None
+        compare.assert_called_once()
+    if change != "other_subject":
+        assert snapshot(case) == before
+        assert store.get(first.memory_id).status == "active"
+        assert worker.run_due() == "memory_consolidation_committed"
     assert worker.run_due() is None
     store.verify_lifecycle_integrity(case.subject)
 

@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import zip_longest
 
 from noyra.core.admission import current_commit_scope
 from noyra.core.database import Database
@@ -185,6 +186,7 @@ class MemoryConsolidator:
         *,
         after: int | None = None,
         limit: int | None = None,
+        ordered_snapshot: bool = False,
     ) -> sqlite3.Cursor:
         clause = ""
         args: list[str | int] = [self.subject_id]
@@ -195,6 +197,13 @@ class MemoryConsolidator:
             markers = ",".join("?" for _ in ids)
             clause = f" AND m.rowid IN (SELECT rowid FROM memories WHERE memory_id IN ({markers}))"
             args.extend(ids)
+        if ordered_snapshot:
+            # Sort only integer positions, never private content in a temp sorter.
+            clause += (
+                " AND m.rowid IN (SELECT rowid FROM memories WHERE subject_id=?"
+                " AND status='active') ORDER BY m.rowid"
+            )
+            args.append(self.subject_id)
         if after is not None:
             clause += " AND m.rowid>?"
             args.append(after)
@@ -202,7 +211,7 @@ class MemoryConsolidator:
             clause += " ORDER BY m.rowid LIMIT ?"
             args.append(limit + 1)
         # A rowid range scan avoids re-sorting the whole active set per tick.
-        scan = " NOT INDEXED" if limit is not None or ids is not None else ""
+        scan = " NOT INDEXED" if ordered_snapshot or limit is not None or ids is not None else ""
         return connection.execute(
             f"""SELECT m.rowid AS position,m.*,
                    COALESCE((SELECT SUM(a.access_count) FROM memory_accesses a
@@ -286,13 +295,26 @@ class MemoryConsolidator:
                 yield item, row
             rows.clear()
 
+    def _compare_snapshots(self, reader: sqlite3.Connection, writer: sqlite3.Connection) -> None:
+        # The reader still owns the exact WAL snapshot already fingerprinted.
+        # Compare the complete projection, including current revision sources
+        # and recall counts. Never trust a timestamp, count or stored hash alone.
+        before = self._rows(reader, ordered_snapshot=True)
+        after = self._rows(writer, ordered_snapshot=True)
+        try:
+            for old, new in zip_longest(before, after):
+                if old != new:
+                    raise _SnapshotChanged
+        finally:
+            before.close()
+            after.close()
+
     @contextmanager
     def _apply_snapshot(
         self, candidates: _Plan
     ) -> Iterator[tuple[sqlite3.Connection, list[tuple[str, str | None]] | None]]:
         # A WAL read transaction can become a writer only if the snapshot is
-        # still current. Keep the same connection and transaction throughout.
-        # Never infer freshness from timestamps, a count, or a different reader.
+        # still current. Only reuse preparation after promotion or exact comparison.
         if len(candidates) >= _OPTIMISTIC_MIN_ROWS:
             with self.database.connection() as db:
                 db.execute("BEGIN")
@@ -329,11 +351,24 @@ class MemoryConsolidator:
                             yield db, prepared
                             db.commit()
                             return
+                    # A different WAL writer may have touched only unrelated
+                    # data. Compare under BEGIN IMMEDIATE, then release the old
+                    # reader *before* applying changes. Never pin a rollback-mode
+                    # reader while trying to commit on another connection.
+                    if (
+                        db.in_transaction
+                        and db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+                    ):
+                        with self.database.transaction() as writer:
+                            assert_private_inputs_available(writer)
+                            self._compare_snapshots(db, writer)
+                            db.rollback()
+                            yield writer, prepared
+                        return
                 finally:
                     if db.in_transaction:
                         db.rollback()
-            # A competing commit invalidated the optimistic read. Drop all
-            # shortcuts and use the original serialized validation exactly once.
+            # No pinned WAL reader: retain the original serialized validation.
             prepared.clear()
         with self.database.transaction() as db:
             yield db, None
@@ -369,6 +404,11 @@ class MemoryConsolidator:
         active_count = len(candidates)
         reviewed_count = len(candidates)
         with self._apply_snapshot(candidates) as (connection, prepared):
+            if reviewed_count >= 16384:
+                # Random receipt keys touch many index leaves. Keep the hot set
+                # local to this short-lived writer, without disabling spill or
+                # changing the database durability/checkpoint policy.
+                connection.execute("PRAGMA main.cache_size=-32768")
             if (
                 connection.execute(
                     "SELECT 1 FROM memory_consolidation_runs WHERE subject_id = ? "
