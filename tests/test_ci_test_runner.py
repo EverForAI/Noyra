@@ -64,9 +64,12 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
     sample = tmp_path / "test_sample.py"
     failure_message = "intentional CI worker failure \ufffd"
     sample.write_text(
+        "import os\nfrom pathlib import Path\n"
         "from noyra.core.types import content_hash\n\n"
         + "\n\n".join(
-            f"def {name}():\n    assert len(content_hash({name!r})) == 64\n"
+            f"def {name}(tmp_path):\n"
+            "    assert tmp_path.is_relative_to(Path(os.environ['TEMP']) / 'pytest')\n"
+            f"    assert len(content_hash({name!r})) == 64\n"
             + (f"    assert False, {failure_message!r}\n" if fail and i == 0 else "")
             for i, name in enumerate(names)
         ),
@@ -112,6 +115,7 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
     evidence = next((tmp_path / "nested" / "evidence").glob("noyra-ci-*"))
     assert load_runner().verify_manifests(evidence, 2) == 4
     for index in range(2):
+        assert (scratch / f"tmp-{index}" / "pytest").is_dir()
         progress = json.loads(
             (evidence / f"shard-{index}.progress.json").read_text(encoding="utf-8")
         )
@@ -261,3 +265,16 @@ def test_ci_progress_replace_failure_keeps_valid_snapshot_and_does_not_raise(
     assert attempts == 6
     assert target.read_text(encoding="utf-8") == "old"
     assert temporary.exists()
+
+
+@pytest.mark.parametrize("joined", [True, False])
+def test_runner_rejects_shared_pytest_base_before_starting_workers(
+    tmp_path: Path, joined: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reserved = tmp_path / "shared"
+    args = [f"--basetemp={reserved}"] if joined else ["--basetemp", str(reserved)]
+    with pytest.raises(SystemExit) as exit_info:
+        load_runner().main(["--output-dir", str(tmp_path / "out"), "--", *args])
+    assert exit_info.value.code == 2
+    assert "--temp-root" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()

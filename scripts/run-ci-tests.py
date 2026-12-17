@@ -128,15 +128,19 @@ def main(argv: list[str] | None = None) -> int:
     pytest_args = args.pytest_args
     if pytest_args[:1] == ["--"]:
         pytest_args = pytest_args[1:]
+    # Pytest clears an explicit base before use. Never share a caller's
+    # directory between workers or risk removing existing evidence.
+    if any(arg.split("=", 1)[0] == "--basetemp" for arg in pytest_args):
+        parser.error("use --temp-root before -- instead of passing --basetemp to pytest")
     parent = args.output_dir or Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir()))
     parent.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="noyra-ci-", dir=parent)).resolve()
     print(f"CI test evidence: {folder}", flush=True)
-    scratch_parent = folder
+    scratch_parent = parent
     if args.temp_root is not None:
         scratch_parent = args.temp_root.expanduser().resolve()
         scratch_parent.mkdir(parents=True, exist_ok=True)
-    scratch_run = Path(tempfile.mkdtemp(prefix="noyra-ci-workers-", dir=scratch_parent))
+    scratch_run = Path(tempfile.mkdtemp(prefix="nw-", dir=scratch_parent)).resolve()
     print(f"CI test scratch: {scratch_run}", flush=True)
     processes: list[subprocess.Popen[bytes]] = []
     logs: list[TextIO] = []
@@ -182,6 +186,11 @@ def main(argv: list[str] | None = None) -> int:
                         f"--ci-shard-index={index}",
                         f"--ci-shard-count={args.workers}",
                         f"--ci-shard-manifest={folder / f'shard-{index}.json'}",
+                        # Pytest's default pytest-of-<user>/pytest-N nesting
+                        # is long enough to break deep Windows service paths.
+                        # Each worker owns a fresh, isolated run-local base.
+                        "--basetemp",
+                        str(scratch / "pytest"),
                         "--cov=noyra",
                         "--cov-report=",
                         "-p",

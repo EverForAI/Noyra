@@ -51,7 +51,6 @@ def _replace_progress(temporary: Path, target: Path) -> None:
 def _write_progress() -> None:
     if _manifest is None:
         return
-    import os
     import time
 
     completed = len(_finished)
@@ -69,18 +68,7 @@ def _write_progress() -> None:
     temporary = _manifest.with_suffix(".progress.tmp")
     target = _manifest.with_suffix(".progress.json")
     temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    # The parent runner reads this file while polling. On Windows an open reader
-    # can briefly deny replacement; progress is telemetry, not a test outcome.
-    # Retry short sharing violations, then keep the last valid snapshot rather
-    # than aborting the shard and discarding coverage/results.
-    for attempt, delay in enumerate((0.01, 0.02, 0.04, 0.08, 0.16, 0.32)):
-        try:
-            os.replace(temporary, target)
-            return
-        except PermissionError:
-            if attempt == 5:
-                return
-            time.sleep(delay)
+    _replace_progress(temporary, target)
 
 
 @pytest.hookimpl(trylast=True)
