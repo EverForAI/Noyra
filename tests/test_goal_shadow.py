@@ -865,6 +865,13 @@ def test_blinded_progress_contrasts(
         objections,
         unresolved,
     )
+    assert goal["progress_comparison"] == (
+        "review_evidence"
+        if unresolved
+        else "corroborated"
+        if expected in {"corroborated", "corroborated_again"}
+        else "increase_without_corroboration"
+    )
     assert independent(c, h) == independent(c) == rule
     assert c.total_changes == before
 
@@ -994,3 +1001,61 @@ def test_capacity_failure_does_not_partially_apply_or_forget_an_objection(
     assert set(h.first_citation) == {"obs0", "obs1"}
     assert independent(c, h)["status"] == "counterevidence"
     assert h.links == 4 and independent(c, h) == independent(c)
+
+
+def test_targeted_gap_ignores_other_subjects_and_resets_on_new_definition(
+    standalone: sqlite3.Connection,
+) -> None:
+    from noyra.core.goal_contract import goal_evidence_gap
+    from noyra.mind import BeliefStore
+
+    c = standalone
+    c.execute(
+        "CREATE TABLE beliefs(subject_id,belief_id,proposition,proposition_hash,"
+        "confidence,scope,status,current_revision,created_at,reviewed_at,state_hash)"
+    )
+    for subject, confidence in (("one", 0.95), ("two", 0.1)):
+        c.execute(
+            "INSERT INTO beliefs VALUES (?, 'private-belief', 'fact', ?, ?, "
+            "'topic','active',1,?,?,?)",
+            (
+                subject,
+                content_hash("fact"),
+                confidence,
+                stamp(1),
+                stamp(1),
+                BeliefStore._state_hash("fact", confidence, "active", "topic"),
+            ),
+        )
+    history = ReviewHistory()
+
+    def gap() -> float:
+        return goal_evidence_gap(c, "one", "private-goal", history, float("inf"))
+
+    assert gap() == 0.5
+    bind(c, 0, 1)
+    assert gap() == 0.65
+    review(c, ["obs0"], [], day=2)
+    assert gap() == 0.6
+    bind(c, 1, 3)
+    review(c, ["obs0", "obs1"], [], day=4)
+    assert gap() == 0.2
+    # Same subject and same title, but no shared goal revision or evaluation.
+    c.execute(
+        "INSERT INTO goals SELECT subject_id,'other',0.35,status,1,state_hash,"
+        "title,description FROM goals WHERE goal_id='private-goal'"
+    )
+    c.execute(
+        "INSERT INTO goal_revisions SELECT 'other',revision_number,title,description,"
+        "status,priority,commitment,progress,emotional_pressure,state_hash,created_at,"
+        "causal_source_ids_json FROM goal_revisions WHERE revision_number=1 "
+        "AND goal_id='private-goal'"
+    )
+    assert goal_evidence_gap(c, "one", "other", history, float("inf")) == 0.5
+    assert gap() == 0.2
+    review(c, [], ["obs0"], day=5)
+    assert gap() == 0.85
+    revision(c, 4, title="new target", day=6)
+    assert gap() == 0.5
+    sample = goal_shadow(c, "one", deadline=float("inf"))
+    assert sample["goals"][-1]["progress_comparison"] == "different_scope"

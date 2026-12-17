@@ -224,6 +224,13 @@ class CognitiveWorkUsageProjectionTests(unittest.TestCase):
         self.assertFalse(first["cost_complete"])
         planner_cost = next(item for item in first["calls"] if item["call_id"] == planner)
         self.assertEqual(planner_cost["known_total_tokens"], 590)
+        self.assertEqual(first["planner_final_tokens"], 250)
+        self.assertEqual(first["planner_known_tokens"], 590)
+        self.assertEqual(first["auxiliary_known_tokens"], 35)
+        self.assertEqual(first["unsettled_reserved_tokens"], 1000)
+        self.assertEqual(first["unsettled_reserved_cost_microusd"], 100)
+        self.assertEqual(first["decision_recorded_tokens"], 250)
+        self.assertEqual(first["goal_alignment"], "unbound")
         self.assertEqual(planner_cost["roles"], ["planner"])
         self.assertEqual(first["external_search_provider_uses"], 0)
         self.assertNotIn("unrelated", {item["call_id"] for item in first["calls"]})
@@ -326,6 +333,19 @@ class CognitiveWorkUsageProjectionTests(unittest.TestCase):
         self.assertEqual(projection["ambiguous_auxiliary_call_keys"], 1)
         self.assertNotIn(shared, {item["call_id"] for item in projection["calls"]})
         self.assertFalse(projection["usage_complete"])
+
+    def test_reading_citation_cannot_charge_another_planner(self: Self) -> None:
+        self.insert_call("own", "research_plan:9", "research-plan:9")
+        self.insert_call("foreign", "research_reading:other:1", "research_reading:other:1")
+        self.insert_attempt("foreign", 1, "succeeded", (800, 200), 10)
+        decision = self.insert_outcome(
+            "review", "own", [{"round": 1, "attention": [{"model_call_id": "foreign"}]}]
+        )
+        projection = self.control.work_usage(decision)
+        assert projection is not None
+        assert projection["attribution_status"] == "partial"
+        assert [c["call_id"] for c in projection["calls"]] == ["own"]
+        assert not projection["cost_complete"] and projection["auxiliary_known_tokens"] == 0
 
     def test_nonresearch_decision_has_no_research_usage_projection(self: Self) -> None:
         decision = self.control._commit_decision(

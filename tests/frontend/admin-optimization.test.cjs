@@ -1456,3 +1456,13 @@ test("runtime queue distinguishes sample, ledger holds, genesis and missing evid
     assert.ok(render(invalid).includes("未取得可靠队列样本"));
   }
 });
+
+
+test("goal progress comparison is conservative and uses fixed display labels", () => {
+  const {sandbox}=observationContext();
+  const render = progress_comparison => JSON.stringify(sandbox.goalShadowRows({status:"ok",scope:"active_goal_shadow_v1",goals:[{legacy_progress:0.8,progress_comparison}]}));
+  assert.ok(render("increase_without_corroboration").includes("尚未见关联信念"));
+  assert.ok(render("different_scope").includes("不直接比较"));
+  assert.ok(render("review_evidence").includes("不自动下调"));
+  assert.ok(!render("<private>").includes("<private>"));
+});

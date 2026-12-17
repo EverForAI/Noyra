@@ -21,8 +21,11 @@ class CognitiveWorkUsageProjection:
             raise ValueError("metacognitive decision ID is invalid")
         with self.database.read_transaction() as connection:
             outcome = connection.execute(
-                "SELECT strategy,source_type,source_id FROM metacognitive_outcomes "
-                "WHERE subject_id=? AND decision_id=?",
+                "SELECT o.strategy,o.source_type,o.source_id,o.token_cost,"
+                "d.target_type,d.target_id "
+                "FROM metacognitive_outcomes o JOIN metacognitive_decisions d "
+                "ON d.subject_id=o.subject_id AND d.decision_id=o.decision_id "
+                "WHERE o.subject_id=? AND o.decision_id=?",
                 (self.subject_id, decision_id),
             ).fetchone()
             if outcome is None or outcome["strategy"] != "research":
@@ -30,7 +33,7 @@ class CognitiveWorkUsageProjection:
             if outcome["source_type"] != "research_run":
                 return self._not_attributable(decision_id, "research run identity is absent")
             run = connection.execute(
-                "SELECT research_id,planner_call_id,rounds_json FROM research_search_runs "
+                "SELECT research_id,planner_call_id,rounds_json,goal_id FROM research_search_runs "
                 "WHERE subject_id=? AND research_id=?",
                 (self.subject_id, outcome["source_id"]),
             ).fetchone()
@@ -54,6 +57,7 @@ class CognitiveWorkUsageProjection:
             ambiguous_keys: set[str] = set()
             if sequence is None:
                 ambiguous_keys.add("planner_sequence_unavailable")
+            cited_readings: set[str] = set()
             action_ids: set[str] = set()
             auxiliary_keys: set[tuple[str, str]] = set()
             for index, round_record in enumerate(rounds, 1):
@@ -80,7 +84,7 @@ class CognitiveWorkUsageProjection:
                         raise IntegrityError("research reading decision is invalid")
                     call_id = reading.get("model_call_id")
                     if isinstance(call_id, str) and call_id:
-                        roles.setdefault(call_id, set()).add("reading")
+                        cited_readings.add(call_id)
                 if sequence is not None:
                     auxiliary_keys.add((f"research-assessment:{sequence}:{index}", "assessment"))
 
@@ -105,19 +109,22 @@ class CognitiveWorkUsageProjection:
                 sequence_collisions = max(0, strict_int(count) - 1)
             for key, role in sorted(auxiliary_keys):
                 matches = connection.execute(
-                    "SELECT call_id FROM model_calls WHERE subject_id=? AND idempotency_key=?",
+                    "SELECT call_id,purpose FROM model_calls "
+                    "WHERE subject_id=? AND idempotency_key=?",
                     (self.subject_id, key),
                 ).fetchall()
                 if not matches:
                     continue
-                if sequence_collisions or len(matches) != 1:
+                prefix = "research_assessment" if role == "assessment" else "research_model_search"
+                expected = prefix + ":" + key.split(":", 1)[1]
+                if sequence_collisions or len(matches) != 1 or matches[0]["purpose"] != expected:
                     ambiguous_keys.add(key)
                     continue
                 roles.setdefault(str(matches[0]["call_id"]), set()).add(role)
 
             reading_prefix = f"research_reading:{planner['call_id']}:"
             reading_rows = connection.execute(
-                "SELECT call_id,idempotency_key FROM model_calls WHERE subject_id=? "
+                "SELECT call_id,idempotency_key,purpose FROM model_calls WHERE subject_id=? "
                 "AND substr(idempotency_key,1,?)=? ORDER BY call_id LIMIT 66",
                 (self.subject_id, len(reading_prefix), reading_prefix),
             ).fetchall()
@@ -131,10 +138,13 @@ class CognitiveWorkUsageProjection:
                 except (TypeError, ValueError):
                     ambiguous_keys.add(key)
                     continue
-                if not 1 <= batch <= 64:
+                if not 1 <= batch <= 64 or row["purpose"] != key or str(batch) != suffix:
                     ambiguous_keys.add(key)
                     continue
                 roles.setdefault(str(row["call_id"]), set()).add("reading")
+            for cited in cited_readings:
+                if "reading" not in roles.get(cited, set()):
+                    ambiguous_keys.add("unbound_reading:" + cited)
             if len(roles) > 128:
                 raise IntegrityError("research model work exceeds attribution bounds")
 
@@ -153,17 +163,35 @@ class CognitiveWorkUsageProjection:
 
             calls: list[dict[str, Any]] = []
             totals: Counter[str] = Counter()
+            final_tokens = None
+            planner_tokens = 0
             for call in call_rows:
                 call_id = str(call["call_id"])
                 attempts = connection.execute(
                     "SELECT attempt_number,status,input_tokens,output_tokens,cost_microusd,"
-                    "usage_source FROM model_attempts WHERE subject_id=? AND call_id=? "
+                    "usage_source,reserved_input_tokens,reserved_output_tokens,"
+                    "reserved_cost_microusd "
+                    "FROM model_attempts WHERE subject_id=? AND call_id=? "
                     "ORDER BY attempt_number LIMIT 33",
                     (self.subject_id, call_id),
                 ).fetchall()
                 if len(attempts) > 32:
                     raise IntegrityError("one model call exceeds attribution attempt bounds")
                 usage = self._usage_for_call(call, attempts)
+                if call_id == planner["call_id"]:
+                    planner_tokens = usage["known_input_tokens"] + usage["known_output_tokens"]
+                    if attempts:
+                        last = attempts[-1]
+                        if (
+                            last["status"] == "succeeded"
+                            and last["input_tokens"] is not None
+                            and last["output_tokens"] is not None
+                        ):
+                            final_tokens = strict_int(last["input_tokens"]) + strict_int(
+                                last["output_tokens"]
+                            )
+                    elif call["status"] == "succeeded" and not usage["unknown_usage_legacy_calls"]:
+                        final_tokens = planner_tokens
                 for key, value in usage.items():
                     totals[key] += value
                 calls.append(
@@ -200,6 +228,22 @@ class CognitiveWorkUsageProjection:
         return {
             "decision_id": decision_id,
             "research_id": str(run["research_id"]),
+            "goal_alignment": (
+                "unbound"
+                if not run["goal_id"] or outcome["target_type"] != "goal"
+                else "matched"
+                if run["goal_id"] == outcome["target_id"]
+                else "different"
+            ),
+            "decision_recorded_tokens": strict_int(outcome["token_cost"]),
+            "planner_final_tokens": final_tokens,
+            "planner_known_tokens": planner_tokens,
+            "auxiliary_known_tokens": totals["known_input_tokens"]
+            + totals["known_output_tokens"]
+            - planner_tokens,
+            "unsettled_reserved_tokens": totals["unsettled_reserved_tokens"],
+            "unsettled_reserved_cost_microusd": totals["unsettled_reserved_cost_microusd"],
+            "unsettled_attempts": totals["unsettled_attempts"],
             "attribution_status": "partial" if ambiguous else "exact_linkage",
             "attribution_basis": "planner call, exact idempotency keys, and reading call IDs",
             "logical_call_count": len(calls),
@@ -213,14 +257,20 @@ class CognitiveWorkUsageProjection:
             "legacy_usage_tokens": totals["legacy_usage_tokens"],
             "unknown_usage_attempts": totals["unknown_usage_attempts"],
             "unknown_usage_legacy_calls": totals["unknown_usage_legacy_calls"],
-            "usage_complete": unknown_usage == 0 and not ambiguous,
+            "usage_complete": unknown_usage == 0
+            and not ambiguous
+            and not totals["unsettled_attempts"],
             "known_provider_cost_microusd": totals["known_provider_cost_microusd"],
             "known_estimated_cost_microusd": totals["known_estimated_cost_microusd"],
             "known_legacy_cost_microusd": totals["known_legacy_cost_microusd"],
             "unknown_price_attempts": totals["unknown_price_attempts"],
             "unknown_cost_legacy_calls": totals["unknown_cost_legacy_calls"],
             "cost_complete": (
-                unknown_cost == 0 and not ambiguous and provider_uses == 0 and not action_ids
+                unknown_cost == 0
+                and not totals["unsettled_attempts"]
+                and not ambiguous
+                and provider_uses == 0
+                and not action_ids
             ),
             "ambiguous_auxiliary_call_keys": len(ambiguous_keys),
             "external_search_actions": len(action_ids),
@@ -242,6 +292,14 @@ class CognitiveWorkUsageProjection:
         return {
             "decision_id": decision_id,
             "attribution_status": "not_attributable",
+            "goal_alignment": "unbound",
+            "planner_final_tokens": None,
+            "decision_recorded_tokens": None,
+            "planner_known_tokens": None,
+            "auxiliary_known_tokens": None,
+            "unsettled_attempts": None,
+            "unsettled_reserved_tokens": None,
+            "unsettled_reserved_cost_microusd": None,
             "reason": reason,
             "logical_call_count": 0,
             "attempt_count": 0,
@@ -282,6 +340,18 @@ class CognitiveWorkUsageProjection:
             for attempt in attempts:
                 source = str(attempt["usage_source"])
                 status = str(attempt["status"])
+                if status in {"authorized", "executing", "unknown"}:
+                    result["unsettled_attempts"] += 1
+                    for field in ("input_tokens", "output_tokens", "cost_microusd"):
+                        if attempt[field] is None:
+                            reserved = strict_int(attempt["reserved_" + field])
+                            if reserved < 0:
+                                raise IntegrityError("negative attempt reservation")
+                            result[
+                                "unsettled_reserved_cost_microusd"
+                                if field == "cost_microusd"
+                                else "unsettled_reserved_tokens"
+                            ] += reserved
                 dispatched = status not in {"authorized", "cancelled"}
                 input_tokens, output_tokens = attempt["input_tokens"], attempt["output_tokens"]
                 if input_tokens is None or output_tokens is None:

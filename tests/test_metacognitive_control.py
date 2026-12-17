@@ -216,6 +216,31 @@ class MetacognitiveControlTestCase(unittest.TestCase):
                 ),
             )
 
+    def test_unrelated_beliefs_do_not_move_goal_research_or_action(self: Self) -> None:
+        from noyra.mind import BeliefStore
+
+        self.establish_goal()
+        control = self.control()
+
+        def signals() -> list[tuple[str, float, float]]:
+            return [
+                (c.strategy, c.uncertainty, c.base_score)
+                for c in control._candidates()[0]
+                if c.strategy in ("research", "action")
+            ]
+
+        before = signals()
+        assert len(before) == 2
+        event = self.events.append(self.subject_id, "experience", "test", {"topic": "unrelated"})
+        BeliefStore(self.kernel.database).create(
+            self.subject_id,
+            "Unrelated evidence",
+            confidence=0.99,
+            scope="other",
+            supporting_event_ids=(event.event_id,),
+        )
+        assert signals() == before
+
     def test_selects_high_value_thought_and_learns_productive_outcome(self: Self) -> None:
         agenda_id = self.insert_agenda()
         control = self.control()

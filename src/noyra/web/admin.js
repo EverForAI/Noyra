@@ -860,6 +860,15 @@ function goalShadowRows(shadow) {
         `信念复核：仅支持 ${g.support_only}，仅反证 ${g.counter_only}，正反并存 ${g.mixed}，窗口内未关联 ${g.unlinked}。`) +
       `已验收项目阶段 ${g.accepted_phases} 个；目标本身未独立验收。`]);
     rows.push(...independentGoalRows(g.independent), ...milestoneRows(g.contract));
+    const comparison = new Map([
+      ["review_evidence", "存在反证或失效材料，先复核，不自动下调进度"],
+      ["different_scope", "目标版本已变化或窗口被截断，不直接比较"],
+      ["corroborated", "进度有上升，关联信念也有交叉支持；不证明目标已完成"],
+      ["support_without_increase", "有关联信念获得交叉支持，窗口内未见进度上升"],
+      ["increase_without_corroboration", "进度有上升，尚未见关联信念获得交叉支持"],
+      ["insufficient", "暂无足够证据作比较"],
+    ]);
+    rows.push(["进度与证据对照",comparison.get(g.progress_comparison) || "证据历史不完整，暂不判断"]);
   }
   const c = shadow.subject_calibration;
   const score = c?.resolved > 0 && Number.isFinite(c.mean_brier) && Number.isFinite(c.mean_bias);

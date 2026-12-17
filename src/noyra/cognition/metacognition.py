@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -8,6 +9,8 @@ from typing import Any, Literal
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
+from noyra.core.goal_contract import goal_evidence_gap
+from noyra.core.goal_evidence import ReviewHistory
 from noyra.core.payload_codec import decompress_text
 from noyra.core.relationship_identity import context_rows
 from noyra.core.types import content_hash, new_id, utc_now
@@ -107,6 +110,7 @@ class MetacognitiveControl:
         self.events = EventStore(database)
         self.agenda_inspector = agenda_inspector
         self.routed_epistemic = routed_epistemic
+        self._goal_history = ReviewHistory()
 
     def run_due(self) -> MetacognitiveDecisionRecord:
         pending = self._pending_decision()
@@ -336,7 +340,7 @@ class MetacognitiveControl:
             active_goal = connection.execute(
                 "SELECT goal_id, priority, commitment, progress, emotional_pressure "
                 "FROM goals WHERE subject_id = ? AND origin != 'human_proposal' "
-                "AND status = 'active' ORDER BY priority DESC, commitment DESC LIMIT 1",
+                "AND status = 'active' ORDER BY priority DESC, commitment DESC, goal_id LIMIT 1",
                 (self.subject_id,),
             ).fetchone()
             review_goal = connection.execute(
@@ -433,7 +437,7 @@ class MetacognitiveControl:
                 )
             )
         if active_goal is not None:
-            uncertainty = self._goal_uncertainty()
+            uncertainty = self._goal_uncertainty(str(active_goal["goal_id"]))
             progress_gap = 1 - float(active_goal["progress"])
             candidates.append(
                 _Candidate(
@@ -1097,29 +1101,23 @@ class MetacognitiveControl:
             productive, stagnant, failed = self._quality_counts(connection, strategy)
         return (failed + stagnant * 0.5) / max(1, productive + stagnant + failed)
 
-    def _goal_uncertainty(self) -> float:
-        import json
-
-        with self.database.connection() as connection:
-            belief = connection.execute(
-                "SELECT AVG(confidence) FROM beliefs WHERE subject_id = ? "
-                "AND status != 'retracted'",
-                (self.subject_id,),
-            ).fetchone()[0]
-            self_model = connection.execute(
-                "SELECT uncertainties_json FROM self_models WHERE subject_id = ? "
-                "ORDER BY version DESC LIMIT 1",
-                (self.subject_id,),
-            ).fetchone()
-        belief_uncertainty = 0.5 if belief is None else 1 - float(belief)
-        if self_model is None:
-            model_uncertainty = 0.5
-        else:
-            uncertainties = json.loads(self_model["uncertainties_json"])
-            if not isinstance(uncertainties, list):
-                raise IntegrityError("self-model uncertainty list is invalid")
-            model_uncertainty = min(1.0, len(uncertainties) / 6)
-        return min(1.0, belief_uncertainty * 0.6 + model_uncertainty * 0.4)
+    def _goal_uncertainty(self, goal_id: str) -> float:
+        # The planner may choose a different goal. This signal describes only
+        # the suggested target, never the actual result or learning credit.
+        try:
+            with self.database.read_transaction() as connection:
+                return goal_evidence_gap(
+                    connection,
+                    self.subject_id,
+                    goal_id,
+                    self._goal_history,
+                    time.monotonic() + 0.05,
+                )
+        except TimeoutError:
+            return 0.5
+        except (ValueError, TypeError, KeyError, OverflowError):
+            self._goal_history.reset()
+            return 0.5
 
     def _interval_due(self, latest: str | None, interval: float) -> bool:
         if latest is None:
