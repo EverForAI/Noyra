@@ -11,6 +11,7 @@ from typing import Any
 from noyra.core.errors import IntegrityError
 from noyra.core.goal_evidence import ReviewHistory
 from noyra.core.types import content_hash, strict_json_loads
+from noyra.learning.outcomes import OutcomeEvaluator
 from noyra.world.prediction import PredictionStore
 
 from .metacognition import MetacognitiveControl
@@ -57,6 +58,131 @@ def _forecasts(c: sqlite3.Connection, subject: str, oid: str) -> tuple[int, int]
     return len(ids), resolved
 
 
+def _verified_run(
+    c: sqlite3.Connection, subject: str, outcome: sqlite3.Row, seen: set[str]
+) -> tuple[str, sqlite3.Row, list[dict[str, Any]] | None]:
+    decision = c.execute(
+        "SELECT * FROM metacognitive_decisions WHERE subject_id=? AND decision_id=? "
+        "AND strategy='research' AND target_type='goal'",
+        (subject, outcome["decision_id"]),
+    ).fetchone()
+    if decision is None or outcome["state_hash"] != MetacognitiveControl._outcome_hash(
+        *(
+            outcome[k]
+            for k in (
+                "decision_id",
+                "strategy",
+                "source_type",
+                "source_id",
+                "outcome",
+                "token_cost",
+                "rationale_code",
+                "created_at",
+            )
+        )
+    ):
+        raise IntegrityError("unverified research decision")
+    target = MetacognitiveControl._decision_from_row(decision).target_id
+    row = c.execute(
+        """SELECT * FROM research_search_runs WHERE subject_id=? AND research_id=?
+      AND project_id IS NULL AND phase_id IS NULL
+      AND length(CAST(rounds_json AS BLOB))<=262144
+      AND length(CAST(plan_json AS BLOB))<=65536
+      AND length(CAST(accepted_source_ids_json AS BLOB))<=16384""",
+        (subject, outcome["source_id"]),
+    ).fetchone()
+    if row is None or row["research_id"] in seen:
+        raise IntegrityError("ambiguous research trace")
+    seen.add(row["research_id"])
+    readings = AutonomousResearch.verified_readings(c, subject, row)
+    if not isinstance(target, str) or not target:
+        raise IntegrityError("missing suggested goal")
+    return target, row, readings
+
+
+TREND_LIMIT = 32
+
+
+def research_trend(c: sqlite3.Connection, subject: str, deadline: float) -> dict[str, Any]:
+    """Separate, optional longer sample. Never count waits as goal choices."""
+    rows = c.execute(
+        """SELECT * FROM metacognitive_outcomes WHERE subject_id=?
+        AND strategy='research' AND source_type='research_run' ORDER BY rowid DESC LIMIT ?""",
+        (subject, TREND_LIMIT + 1),
+    ).fetchall()
+    seen: set[str] = set()
+    choices: Counter[str] = Counter()
+    suggested: Counter[str] = Counter()
+    contents: set[str] = set()
+    pending: list[datetime] = []
+    stamps: list[datetime] = []
+    waiting = unverified = clean = unprocessed = 0
+    for outcome in rows[:TREND_LIMIT]:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        target, row, readings = _verified_run(c, subject, outcome, seen)
+        stamp = AutonomousResearch._parse_time(row["created_at"])
+        stamps.append(stamp)
+        if row["status"] == "waited":
+            waiting += 1
+            continue
+        goal = row["goal_id"]
+        if goal:
+            choices[goal] += 1
+            suggested[target] += 1
+            if row["status"] in {"accepted", "no_results", "failed"}:
+                ev = c.execute(
+                    "SELECT * FROM outcome_evaluations WHERE subject_id=? "
+                    "AND source_type='research' AND source_id=?",
+                    (subject, row["research_id"]),
+                ).fetchone()
+                if ev is None:
+                    pending.append(stamp)
+                else:
+                    if ev["goal_id"] != goal or ev["source_status"] != row["status"]:
+                        raise IntegrityError("unbound research evaluation")
+                    OutcomeEvaluator._evaluation_from_row(ev)
+        if readings is None:
+            unverified += 1
+        for read in readings or []:
+            obs = c.execute(
+                "SELECT status,injection_signals_json FROM observations "
+                "WHERE subject_id=? AND observation_id=?",
+                (subject, read["observation_id"]),
+            ).fetchone()
+            if obs is None:
+                raise IntegrityError("missing research observation")
+            if obs["injection_signals_json"] == "[]":
+                clean += 1
+                contents.add(read["content_hash"])
+                unprocessed += int(obs["status"] == "new")
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    return {
+        "status": "ok",
+        "limit": TREND_LIMIT,
+        "runs": len(stamps),
+        "truncated": len(rows) > TREND_LIMIT,
+        "since": min(stamps).isoformat() if stamps else None,
+        "until": max(stamps).isoformat() if stamps else None,
+        "waiting": waiting,
+        "unverified": unverified,
+        "clean": clean,
+        "distinct": len(contents),
+        "unprocessed": unprocessed,
+        "pending": len(pending),
+        "oldest_pending_at": min(pending).isoformat() if pending else None,
+        "coverage": [
+            {
+                "reference": content_hash([subject, g])[:10],
+                "suggested": suggested[g],
+                "selected": choices[g],
+            }
+            for g in dict.fromkeys([*suggested, *choices])
+        ],
+    }
+
+
 def exploration_trace(
     c: sqlite3.Connection, subject: str, history: ReviewHistory | None, deadline: float
 ) -> dict[str, Any]:
@@ -67,7 +193,7 @@ def exploration_trace(
         (subject, LIMIT + 1),
     ).fetchall()
     usage = CognitiveWorkUsageProjection(c, subject)
-    seen = set()
+    seen: set[str] = set()
     traces = []
     material: dict[str, set[str]] = {}
     suggested: Counter[str] = Counter()
@@ -82,46 +208,11 @@ def exploration_trace(
     for outcome in rows[:LIMIT]:
         if time.monotonic() >= deadline:
             raise TimeoutError
-        decision = c.execute(
-            "SELECT * FROM metacognitive_decisions WHERE subject_id=? AND decision_id=? "
-            "AND strategy='research' AND target_type='goal'",
-            (subject, outcome["decision_id"]),
-        ).fetchone()
-        if decision is None or outcome["state_hash"] != MetacognitiveControl._outcome_hash(
-            *(
-                outcome[k]
-                for k in (
-                    "decision_id",
-                    "strategy",
-                    "source_type",
-                    "source_id",
-                    "outcome",
-                    "token_cost",
-                    "rationale_code",
-                    "created_at",
-                )
-            )
-        ):
-            raise IntegrityError("unverified research decision")
-        target = MetacognitiveControl._decision_from_row(decision).target_id
-        row = c.execute(
-            """SELECT * FROM research_search_runs WHERE subject_id=? AND research_id=?
-          AND project_id IS NULL AND phase_id IS NULL
-          AND length(CAST(rounds_json AS BLOB))<=262144
-          AND length(CAST(plan_json AS BLOB))<=65536
-          AND length(CAST(accepted_source_ids_json AS BLOB))<=16384""",
-            (subject, outcome["source_id"]),
-        ).fetchone()
-        if row is None or row["research_id"] in seen:
-            raise IntegrityError("ambiguous research trace")
-        seen.add(row["research_id"])
-        readings = AutonomousResearch.verified_readings(c, subject, row)
+        target, row, readings = _verified_run(c, subject, outcome, seen)
         work = usage.for_decision(outcome["decision_id"])
         if not work or work.get("research_id") != row["research_id"]:
             raise IntegrityError("unbound usage")
         goal = row["goal_id"]
-        if not isinstance(target, str) or not target:
-            raise IntegrityError("missing suggested goal")
         if row["status"] == "waited":
             waiting += 1
         elif goal:

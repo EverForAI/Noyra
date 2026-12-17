@@ -1556,3 +1556,20 @@ test("research window separates planned rest, repeated material, evidence and in
   assert.match(show(),/窗口证据不足/);
   assert.ok(!show().includes("已验收阶段 2"));
 });
+
+test("longer research view does not add overlapping windows or infer missing evidence", () => {
+  const {sandbox} = observationContext();
+  const trend = {status:"ok",limit:32,runs:14,waiting:0,pending:1,unprocessed:3,clean:14,distinct:1,
+    since:"2026-01-01T00:00:00Z",until:"2026-01-14T00:00:00Z",unverified:0,oldest_pending_at:"2026-01-02T00:00:00Z",
+    coverage:[{reference:"aaaaaaaaaa",suggested:7,selected:14},{reference:"bbbbbbbbbb",suggested:7,selected:0}]};
+  const show = () => JSON.stringify(sandbox.researchTrendRows({exploration:{truncated:true},research_trend:trend,observed_at:trend.until}));
+  assert.match(show(),/14 轮独立研究.*不重复相加.*17280 分钟.*去重 1 份.*bbbbbbbbbb/);
+  trend.coverage[0].reference="private-label";
+  assert.match(show(),/不能据此排除积压/);
+  assert.ok(!show().includes("private-label"));
+  const research = {reads:2,sources:2,distinct:1,repeated:1,support:1,counter:1};
+  const render = () => JSON.stringify(sandbox.milestoneRows({milestones:[{position:1,kind:"knowledge",criteria:1,state:"counterevidence",research}]}));
+  assert.match(render(),/前序已计入 1 份.*反证引用 1.*不证明目标修订/);
+  research.counter = null;
+  assert.match(render(),/复核历史未就绪/);
+});

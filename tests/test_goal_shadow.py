@@ -348,7 +348,13 @@ def test_counterevidence_holds_dependent_milestone_preserving_receipts(
     supported = assess(c, proofs)
     assert supported["status"] == "project_supported" and supported["supported"] == 2
     assert "private-" not in json.dumps(supported)
+    assert supported["milestones"][1]["research"] == dict(
+        reads=1, sources=1, distinct=1, repeated=0, support=1, counter=0
+    )
+    assert assess(c, proofs, truncated=True)["milestones"][0]["research"]["counter"] is None
     held = assess(c, proofs, counter=True)
+    assert held["milestones"][0]["research"]["counter"] == 1
+    assert held["milestones"][1]["research"] is None
     assert held["reference"] == supported["reference"] and held["held"] == 2
     assert [m["state"] for m in held["milestones"]] == ["counterevidence", "dependency_held"]
     assert [m["receipt"] for m in held["milestones"]] == [
@@ -383,6 +389,10 @@ def test_receipt_cannot_borrow_missing_or_repeated_material(
     result = assess(c, proofs)
     assert result["status"] == "review_required" and result["supported"] == 1
     assert result["milestones"][1]["state"] == state
+    if state == "duplicate":
+        assert result["milestones"][1]["research"]["repeated"] == 1
+    elif state == "invalidated":
+        assert result["milestones"][1]["research"] is None
 
 
 def test_project_choice_does_not_merge_old_or_foreign_contracts(

@@ -714,7 +714,13 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_three_day_rotating_research_trace_with_reopens_and_repeated_material(
         self,
     ) -> None:
-        from noyra.cognition.exploration_trace import exploration_trace
+        await self._rotating_trace(10, 8)
+
+    async def test_two_week_research_trend_with_reopens(self) -> None:
+        await self._rotating_trace(14, 24)
+
+    async def _rotating_trace(self, steps: int, hours: int) -> None:
+        from noyra.cognition.exploration_trace import exploration_trace, research_trend
         from noyra.cognition.result_kinds import track_decision
         from noyra.core.types import utc_now
         from noyra.learning import OutcomeEvaluator
@@ -740,8 +746,8 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         start = datetime.fromisoformat(utc_now())
         suggestions = []
         receipts = []
-        for step in range(10):
-            now = (start + timedelta(hours=step * 8)).isoformat()
+        for step in range(steps):
+            now = (start + timedelta(hours=step * hours)).isoformat()
 
             def clock(value: str = now) -> str:
                 return value
@@ -800,8 +806,8 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             assert usage and usage["actual_goal_id"] == self.goal.goal_id
             assert usage["research_benefit"] == "candidate_sources_only"
             receipts.append(usage["research_id"])
-        assert suggestions == [self.goal.goal_id, second.goal_id] * 5
-        assert len(set(receipts)) == 10
+        assert suggestions == [self.goal.goal_id, second.goal_id] * (steps // 2)
+        assert len(set(receipts)) == steps
         assert goals.get(self.goal.goal_id).progress == goals.get(second.goal_id).progress == 0
         with db.read_transaction() as conn:
             conn.execute("PRAGMA query_only=ON")
@@ -815,6 +821,20 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             ) == [(4, 0, None), (4, 8, 1)]
             assert [r["also_in_newer_runs"] for r in trace["runs"]] == [0] + [1] * 7
             assert all(r["reads"] == 1 and r["tokens"] == "300" for r in trace["runs"])
+            trend = research_trend(conn, self.subject, float("inf"))
+            assert trend["runs"] == trend["clean"] == steps and trend["distinct"] == 1
+            assert not trend["truncated"] and trend["pending"] == 0
+            assert datetime.fromisoformat(trend["until"]) - datetime.fromisoformat(
+                trend["since"]
+            ) == timedelta(hours=(steps - 1) * hours)
+            assert sorted((g["suggested"], g["selected"]) for g in trend["coverage"]) == [
+                (steps // 2, 0),
+                (steps // 2, steps),
+            ]
+            assert self.goal.goal_id not in json.dumps(trend)
+            assert research_trend(conn, "other", float("inf"))["runs"] == 0
+            with self.assertRaises(TimeoutError):
+                research_trend(conn, self.subject, 0)
             assert conn.total_changes == 0
 
     async def test_read_evidence_survives_database_reopen_and_runtime_export(self) -> None:

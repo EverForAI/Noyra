@@ -568,6 +568,7 @@ class RuntimeObserver:
             "waiting_sample": None,
             "queue_sample": {"status": "unavailable"},
             "exploration": {"status": "unavailable"},
+            "research_trend": {"status": "unavailable"},
             "attention": None,
             "sleep": {"available": False},
             "evidence_capacity": {"available": False, "blocked": None, "blocking_tables": []},
@@ -979,6 +980,26 @@ class RuntimeObserver:
                 TimeoutError,
             ):
                 pass  # An incomplete trace says nothing about service health.
+            try:
+                if (
+                    result["exploration"].get("truncated")
+                    and time.monotonic() < deadline
+                    and connection.in_transaction
+                ):
+                    from noyra.cognition.exploration_trace import research_trend
+
+                    result["research_trend"] = research_trend(connection, self.subject_id, deadline)
+            except (
+                sqlite3.Error,
+                IntegrityError,
+                KeyError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                RecursionError,
+                TimeoutError,
+            ):
+                pass  # Older gaps must not erase the validated recent window.
         except (OSError, sqlite3.Error, IntegrityError):
             # Incomplete queries never masquerade as zero usage or healthy state.
             pass

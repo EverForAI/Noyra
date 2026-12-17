@@ -188,6 +188,7 @@ def _evaluate(
     counter: Set[str],
     truncated: bool,
     credited: set[str],
+    research: dict[str, Any],
 ) -> str:
     kind = phase["output_type"]
     rule, required = _RULES[kind]
@@ -247,6 +248,17 @@ def _evaluate(
         for r in rows
     ):
         return "invalidated"
+    if expected:
+        # Only publish aggregate links after checking every action and observation.
+        # Citations may overlap and cannot prove a belief or goal revision.
+        research.update(
+            reads=len(ids),
+            sources=len({r["source_id"] for r in rows}),
+            distinct=len({r["content_hash"] for r in rows}),
+            repeated=len({r["content_hash"] for r in rows} & credited),
+            support=None if truncated else len(ids & support),
+            counter=None if truncated else len(ids & counter),
+        )
     if any(oid in counter for oid in ids):
         return "counterevidence"
     # A prior objection can age out of the window. Silence must never restore credit.
@@ -344,6 +356,7 @@ def assess_contract(
             raise ValueError("invalid phase order")
         seen.add(key)
         proof = receipts.get(phase["phase_id"])
+        research: dict[str, Any] = {}
         state = "pending"
         if phase["status"] == "completed":
             if not proof or proof.project != project_id:
@@ -362,6 +375,7 @@ def assess_contract(
                         counter,
                         reviews_truncated,
                         contents,
+                        research,
                     )
                 except (
                     ValueError,
@@ -377,6 +391,7 @@ def assess_contract(
         history.append(
             {
                 "position": position,
+                "research": research or None,
                 "kind": _RULES[phase["output_type"]][0],
                 "criteria": len(rules),
                 "state": state,
