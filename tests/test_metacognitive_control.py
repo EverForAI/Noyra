@@ -241,6 +241,72 @@ class MetacognitiveControlTestCase(unittest.TestCase):
         )
         assert signals() == before
 
+    def test_research_opportunities_rotate_across_restart_without_progress_credit(
+        self: Self,
+    ) -> None:
+        from datetime import datetime, timedelta
+
+        from noyra.cognition.result_kinds import committed_result, track_decision
+
+        first = self.establish_goal()
+        store = GoalStore(self.kernel.database)
+        source = self.events.append(self.subject_id, "experience", "test", {"topic": "second"})
+        other = store.create_candidate(
+            self.subject_id,
+            GoalCandidate(
+                title="Separate question",
+                description="Explore a different topic.",
+                origin="self",
+                priority=0.1,
+                commitment=0.2,
+                motive_emotion="curiosity",
+            ),
+            causal_source_ids=(source.event_id,),
+            reason="fixture",
+        )
+        second = store.activate(
+            other.goal_id, rationale="fixture", causal_source_ids=(source.event_id,)
+        ).goal_id
+        chosen = []
+        for index in range(6):
+            control = self.control()
+            candidate = next(c for c in control._candidates()[0] if c.strategy == "research")
+            chosen.append(candidate.target_id)
+            decision = control._commit_decision(candidate, 0.5, 0.0)
+            call = f"plan-{index}"
+            self.insert_successful_call(call, f"research_plan:{index}", {"fixture": True})
+            with self.kernel.database.transaction() as db:
+                db.execute(
+                    """INSERT INTO research_search_runs(research_id,subject_id,planner_call_id,
+                    goal_id,idempotency_key,status,initial_method,final_method,query_hash,result_count,
+                    accepted_source_ids_json,rounds_json,plan_json,plan_hash,state_hash,created_at,completed_at)
+                    VALUES (?,?,?,?,?,'no_results','model','model',?,0,'[]','[]','{}',?,?,?,?)""",
+                    (
+                        f"r{index}",
+                        self.subject_id,
+                        call,
+                        first,
+                        f"k{index}",
+                        content_hash(index),
+                        content_hash({}),
+                        content_hash(index),
+                        self.clock_value,
+                        self.clock_value,
+                    ),
+                )
+            with track_decision(decision.decision_id):
+                control.record_result(committed_result("research_no_results", call))
+            projection = control.work_usage(decision.decision_id)
+            assert projection is not None
+            assert projection["goal_alignment"] == (
+                "matched" if candidate.target_id == first else "different"
+            )
+            self.clock_value = (
+                datetime.fromisoformat(self.clock_value) + timedelta(hours=12)
+            ).isoformat()
+        assert chosen == [first, second] * 3
+        assert store.get(first).progress == store.get(second).progress == 0
+
     def test_selects_high_value_thought_and_learns_productive_outcome(self: Self) -> None:
         agenda_id = self.insert_agenda()
         control = self.control()

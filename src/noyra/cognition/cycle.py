@@ -835,7 +835,9 @@ class CognitionCycle:
             if decision.strategy == "goal_review":
                 result = await self.goal_governance.run_due()
             elif decision.strategy == "research":
-                result = await self.autonomous_research.run_due()
+                result = await self.autonomous_research.run_due(
+                    suggested_goal_id=decision.target_id if decision.target_type == "goal" else None
+                )
             elif decision.strategy == "action":
                 result = await self.action_deliberation.run_due()
             elif decision.strategy == "epistemic_review":

@@ -7,6 +7,7 @@ from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.payload_codec import decompress_text
 from noyra.core.types import strict_bool, strict_int, strict_json_loads
+from noyra.learning.outcomes import OutcomeEvaluator
 
 
 class CognitiveWorkUsageProjection:
@@ -33,12 +34,33 @@ class CognitiveWorkUsageProjection:
             if outcome["source_type"] != "research_run":
                 return self._not_attributable(decision_id, "research run identity is absent")
             run = connection.execute(
-                "SELECT research_id,planner_call_id,rounds_json,goal_id FROM research_search_runs "
+                "SELECT research_id,planner_call_id,rounds_json,goal_id,status "
+                "FROM research_search_runs "
                 "WHERE subject_id=? AND research_id=?",
                 (self.subject_id, outcome["source_id"]),
             ).fetchone()
             if run is None:
                 return self._not_attributable(decision_id, "committed research run is unavailable")
+            # Never infer benefit from token use, candidate URLs or unrelated
+            # goal progress. Only the actual run's evaluation may qualify it.
+            evaluation = connection.execute(
+                "SELECT * FROM outcome_evaluations WHERE subject_id=? AND source_type='research' "
+                "AND source_id=? AND goal_id=? AND source_status=?",
+                (self.subject_id, run["research_id"], run["goal_id"], run["status"]),
+            ).fetchone()
+            benefit = (
+                "pending_evaluation"
+                if run["goal_id"] and run["status"] in {"accepted", "no_results", "failed"}
+                else "not_evaluated"
+            )
+            if evaluation is not None:
+                verified = OutcomeEvaluator._evaluation_from_row(evaluation)
+                benefit = {
+                    "informative": "candidate_sources_only",
+                    "no_change": "no_new_sources",
+                    "failure": "failed",
+                    "ignored": "ignored",
+                }.get(verified.outcome, "not_evaluated")
             planner = connection.execute(
                 "SELECT call_id,purpose FROM model_calls WHERE subject_id=? AND call_id=?",
                 (self.subject_id, run["planner_call_id"]),
@@ -228,6 +250,10 @@ class CognitiveWorkUsageProjection:
         return {
             "decision_id": decision_id,
             "research_id": str(run["research_id"]),
+            "research_benefit": benefit,
+            "goal_acceptance": "not_assessed",
+            "suggested_goal_id": outcome["target_id"] if outcome["target_type"] == "goal" else None,
+            "actual_goal_id": run["goal_id"],
             "goal_alignment": (
                 "unbound"
                 if not run["goal_id"] or outcome["target_type"] != "goal"

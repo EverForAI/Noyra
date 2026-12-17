@@ -330,8 +330,11 @@ def goal_evidence_gap(
     from noyra.mind.belief import BeliefStore
 
     history.advance(c, subject, deadline)
-    # Only one advisory target participates in each scheduler decision.
-    history.definitions = {k: v for k, v in history.definitions.items() if k == goal}
+    # Rotating between goals must not restart every multi-page replay.
+    if goal in history.definitions:
+        history.definitions[goal] = history.definitions.pop(goal)
+    elif len(history.definitions) >= 8:
+        history.definitions.pop(next(iter(history.definitions)))
     linked: set[str] = set()
     evidence, _ = evaluate_goal(c, subject, goal, history, deadline, {}, linked_beliefs=linked)
     state = evidence["status"]
