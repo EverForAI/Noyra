@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections import Counter
+from datetime import datetime
 from typing import Any
 
 from noyra.core.errors import IntegrityError
@@ -68,8 +70,14 @@ def exploration_trace(
     seen = set()
     traces = []
     material: dict[str, set[str]] = {}
-    suggested = set()
-    actual = set()
+    suggested: Counter[str] = Counter()
+    actual: Counter[str] = Counter()
+    pending: list[datetime] = []
+    waiting = 0
+    by_goal: dict[str, set[str]] = {}
+    incomplete: set[str] = set()
+    analyzed_material: set[str] = set()
+    all_material: set[str] = set()
     complete = history is not None and history.complete
     for outcome in rows[:LIMIT]:
         if time.monotonic() >= deadline:
@@ -112,9 +120,15 @@ def exploration_trace(
         if not work or work.get("research_id") != row["research_id"]:
             raise IntegrityError("unbound usage")
         goal = row["goal_id"]
-        if row["status"] != "waited" and goal:
-            suggested.add(target)
-            actual.add(goal)
+        if not isinstance(target, str) or not target:
+            raise IntegrityError("missing suggested goal")
+        if row["status"] == "waited":
+            waiting += 1
+        elif goal:
+            suggested[target] += 1
+            actual[goal] += 1
+        if work["research_benefit"] == "pending_evaluation":
+            pending.append(AutonomousResearch._parse_time(row["created_at"]))
         contents = set()
         analyzed = support = counter = clean = forecasts = resolved = missing = 0
         for read in readings or []:
@@ -126,13 +140,17 @@ def exploration_trace(
                 "WHERE subject_id=? AND observation_id=?",
                 (subject, oid),
             ).fetchone()
+            if obs is None:
+                raise IntegrityError("missing research observation")
             if obs["injection_signals_json"] != "[]":
                 continue
             clean += 1
             contents.add(read["content_hash"])
+            all_material.add(read["content_hash"])
             if obs["status"] != "analyzed":
                 continue
             analyzed += 1
+            analyzed_material.add(read["content_hash"])
             if history is not None and complete:
                 support += int(oid in history.support)
                 counter += int(oid in history.counter)
@@ -143,9 +161,13 @@ def exploration_trace(
                 forecasts += linked[0]
                 resolved += linked[1]
         repeated = None
+        if readings is None and goal:
+            incomplete.add(goal)
         if readings is not None and goal:
             # A repeated digest is not independent corroboration. Compare only
             # runs for the same actual goal, with no claim about all history.
+            if row["status"] != "waited":
+                by_goal.setdefault(goal, set()).update(contents)
             newer = material.setdefault(goal, set())
             repeated = len(contents & newer)
             newer.update(contents)
@@ -166,6 +188,18 @@ def exploration_trace(
                 "resolved": resolved,
                 "missing_receipts": missing,
                 "tokens": str(work["known_total_tokens"]),
+                "usage": {
+                    "planner_tokens": str(work["planner_known_tokens"]),
+                    "auxiliary_tokens": str(work["auxiliary_known_tokens"]),
+                    "reserved_tokens": str(work["unsettled_reserved_tokens"]),
+                    "provider_microusd": str(work["known_provider_cost_microusd"]),
+                    "estimated_microusd": str(work["known_estimated_cost_microusd"]),
+                    "legacy_microusd": str(work["known_legacy_cost_microusd"]),
+                    "reserved_microusd": str(work["unsettled_reserved_cost_microusd"]),
+                    "cost_complete": work["cost_complete"],
+                    "external_actions": work["external_search_actions"],
+                    "partial": work["attribution_status"] != "exact_linkage",
+                },
                 "usage_complete": work["usage_complete"],
                 "unsettled": work["unsettled_attempts"],
             }
@@ -176,6 +210,26 @@ def exploration_trace(
         "status": "ok",
         "limit": LIMIT,
         "truncated": len(rows) > LIMIT,
-        "suggested_only": len(suggested - actual),
+        "suggested_only": len(suggested.keys() - actual.keys()),
+        # Only compare identities inside this bounded window. Never credit
+        # a suggestion, a repeated digest or a settled forecast as progress.
+        "window": {
+            "waiting": waiting,
+            "pending": len(pending),
+            "oldest_pending_at": min(pending).isoformat() if pending else None,
+            "distinct": len(all_material),
+            "analyzed_distinct": len(analyzed_material),
+            "coverage": [
+                {
+                    "reference": content_hash([subject, g])[:10],
+                    "suggested": suggested[g],
+                    "selected": actual[g],
+                    "distinct": len(by_goal.get(g, set()))
+                    if actual[g] and g not in incomplete
+                    else None,
+                }
+                for g in dict.fromkeys([*suggested, *actual])
+            ],
+        },
         "runs": traces,
     }

@@ -654,6 +654,26 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         assert trace["reads"] == trace["distinct"] == 1 and trace["analyzed"] == 0
         assert trace["support"] is None and trace["counter"] is None
         assert trace["benefit"] == "pending_evaluation"
+        assert sample["window"]["pending"] == 1
+        assert datetime.fromisoformat(
+            sample["window"]["oldest_pending_at"]
+        ) == datetime.fromisoformat(record.created_at)
+        assert sample["window"]["analyzed_distinct"] == 0
+        assert set(trace["usage"]) == {
+            "planner_tokens",
+            "auxiliary_tokens",
+            "reserved_tokens",
+            "provider_microusd",
+            "estimated_microusd",
+            "legacy_microusd",
+            "reserved_microusd",
+            "cost_complete",
+            "external_actions",
+            "partial",
+        }
+        assert int(trace["usage"]["planner_tokens"]) + int(
+            trace["usage"]["auxiliary_tokens"]
+        ) == int(trace["tokens"])
         for private in (
             self.subject,
             record.research_id,
@@ -787,6 +807,12 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             conn.execute("PRAGMA query_only=ON")
             trace = exploration_trace(conn, self.subject, None, float("inf"))
             assert trace["truncated"] and trace["suggested_only"] == 1
+            window = trace["window"]
+            assert window["pending"] == window["waiting"] == 0
+            assert window["oldest_pending_at"] is None and window["distinct"] == 1
+            assert sorted(
+                (g["suggested"], g["selected"], g["distinct"]) for g in window["coverage"]
+            ) == [(4, 0, None), (4, 8, 1)]
             assert [r["also_in_newer_runs"] for r in trace["runs"]] == [0] + [1] * 7
             assert all(r["reads"] == 1 and r["tokens"] == "300" for r in trace["runs"])
             assert conn.total_changes == 0

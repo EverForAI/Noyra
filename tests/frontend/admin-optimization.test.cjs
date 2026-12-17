@@ -1530,3 +1530,29 @@ test("changed upgrade target or expired session cannot submit a stale confirmati
   await submitting;
   assert.equal(writes,0);
 });
+
+test("research window separates planned rest, repeated material, evidence and incomplete fees", () => {
+  const {sandbox} = observationContext();
+  const usage = {planner_tokens:"200", auxiliary_tokens:"100", reserved_tokens:"70",
+    provider_microusd:"1234567", estimated_microusd:"2300", legacy_microusd:"0",
+    reserved_microusd:"900000", cost_complete:false, external_actions:1, partial:false};
+  const run = {suggested:"aaaaaaaaaa",actual:"bbbbbbbbbb",benefit:"pending_evaluation",verified:true,
+    reads:1,clean:1,distinct:1,analyzed:0,support:null,counter:null,forecasts:0,resolved:0,
+    missing_receipts:0,tokens:"300",usage_complete:false,unsettled:1,usage};
+  const coverage = [{reference:run.suggested,suggested:3,selected:0,distinct:null},
+    {reference:run.actual,suggested:0,selected:3,distinct:1}];
+  const sample = {status:"ok",runs:[run,run,run],limit:8,suggested_only:1,truncated:false,
+    window:{coverage,waiting:0,pending:3,oldest_pending_at:"2026-01-01T00:00:00Z",distinct:1,analyzed_distinct:0}};
+  const observation = {observed_at:"2026-01-01T02:00:00Z",autonomy:{status:"planned_sleep"},
+    goal_shadow:{status:"ok",scope:"active_goal_shadow_v1",goals:[{reference:run.actual,progress_comparison:"review_evidence",accepted_phases:2}]}};
+  const show = () => JSON.stringify(sandbox.explorationRows(sample,observation));
+  for (const text of ["计划休息","最早待评研究已过去 120 分钟","多轮仅见同一份材料","实际选择 3 次","未选，不等于长期失访","反证或失效","已验收阶段 2","不归因于本轮研究","1.234567","0.002300","0.900000","不计为已消费","费用不完整"]) assert.ok(show().includes(text),text);
+  observation.autonomy.status = "blocked";
+  observation.observed_at = "2025-12-31T00:00:00Z";
+  usage.provider_microusd = "private-value";
+  assert.match(show(),/运行受阻.*时长未知/);
+  assert.ok(!show().includes("private-value"));
+  coverage[1].reference = coverage[0].reference;
+  assert.match(show(),/窗口证据不足/);
+  assert.ok(!show().includes("已验收阶段 2"));
+});
