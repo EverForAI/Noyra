@@ -5,12 +5,15 @@ import sqlite3
 from bisect import insort
 from collections import defaultdict
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from noyra.core.admission import current_commit_scope
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
+from noyra.core.private_sources import assert_private_inputs_available
 from noyra.core.source_provenance import MAX_SOURCE_EVENT_IDS
 from noyra.core.types import canonical_json, content_hash, new_id, utc_now
 
@@ -18,6 +21,7 @@ from .memory import MemoryStore
 from .types import MemoryConsolidationRecord, MemoryRecord
 
 _PAGE_SIZE = 64
+_OPTIMISTIC_MIN_ROWS = 1024
 
 
 class _SnapshotChanged(Exception):
@@ -282,13 +286,89 @@ class MemoryConsolidator:
                 yield item, row
             rows.clear()
 
+    @contextmanager
+    def _apply_snapshot(
+        self, candidates: _Plan
+    ) -> Iterator[tuple[sqlite3.Connection, list[tuple[str, str | None]] | None]]:
+        # A WAL read transaction can become a writer only if the snapshot is
+        # still current. Keep the same connection and transaction throughout.
+        # Never infer freshness from timestamps, a count, or a different reader.
+        if len(candidates) >= _OPTIMISTIC_MIN_ROWS:
+            with self.database.connection() as db:
+                db.execute("BEGIN")
+                try:
+                    assert_private_inputs_available(db)
+                    prepared = []
+                    for item, row in self._recheck_pages(db, candidates):
+                        # Even if the clock advances, these rows cannot be
+                        # archived or strengthened. Defer all other decisions.
+                        retained = (
+                            item.keeper == item.memory_id
+                            and (item.access_count < 3 or row["salience"] >= 0.95)
+                            and (
+                                row["memory_type"] not in {"episodic", "reflection", "prediction"}
+                                or item.access_count > 0
+                                or row["salience"] >= 0.3
+                                or row["confidence"] >= 0.55
+                            )
+                        )
+                        if retained:
+                            self._parse_time(row["updated_at"])
+                        prepared.append(
+                            (item.memory_id, new_id("mconmember") if retained else None)
+                        )
+                    with current_commit_scope():
+                        try:
+                            # Acquire the writer without changing a single row.
+                            db.execute("UPDATE memories SET salience=salience WHERE 0")
+                        except sqlite3.OperationalError as exc:
+                            if getattr(exc, "sqlite_errorcode", 0) & 255 != sqlite3.SQLITE_BUSY:
+                                raise
+                        else:
+                            assert_private_inputs_available(db)
+                            yield db, prepared
+                            db.commit()
+                            return
+                finally:
+                    if db.in_transaction:
+                        db.rollback()
+            # A competing commit invalidated the optimistic read. Drop all
+            # shortcuts and use the original serialized validation exactly once.
+            prepared.clear()
+        with self.database.transaction() as db:
+            yield db, None
+
+    def _apply_rows(
+        self,
+        db: sqlite3.Connection,
+        candidates: _Plan,
+        prepared: list[tuple[str, str | None]] | None,
+    ) -> Iterator[tuple[_Entry, sqlite3.Row | None]]:
+        if prepared is None:
+            yield from self._recheck_pages(db, candidates)
+            return
+        positions = iter(prepared)
+        for page in candidates.pages():
+            changed = []
+            for item in page:
+                identifier, receipt = next(positions)
+                if identifier != item.memory_id:
+                    raise IntegrityError("consolidation plan order changed")
+                if receipt is None:
+                    changed.append(identifier)
+            rows = {row["memory_id"]: row for row in self._rows(db, changed)} if changed else {}
+            if len(rows) != len(changed):
+                raise _SnapshotChanged
+            for item in page:
+                yield item, rows.get(item.memory_id)
+
     def _commit(self, key: str, candidates: _Plan) -> str | None:
         archived: list[str] = []
         strengthened: list[str] = []
         summary_ids: list[str] = []
         active_count = len(candidates)
         reviewed_count = len(candidates)
-        with self.database.transaction() as connection:
+        with self._apply_snapshot(candidates) as (connection, prepared):
             if (
                 connection.execute(
                     "SELECT 1 FROM memory_consolidation_runs WHERE subject_id = ? "
@@ -332,7 +412,12 @@ class MemoryConsolidator:
                 event_id=None,
             )
             dispositions: list[tuple[str, str | None, str, str]] = []
-            for candidate, row in self._recheck_pages(connection, candidates):
+            for candidate, row in self._apply_rows(connection, candidates, prepared):
+                if row is None:
+                    dispositions.append(
+                        (candidate.memory_id, candidate.memory_id, "retained", "retained")
+                    )
+                    continue
                 # The fingerprint proves equality with the validated snapshot.
                 # Do not rebuild a full record for an unchanged member.
                 age_days = max(
@@ -490,7 +575,8 @@ class MemoryConsolidator:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     (
-                        new_id("mconmember"),
+                        (prepared[index][1] if prepared is not None else None)
+                        or new_id("mconmember"),
                         consolidation_id,
                         source_id,
                         result_id,
@@ -507,7 +593,9 @@ class MemoryConsolidator:
                         ),
                         now,
                     )
-                    for source_id, result_id, disposition, reason in dispositions
+                    for index, (source_id, result_id, disposition, reason) in enumerate(
+                        dispositions
+                    )
                 ),
             )
         return f"memory_consolidation_{status}"

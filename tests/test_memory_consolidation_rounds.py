@@ -702,3 +702,110 @@ def test_missing_locator_blocks_revision_without_partial_history(case: Case) -> 
     assert store.get(item.memory_id) == item and len(store.revisions(item.memory_id)) == 1
     with pytest.raises(IntegrityError, match="locator"):
         Database(case.database.path)
+
+
+@pytest.mark.parametrize("change", ["unrelated", "memory", "none"])
+def test_optimistic_recheck_never_commits_stale_plan(case: Case, change: str) -> None:
+    from collections.abc import Iterator
+
+    worker = case.worker()
+    first = case.memory("same", salience=0.2)
+    winner = case.memory("SAME", salience=0.9)
+    store = MemoryStore(case.database, clock=case.clock)
+    original = worker._recheck_pages
+    checks = 0
+
+    def intervene(*args: Any) -> Iterator[Any]:
+        nonlocal checks
+        checks += 1
+        yield from original(*args)
+        if checks == 1 and change == "memory":
+            store.revise(
+                winner.memory_id,
+                content="independent",
+                status="active",
+                salience=0.9,
+                confidence=0.8,
+                source_event_ids=store.source_event_ids(winner.memory_id),
+                reason="correction",
+            )
+        elif checks == 1 and change == "unrelated":
+            EventStore(case.database).append(case.subject, "experience", "test", {})
+
+    with (
+        patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1),
+        patch.object(worker, "_recheck_pages", side_effect=intervene),
+    ):
+        result = worker.run_due()
+    assert checks == (1 if change == "none" else 2)
+    if change == "memory":
+        assert result is None and worker.latest() is None
+        assert store.get(first.memory_id).status == "active"
+        assert worker.run_due() == "memory_consolidation_no_change"
+    else:
+        assert result == "memory_consolidation_committed"
+        assert store.get(first.memory_id).status == "archived"
+    assert worker.run_due() is None
+    store.verify_lifecycle_integrity(case.subject)
+
+
+@pytest.mark.parametrize("version", [124, 125])
+def test_historical_locator_migration_rolls_back_and_preserves_subjects(
+    tmp_path: Path, version: int
+) -> None:
+    import sqlite3
+
+    from noyra.core import database as module
+    from noyra.core.at_rest import BackupKeyring, EncryptedBackupManager
+
+    root = tmp_path / "historical"
+    path = root / "noyra.sqlite3"
+    with patch.object(module, "CURRENT_SCHEMA_VERSION", version):
+        old = Database(path, strict_schema_contract=True)
+        for name in ("one", "two"):
+            IdentityStore(old).ensure(name, content_hash(name))
+            Case(old, datetime(2026, 11, 15, 12, tzinfo=UTC), name).memory("sharedtoken")
+        keys = tmp_path / "keyring.json"
+        BackupKeyring.initialize(keys)
+        manager = EncryptedBackupManager(root, keys)
+        artifact = tmp_path / "old.noyra-backup"
+        manager.create(artifact)
+    original = Database._execute_sql_script
+
+    def interrupted(c: sqlite3.Connection, script: str) -> None:
+        original(c, script)
+        if script == module.MIGRATIONS[126]:
+            raise RuntimeError("interrupted locator migration")
+
+    with (
+        patch.object(Database, "_execute_sql_script", side_effect=interrupted),
+        pytest.raises(RuntimeError, match="interrupted locator"),
+    ):
+        Database(path)
+    with old.connection() as c:
+        assert c.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[
+            0
+        ] == str(version)
+        assert (
+            c.execute("SELECT 1 FROM sqlite_master WHERE name='memory_fts_locator'").fetchone()
+            is None
+        )
+    restored = manager.restore(artifact, tmp_path / "restored")
+    for target in (path, restored / "noyra.sqlite3"):
+        Database(target, strict_schema_contract=True)
+        with (
+            patch.object(module, "CURRENT_SCHEMA_VERSION", 125),
+            pytest.raises(RuntimeError, match="newer than runtime"),
+        ):
+            Database(target)
+        db = Database(target, strict_schema_contract=True)
+        with db.connection() as c:
+            assert [
+                tuple(r)
+                for r in c.execute(
+                    "SELECT m.subject_id, f.subject_id FROM memory_fts_locator l "
+                    "JOIN memories m USING(memory_id) JOIN memory_fts f "
+                    "ON f.rowid=l.document_id AND f.memory_id=m.memory_id "
+                    "WHERE memory_fts MATCH 'sharedtoken' ORDER BY m.subject_id"
+                )
+            ] == [("one", "one"), ("two", "two")]
