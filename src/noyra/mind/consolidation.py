@@ -408,6 +408,18 @@ class MemoryConsolidator:
                 self._idle_checks = plan.idle_checks
             return None
         except _YieldWriter:
+            # Promotion failed before any write. Preserve the disposable plan only
+            # for an unchanged boundary; retry still refreshes and rechecks every
+            # fingerprint. Never acknowledge the pending input on a courtesy yield.
+            if retain and plan.refresh_input is not None and plan.full_receipts is not None:
+                with self.database.read_transaction() as fresh:
+                    assert_private_inputs_available(fresh)
+                    if (
+                        plan_boundary(fresh, self.subject_id) == plan.refresh_input
+                        and self._round_key(self._latest_connection(fresh)) == key
+                    ):
+                        plan.checked_at = None
+                        self._baseline = plan
             with self._metrics_lock:
                 self._yielded_key = key
                 self._yield_until = time.monotonic() + 30

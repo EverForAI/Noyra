@@ -1736,3 +1736,61 @@ def test_mixed_receipts_preserve_actions(case: Case, mode: str) -> None:
             store.verify_lifecycle_integrity(case.subject)
         finally:
             w.discard_plan()
+
+
+@pytest.mark.parametrize("change", ["unrelated", "new_memory", "freeze"])
+def test_yield_keeps_only_current_delta_baseline(case: Case, change: str) -> None:
+    from collections.abc import Iterator
+
+    from noyra.core.memory_maintenance import plan_boundary
+    from noyra.core.memory_receipts import verify_deltas
+
+    case.memory("initial", salience=0.8)
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        interval_seconds=60,
+        incremental=True,
+        cooperative=True,
+        delta_receipts=True,
+    )
+    original = w._recheck_pages
+
+    def race(*args: Any) -> Iterator[Any]:
+        yield from original(*args)
+        if change == "new_memory":
+            case.memory("more work")
+        elif change == "freeze":
+            with case.database.transaction() as c:
+                c.execute("UPDATE memory_plan_state SET frozen=1")
+        else:
+            EventStore(case.database).append(case.subject, "experience", "test", {})
+
+    with (
+        patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1),
+        patch("noyra.mind.consolidation.time.monotonic", return_value=1000) as clock,
+    ):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            base = w._baseline
+            case.now += timedelta(seconds=60)
+            case.memory("INITIAL", salience=0.1)
+            with case.database.read_transaction() as c:
+                before = plan_boundary(c, case.subject)
+            with patch.object(w, "_recheck_pages", side_effect=race):
+                assert w.run_due() is None
+            assert w.observation()["status"] == "yielded"
+            assert w._baseline is (base if change == "unrelated" else None)
+            with case.database.read_transaction() as c:
+                assert plan_boundary(c, case.subject).acknowledged == before.acknowledged
+            clock.return_value += 31
+            if change == "freeze":
+                assert w.run_due() is None and w.observation()["status"] == "suspended"
+                return
+            assert w.run_due() == "memory_consolidation_committed"
+            with case.database.read_transaction() as c:
+                assert bool(verify_deltas(c, case.subject)) == (change == "unrelated")
+            MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+        finally:
+            w.discard_plan()
