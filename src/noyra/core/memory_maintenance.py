@@ -61,15 +61,20 @@ def acknowledge_full_plan(db: Database, expected: PlanBoundary) -> bool:
     if expected.frozen:
         return False
     with db.transaction() as c:
-        if plan_boundary(c, expected.subject_id) != expected:
-            return False
-        c.execute("DELETE FROM memory_plan_dirty WHERE subject_id=?", (expected.subject_id,))
-        c.execute(
-            "UPDATE memory_plan_state SET acknowledged=sequence,pending_count=0,"
-            "overflow=0,rebuild_required=0 WHERE subject_id=?",
-            (expected.subject_id,),
-        )
-        return True
+        return acknowledge_in_transaction(c, expected)
+
+
+def acknowledge_in_transaction(c: sqlite3.Connection, expected: PlanBoundary) -> bool:
+    """Consume the input before applying revisions in the same atomic transaction."""
+    if expected.frozen or plan_boundary(c, expected.subject_id) != expected:
+        return False
+    c.execute("DELETE FROM memory_plan_dirty WHERE subject_id=?", (expected.subject_id,))
+    c.execute(
+        "UPDATE memory_plan_state SET acknowledged=sequence,pending_count=0,"
+        "overflow=0,rebuild_required=0 WHERE subject_id=?",
+        (expected.subject_id,),
+    )
+    return True
 
 
 def check_restore_contract(path: Path) -> bool:

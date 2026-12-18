@@ -1000,3 +1000,222 @@ def test_restored_snapshot_rejects_future_plan_with_same_ids_and_clock(
         recovered.verify_lifecycle_integrity(case.subject)
     finally:
         future.db.close()
+
+
+def incremental_worker(case: Case) -> MemoryConsolidator:
+    return MemoryConsolidator(
+        case.database, case.subject, clock=case.clock, interval_seconds=0, incremental=True
+    )
+
+
+def test_incremental_matches_full_plan_and_tracks_own_writes(case: Case) -> None:
+    from noyra.core.memory_maintenance import plan_boundary
+
+    first = case.memory("alpha", salience=0.3)
+    keeper = case.memory("beta", salience=0.9)
+    worker = incremental_worker(case)
+    assert worker.run_due() == "memory_consolidation_no_change"
+    baseline = worker._baseline
+    assert baseline is not None
+    store = MemoryStore(case.database, clock=case.clock)
+    store.revise(
+        first.memory_id,
+        content="BETA",
+        salience=0.3,
+        confidence=0.8,
+        status="active",
+        reason="edit",
+        source_event_ids=store.source_event_ids(first.memory_id),
+    )
+    case.memory("alpha")
+    used = used_memory(case)
+    original = worker._commit
+
+    def compare(key: str, plan: Any) -> str | None:
+        full = case.worker()._candidates()
+        try:
+            for sql in ("SELECT * FROM plan ORDER BY id", "SELECT * FROM duplicates ORDER BY id"):
+                assert list(plan.db.execute(sql)) == list(full.db.execute(sql))
+        finally:
+            full.db.close()
+        return original(key, plan)
+
+    with (
+        patch.object(worker, "_commit", side_effect=compare),
+        patch.object(worker, "_candidates", side_effect=AssertionError("unexpected rebuild")),
+    ):
+        assert worker.run_due() == "memory_consolidation_committed"
+        assert worker._baseline is baseline
+        assert store.get(first.memory_id).status == "archived"
+        assert store.get(keeper.memory_id).status == "active"
+        with case.database.read_transaction() as c:
+            hints = plan_boundary(c, case.subject)
+            latest = worker.latest()
+            assert latest and first.memory_id in latest.archived_memory_ids
+            assert used.memory_id in latest.strengthened_memory_ids
+            assert {mid for mid, _ in hints.pending} == set(
+                latest.archived_memory_ids + latest.strengthened_memory_ids
+            )
+        assert worker.run_due() == "memory_consolidation_committed"
+    store.verify_lifecycle_integrity(case.subject)
+    worker.discard_plan()
+
+
+def test_incremental_time_only_expiry_preserves_summary(case: Case) -> None:
+    worker = incremental_worker(case)
+    worker.minimum_active_memories = 0
+    store = MemoryStore(case.database, clock=case.clock)
+    for text in ("old A", "old B"):
+        event = EventStore(case.database).append(case.subject, "experience", "fixture", {})
+        store.create(
+            case.subject,
+            "episodic",
+            text,
+            salience=0.1,
+            confidence=0.2,
+            source_event_ids=(event.event_id,),
+        )
+    assert worker.run_due() == "memory_consolidation_no_change"
+    case.now += timedelta(days=181)
+    with patch.object(worker, "_candidates", side_effect=AssertionError("unexpected rebuild")):
+        assert worker.run_due() == "memory_consolidation_committed"
+    latest = worker.latest()
+    assert latest and len(latest.summary_memory_ids) == 1
+    store.verify_lifecycle_integrity(case.subject)
+    worker.discard_plan()
+
+
+@pytest.mark.parametrize(
+    "fault", ["generation", "modified", "closed", "overflow", "consumer", "freeze", "budget"]
+)
+def test_incremental_rebuild_or_freeze(case: Case, fault: str) -> None:
+    from noyra.core.memory_maintenance import acknowledge_full_plan, plan_boundary
+
+    case.memory("one")
+    worker = incremental_worker(case)
+    worker.run_due()
+    base = worker._baseline
+    assert base is not None
+    case.memory("two")
+    if fault == "modified":
+        base.db.execute("DELETE FROM plan")
+    elif fault == "closed":
+        base.db.close()
+    elif fault == "consumer":
+        with case.database.read_transaction() as c:
+            boundary = plan_boundary(c, case.subject)
+        assert acknowledge_full_plan(case.database, boundary)
+    elif fault != "budget":
+        clause = {
+            "generation": "generation=hex(randomblob(16))",
+            "overflow": "overflow=1,rebuild_required=1",
+            "freeze": "frozen=1",
+        }[fault]
+        with case.database.transaction() as c:
+            c.execute("UPDATE memory_plan_state SET " + clause)
+    if fault == "freeze":
+        assert worker.run_due() is None and worker._baseline is None
+        with case.database.transaction() as c:
+            c.execute("UPDATE memory_plan_state SET frozen=0")
+    if fault == "budget":
+        with patch("noyra.mind.consolidation._MAX_RESIDENT_BYTES", 1):
+            assert worker.run_due() == "memory_consolidation_no_change"
+        assert worker._baseline is None
+    else:
+        with patch.object(worker, "_candidates", wraps=worker._candidates) as rebuild:
+            assert worker.run_due() == "memory_consolidation_no_change"
+            rebuild.assert_called_once()
+        assert worker._baseline is not base
+    worker.discard_plan()
+
+
+def test_incremental_failure_rolls_back_ack_and_retries(case: Case) -> None:
+    from noyra.core.memory_maintenance import plan_boundary
+
+    case.memory("one")
+    worker = incremental_worker(case)
+    worker.run_due()
+    case.memory("ONE")
+    before = snapshot(case)
+    with case.database.read_transaction() as c:
+        prior = plan_boundary(c, case.subject)
+    with (
+        patch.object(worker, "_write_members", side_effect=RuntimeError("interrupted")),
+        pytest.raises(RuntimeError, match="interrupted"),
+    ):
+        worker.run_due()
+    with case.database.read_transaction() as c:
+        assert plan_boundary(c, case.subject) == prior
+    assert snapshot(case) == before and worker._baseline is None
+    assert worker.run_due() == "memory_consolidation_committed"
+    worker.discard_plan()
+
+
+def test_incremental_privacy_generation_changes_before_commit(case: Case) -> None:
+    worker = incremental_worker(case)
+    case.memory("one")
+    worker.run_due()
+    case.memory("ONE")
+    before = snapshot(case)
+    original = worker._commit
+
+    def invalidate(key: str, plan: Any) -> str | None:
+        with case.database.transaction() as c:
+            c.execute("UPDATE memory_plan_state SET generation=hex(randomblob(16)), frozen=1")
+        return original(key, plan)
+
+    with patch.object(worker, "_commit", side_effect=invalidate):
+        assert worker.run_due() is None
+    assert snapshot(case) == before and worker._baseline is None
+    assert worker.run_due() is None
+
+
+def test_incremental_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    from noyra.cognition.settings import CognitionSettings
+
+    monkeypatch.delenv("NOYRA_INCREMENTAL_MEMORY_PLANNING", raising=False)
+    assert not CognitionSettings.from_env().incremental_memory_planning
+    monkeypatch.setenv("NOYRA_INCREMENTAL_MEMORY_PLANNING", "true")
+    assert CognitionSettings.from_env().incremental_memory_planning
+
+
+def test_incremental_competing_ack_after_refresh_rejects_stale_worker(case: Case) -> None:
+    from noyra.core.memory_maintenance import acknowledge_full_plan, plan_boundary
+
+    worker = incremental_worker(case)
+    case.memory("one")
+    worker.run_due()
+    case.memory("two")
+    before = snapshot(case)
+    original = worker._commit
+
+    def compete(key: str, plan: Any) -> str | None:
+        with case.database.read_transaction() as c:
+            observed = plan_boundary(c, case.subject)
+        assert acknowledge_full_plan(case.database, observed)
+        return original(key, plan)
+
+    with patch.object(worker, "_commit", side_effect=compete):
+        assert worker.run_due() is None
+    assert snapshot(case) == before and worker._baseline is None
+    assert worker.run_due() == "memory_consolidation_no_change"
+    worker.discard_plan()
+
+
+def test_incremental_paged_cold_start_and_strict_wal_recheck(case: Case) -> None:
+    worker = incremental_worker(case)
+    worker.planning_batch = 1
+    case.memory("one")
+    case.memory("two")
+    assert worker.run_due() is None
+    assert worker.run_due() == "memory_consolidation_no_change"
+    case.memory("ONE")
+    with (
+        patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1),
+        patch.object(worker, "_extend", side_effect=AssertionError("cold rebuild")),
+        patch.object(worker, "_recheck_pages", wraps=worker._recheck_pages) as recheck,
+    ):
+        assert worker.run_due() == "memory_consolidation_committed"
+        recheck.assert_called_once()
+    MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+    worker.discard_plan()

@@ -75,6 +75,7 @@ class CognitionSettings(BaseModel):
     max_goal_progress_delta_per_outcome: float = Field(default=0.05, ge=0.001, le=0.1)
     max_epistemic_review_model_calls_per_day: int = Field(default=4, ge=1, le=24)
     max_belief_confidence_delta: float = Field(default=0.15, ge=0.01, le=0.3)
+    incremental_memory_planning: bool = False
     memory_consolidation_interval_seconds: float = Field(default=86_400, ge=60, le=2_592_000)
     memory_stale_after_days: float = Field(default=30, ge=1, le=3_650)
     memory_archive_after_days: float = Field(default=180, ge=7, le=7_300)
@@ -228,6 +229,9 @@ class CognitionSettings(BaseModel):
                     ),
                     "max_belief_confidence_delta": os.getenv(
                         "NOYRA_MAX_BELIEF_CONFIDENCE_DELTA", "0.15"
+                    ),
+                    "incremental_memory_planning": os.getenv(
+                        "NOYRA_INCREMENTAL_MEMORY_PLANNING", "false"
                     ),
                     "memory_consolidation_interval_seconds": os.getenv(
                         "NOYRA_MEMORY_CONSOLIDATION_INTERVAL_SECONDS", "86400"

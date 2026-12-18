@@ -252,6 +252,7 @@ class CognitionCycle:
             archive_after_days=self.settings.memory_archive_after_days,
             minimum_active_memories=self.settings.minimum_active_memories,
             planning_batch=1024,
+            incremental=self.settings.incremental_memory_planning,
         )
         self.memory_integrator = SemanticMemoryIntegrator(
             kernel.database,

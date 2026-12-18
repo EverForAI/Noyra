@@ -15,6 +15,7 @@ from noyra.core.admission import current_commit_scope
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
+from noyra.core.memory_maintenance import PlanBoundary, acknowledge_in_transaction, plan_boundary
 from noyra.core.private_sources import assert_private_inputs_available
 from noyra.core.source_provenance import MAX_SOURCE_EVENT_IDS
 from noyra.core.types import canonical_json, content_hash, new_id, utc_now
@@ -25,6 +26,7 @@ from .types import MemoryConsolidationRecord, MemoryRecord
 _ROW_ENCODER = json.JSONEncoder(allow_nan=False, ensure_ascii=False, separators=(",", ":"))
 _PAGE_SIZE = 64
 _OPTIMISTIC_MIN_ROWS = 1024
+_MAX_RESIDENT_BYTES = 64 * 1024 * 1024
 
 
 class _SnapshotChanged(Exception):
@@ -54,6 +56,10 @@ class _Plan:
 
     def __init__(self, key: str):
         self.key = key
+        self.generation: str | None = None
+        self.water = -1
+        self.seal = -1
+        self.refresh_input: PlanBoundary | None = None
         self.cursor: int | None = None
         self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.db.execute("PRAGMA temp_store=MEMORY")
@@ -77,6 +83,37 @@ class _Plan:
         self.db.execute("CREATE INDEX plan_order ON plan(updated,id)")
         self.db.commit()
 
+    def retain(self) -> bool:
+        # Bound cross-round residency independently of the cold planning path.
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        if self.db.execute("PRAGMA page_count").fetchone()[0] * page_size > _MAX_RESIDENT_BYTES:
+            return False
+        self.seal = self.db.total_changes
+        return True
+
+    def reusable(self) -> bool:
+        # A closed or modified private cache is disposable. Never suppress
+        # errors on the authoritative subject database.
+        try:
+            return self.seal == self.db.total_changes and not self.db.in_transaction
+        except sqlite3.ProgrammingError:
+            return False
+
+    def rerank(self, groups: set[tuple[str, bytes]]) -> None:
+        for group in groups:
+            ordered = self.db.execute(
+                "SELECT id FROM plan WHERE kind=? AND digest=? ORDER BY "
+                "confidence DESC,salience DESC,uses DESC,created,id",
+                group,
+            )
+            winner = ordered.fetchone()
+            if winner is not None:
+                self.db.execute("DELETE FROM duplicates WHERE id=?", winner)
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO duplicates VALUES(?,?)",
+                    ((row[0], winner[0]) for row in ordered),
+                )
+
     def pages(self) -> Iterator[list[_Entry]]:
         cursor = self.db.execute("""
             SELECT p.id,p.fingerprint,p.uses,coalesce(d.keeper,p.id),p.position
@@ -99,6 +136,7 @@ class MemoryConsolidator:
         archive_after_days: float = 180,
         minimum_active_memories: int = 24,
         planning_batch: int | None = None,
+        incremental: bool = False,
     ):
         self.database = database
         self.subject_id = subject_id
@@ -110,10 +148,15 @@ class MemoryConsolidator:
         self.memories = MemoryStore(database, clock=clock)
         self.events = EventStore(database)
         self.planning_batch = planning_batch
+        self.incremental = incremental
+        self._baseline: _Plan | None = None
         self._plan: _Plan | None = None
         self._retry_whole = False
 
     def discard_plan(self) -> None:
+        if self._baseline is not None:
+            self._baseline.db.close()
+            self._baseline = None
         if self._plan is not None:
             self._plan.db.close()
             self._plan = None
@@ -123,34 +166,107 @@ class MemoryConsolidator:
         latest = self.latest()
         key = self._round_key(latest)
         due = self._due_after(latest, self.clock())
+        generation = None
+        if self.incremental:
+            with self.database.read_transaction() as c:
+                state = c.execute(
+                    "SELECT generation,frozen FROM memory_plan_state WHERE subject_id=?",
+                    (self.subject_id,),
+                ).fetchone()
+            if state is None or state["frozen"]:
+                self.discard_plan()
+                return None
+            generation = state["generation"]
+            if any(
+                p is not None and p.generation != generation for p in (self._plan, self._baseline)
+            ):
+                self.discard_plan()
         if self._plan is not None and (not due or self._plan.key != key):
             self.discard_plan()
         if not due:
             return None
-        if self.planning_batch is None or self._retry_whole:
-            plan = self._candidates()
-        else:
-            plan = self._plan if self._plan is not None else _Plan(key)
-            self._plan = None
-            try:
-                if not self._extend(plan, max(1, self.planning_batch)):
-                    self._plan = plan
-                    return None
-                plan.finish()
-            except BaseException:
-                plan.db.close()
-                raise
+        plan = self._take_baseline() if self.incremental else None
+        if plan is None:
+            if self.planning_batch is None or self._retry_whole:
+                plan = self._candidates()
+            else:
+                plan = self._plan if self._plan is not None else _Plan(key)
+                self._plan = None
+                plan.generation = generation
+                try:
+                    if not self._extend(plan, max(1, self.planning_batch)):
+                        self._plan = plan
+                        return None
+                    plan.finish()
+                except BaseException:
+                    plan.db.close()
+                    raise
+            plan.generation = generation
+            if self.incremental:
+                try:
+                    plan.db.execute("CREATE INDEX plan_groups ON plan(kind,digest)")
+                except BaseException:
+                    plan.db.close()
+                    raise
         try:
+            retain = self.incremental and plan.retain()
             result = self._commit(key, plan)
             self._retry_whole = False
+            if retain and result in {
+                "memory_consolidation_committed",
+                "memory_consolidation_no_change",
+            }:
+                self._baseline = plan
             return result
         except _SnapshotChanged:
-            # On a busy subject a multi-tick snapshot may never stabilize.
             # Retry from one fresh snapshot next time, never in a tight loop.
             self._retry_whole = True
             return None
         finally:
+            if self._baseline is not plan:
+                plan.db.close()
+
+    def _take_baseline(self) -> _Plan | None:
+        plan, self._baseline = self._baseline, None
+        if plan is None:
+            return None
+        try:
+            with self.database.read_transaction() as c:
+                boundary = plan_boundary(c, self.subject_id)
+                if (
+                    boundary.frozen
+                    or boundary.rebuild_required
+                    or boundary.generation != plan.generation
+                    or boundary.acknowledged != plan.water
+                    or not plan.reusable()
+                ):
+                    plan.db.close()
+                    return None
+                self._refresh_plan(c, plan, boundary)
+                plan.refresh_input = boundary
+            return plan
+        except BaseException:
             plan.db.close()
+            raise
+
+    def _refresh_plan(self, c: sqlite3.Connection, plan: _Plan, boundary: PlanBoundary) -> None:
+        # Never infer unchanged membership from a notification. The full
+        # fingerprint and active-set checks still run at the write boundary.
+        ids = [mid for mid, _ in boundary.pending]
+        if not ids:
+            return
+        groups: set[tuple[str, bytes]] = set()
+        with plan.db:
+            for mid in ids:
+                old = plan.db.execute("SELECT kind,digest FROM plan WHERE id=?", (mid,)).fetchone()
+                if old is not None:
+                    groups.add((old[0], old[1]))
+                plan.db.execute("DELETE FROM duplicates WHERE id=?", (mid,))
+                plan.db.execute("DELETE FROM plan WHERE id=?", (mid,))
+            for offset in range(0, len(ids), _PAGE_SIZE):
+                for row in self._rows(c, ids[offset : offset + _PAGE_SIZE]):
+                    groups.add(self._stage_row(plan, row))
+            plan.rerank(groups)
 
     @staticmethod
     def _round_key(previous: MemoryConsolidationRecord | None) -> str:
@@ -269,25 +385,29 @@ class MemoryConsolidator:
             for index, row in enumerate(self._rows(connection, after=plan.cursor, limit=limit)):
                 if index == limit:
                     return False
-                m, _ = self._decode(row)
-                digest = bytes.fromhex(content_hash(" ".join(m.content.casefold().split())))
-                plan.db.execute(
-                    "INSERT INTO plan VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        m.memory_id,
-                        m.memory_type,
-                        digest,
-                        self._fingerprint(row),
-                        m.confidence,
-                        m.salience,
-                        int(row["total_access_count"]),
-                        m.created_at,
-                        m.updated_at,
-                        row["position"],
-                    ),
-                )
+                self._stage_row(plan, row)
                 plan.cursor = row["position"]
         return True
+
+    def _stage_row(self, plan: _Plan, row: sqlite3.Row) -> tuple[str, bytes]:
+        m, _ = self._decode(row)
+        digest = bytes.fromhex(content_hash(" ".join(m.content.casefold().split())))
+        plan.db.execute(
+            "INSERT INTO plan VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                m.memory_id,
+                m.memory_type,
+                digest,
+                self._fingerprint(row),
+                m.confidence,
+                m.salience,
+                int(row["total_access_count"]),
+                m.created_at,
+                m.updated_at,
+                row["position"],
+            ),
+        )
+        return m.memory_type, digest
 
     def _candidates(self) -> _Plan:
         plan = _Plan("")
@@ -530,6 +650,21 @@ class MemoryConsolidator:
             now = self.clock()
             if key != self._round_key(previous) or not self._due_after(previous, now):
                 return None
+            if self.incremental:
+                # Acknowledge only the pre-commit snapshot. All subsequent
+                # consolidation writes must remain pending for the next round.
+                boundary = plan_boundary(connection, self.subject_id)
+                if (
+                    boundary.generation != candidates.generation
+                    or (
+                        candidates.refresh_input is not None
+                        and candidates.refresh_input != boundary
+                    )
+                    or not acknowledge_in_transaction(connection, boundary)
+                ):
+                    raise _SnapshotChanged
+                candidates.water = boundary.sequence
+                candidates.refresh_input = None
             current = self._parse_time(now)
             # Clusters describe the original snapshot, not the shrinking set
             # of active rows. Preserve the eight smallest IDs across all pages.
