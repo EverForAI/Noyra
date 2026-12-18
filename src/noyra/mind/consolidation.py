@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import time
+import uuid
 from bisect import insort
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,6 +23,7 @@ from noyra.core.source_provenance import MAX_SOURCE_EVENT_IDS
 from noyra.core.types import canonical_json, content_hash, new_id, utc_now
 
 from .memory import MemoryStore
+from .plan_pages import PlanPages, PlanUnavailable
 from .types import MemoryConsolidationRecord, MemoryRecord
 
 _ROW_ENCODER = json.JSONEncoder(allow_nan=False, ensure_ascii=False, separators=(",", ":"))
@@ -47,27 +50,38 @@ class _Prepared:
     # Preserve the verified traversal order without holding a second copy of
     # the content or fingerprint of every retained memory.
     memory_id: str
-    receipt: str | None
+    receipt: bytes | None
     action: _Entry | None
 
 
 class _Plan:
     """Disposable private metadata only. No source text, no persistent sidecar."""
 
-    def __init__(self, key: str):
+    def __init__(self, key: str, pages: PlanPages | None = None):
+        self.storage = pages
         self.key = key
         self.generation: str | None = None
         self.water = -1
         self.seal = -1
         self.refresh_input: PlanBoundary | None = None
         self.cursor: int | None = None
-        self.db = sqlite3.connect(":memory:", check_same_thread=False)
+        self.db = pages.db if pages else sqlite3.connect(":memory:", check_same_thread=False)
         self.db.execute("PRAGMA temp_store=MEMORY")
         self.db.execute("""CREATE TABLE plan (
             id TEXT PRIMARY KEY, kind TEXT, digest BLOB, fingerprint BLOB,
             confidence REAL, salience REAL, uses INTEGER, created TEXT, updated TEXT,
             position INTEGER
         ) WITHOUT ROWID""")
+
+    def close(self) -> None:
+        if self.storage is not None:
+            self.storage.close()
+        else:
+            self.db.close()
+
+    def check_storage(self) -> None:
+        if self.storage is not None:
+            self.storage.check()
 
     def __len__(self) -> int:
         return int(self.db.execute("SELECT COUNT(*) FROM plan").fetchone()[0])
@@ -86,7 +100,9 @@ class _Plan:
     def retain(self) -> bool:
         # Bound cross-round residency independently of the cold planning path.
         page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
-        if self.db.execute("PRAGMA page_count").fetchone()[0] * page_size > _MAX_RESIDENT_BYTES:
+        if (self.storage is None or self.storage.directory is None) and self.db.execute(
+            "PRAGMA page_count"
+        ).fetchone()[0] * page_size > _MAX_RESIDENT_BYTES:
             return False
         self.seal = self.db.total_changes
         return True
@@ -137,6 +153,7 @@ class MemoryConsolidator:
         minimum_active_memories: int = 24,
         planning_batch: int | None = None,
         incremental: bool = False,
+        protected_pages: bool = False,
     ):
         self.database = database
         self.subject_id = subject_id
@@ -149,20 +166,44 @@ class MemoryConsolidator:
         self.events = EventStore(database)
         self.planning_batch = planning_batch
         self.incremental = incremental
+        self.protected_pages = protected_pages and incremental
+        self._deferred_until = 0.0
         self._baseline: _Plan | None = None
         self._plan: _Plan | None = None
         self._retry_whole = False
 
     def discard_plan(self) -> None:
         if self._baseline is not None:
-            self._baseline.db.close()
+            self._baseline.close()
             self._baseline = None
         if self._plan is not None:
-            self._plan.db.close()
+            self._plan.close()
             self._plan = None
         self._retry_whole = False
 
+    def _new_plan(self, key: str) -> _Plan:
+        if not self.protected_pages:
+            return _Plan(key)
+        pages = PlanPages(self.database.path.parent, self.subject_id)
+        try:
+            return _Plan(key, pages)
+        except BaseException:
+            pages.close()
+            raise
+
     def run_due(self) -> str | None:
+        if self._deferred_until and time.monotonic() < self._deferred_until:
+            return None
+        try:
+            return self._run_due()
+        except PlanUnavailable:
+            # No maintenance acknowledgement survives a failed write transaction.
+            # Never retry unbounded or treat a primary database error as a cache miss.
+            self.discard_plan()
+            self._deferred_until = time.monotonic() + 300
+            return None
+
+    def _run_due(self) -> str | None:
         latest = self.latest()
         key = self._round_key(latest)
         due = self._due_after(latest, self.clock())
@@ -190,7 +231,7 @@ class MemoryConsolidator:
             if self.planning_batch is None or self._retry_whole:
                 plan = self._candidates()
             else:
-                plan = self._plan if self._plan is not None else _Plan(key)
+                plan = self._plan if self._plan is not None else self._new_plan(key)
                 self._plan = None
                 plan.generation = generation
                 try:
@@ -199,16 +240,17 @@ class MemoryConsolidator:
                         return None
                     plan.finish()
                 except BaseException:
-                    plan.db.close()
+                    plan.close()
                     raise
             plan.generation = generation
             if self.incremental:
                 try:
                     plan.db.execute("CREATE INDEX plan_groups ON plan(kind,digest)")
                 except BaseException:
-                    plan.db.close()
+                    plan.close()
                     raise
         try:
+            plan.check_storage()
             retain = self.incremental and plan.retain()
             result = self._commit(key, plan)
             self._retry_whole = False
@@ -224,7 +266,7 @@ class MemoryConsolidator:
             return None
         finally:
             if self._baseline is not plan:
-                plan.db.close()
+                plan.close()
 
     def _take_baseline(self) -> _Plan | None:
         plan, self._baseline = self._baseline, None
@@ -240,13 +282,14 @@ class MemoryConsolidator:
                     or boundary.acknowledged != plan.water
                     or not plan.reusable()
                 ):
-                    plan.db.close()
+                    plan.close()
                     return None
+                plan.check_storage()
                 self._refresh_plan(c, plan, boundary)
                 plan.refresh_input = boundary
             return plan
         except BaseException:
-            plan.db.close()
+            plan.close()
             raise
 
     def _refresh_plan(self, c: sqlite3.Connection, plan: _Plan, boundary: PlanBoundary) -> None:
@@ -381,6 +424,7 @@ class MemoryConsolidator:
         return hashlib.sha256(_ROW_ENCODER.encode(tuple(row)[1:]).encode()).digest()
 
     def _extend(self, plan: _Plan, limit: int | None) -> bool:
+        plan.check_storage()
         with self.database.read_transaction() as connection:
             for index, row in enumerate(self._rows(connection, after=plan.cursor, limit=limit)):
                 if index == limit:
@@ -410,13 +454,13 @@ class MemoryConsolidator:
         return m.memory_type, digest
 
     def _candidates(self) -> _Plan:
-        plan = _Plan("")
+        plan = self._new_plan("")
         try:
             self._extend(plan, None)
             plan.finish()
             return plan
         except BaseException:
-            plan.db.close()
+            plan.close()
             raise
 
     def _recheck_pages(
@@ -484,7 +528,7 @@ class MemoryConsolidator:
                         prepared.append(
                             _Prepared(
                                 item.memory_id,
-                                new_id("mconmember") if retained else None,
+                                uuid.uuid4().bytes if retained else None,
                                 None if retained else item,
                             )
                         )
@@ -548,7 +592,7 @@ class MemoryConsolidator:
         connection: sqlite3.Connection,
         consolidation_id: str,
         now: str,
-        dispositions: list[tuple[str, str | None, str, str]],
+        dispositions: Sequence[str | tuple[str, str | None, str, str]],
         prepared: list[_Prepared] | None,
     ) -> None:
         # Canonical JSON sorts created_at first. Retained members have the
@@ -566,7 +610,11 @@ class MemoryConsolidator:
         retained_sql = sql + ",".join(["(?,?,?,?,'retained','retained',?,?)"] * _PAGE_SIZE)
         # 512 bind parameters at most. Never commit a partial page.
         for offset in range(0, len(dispositions), _PAGE_SIZE):
-            page = dispositions[offset : offset + _PAGE_SIZE]
+            # A retained row needs only its existing ID until this bounded batch.
+            page = [
+                (item, item, "retained", "retained") if isinstance(item, str) else item
+                for item in dispositions[offset : offset + _PAGE_SIZE]
+            ]
             retained_page = len(page) == _PAGE_SIZE and all(
                 source == result and disposition == reason == "retained"
                 for source, result, disposition, reason in page
@@ -577,7 +625,9 @@ class MemoryConsolidator:
                 if prepared is not None:
                     if prepared[index].memory_id != source:
                         raise IntegrityError("consolidation plan order changed")
-                    receipt = prepared[index].receipt
+                    compact = prepared[index].receipt
+                    if compact is not None:
+                        receipt = "mconmember_" + compact.hex()
                 if disposition == reason == "retained" and source == result:
                     encoded = json.encoder.encode_basestring(source).encode()
                     digest = hashlib.sha256(
@@ -691,10 +741,10 @@ class MemoryConsolidator:
                 occurred_at=now,
                 event_id=None,
             )
-            dispositions: list[tuple[str, str | None, str, str]] = []
+            dispositions: list[str | tuple[str, str | None, str, str]] = []
             for identifier, candidate, row in self._apply_rows(connection, candidates, prepared):
                 if candidate is None:
-                    dispositions.append((identifier, identifier, "retained", "retained"))
+                    dispositions.append(identifier)
                     continue
                 if row is None:
                     raise _SnapshotChanged

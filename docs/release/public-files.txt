@@ -840,6 +840,7 @@ src/noyra/mind/errors.py
 src/noyra/mind/goal.py
 src/noyra/mind/integration.py
 src/noyra/mind/memory.py
+src/noyra/mind/plan_pages.py
 src/noyra/mind/relationship.py
 src/noyra/mind/retrieval.py
 src/noyra/mind/types.py
@@ -1194,6 +1195,7 @@ tests/test_memory_consolidation_rounds.py
 tests/test_memory_integration.py
 tests/test_memory_lifecycle.py
 tests/test_memory_literal_search.py
+tests/test_memory_plan_pages.py
 tests/test_memory_plan_state.py
 tests/test_memory_recovery_http.py
 tests/test_metacognitive_control.py

@@ -500,6 +500,9 @@ NOYRA_DEVELOPER_LOG_EXPORT_ENABLED=true
 # Opt-in only: reuse in-process planning metadata across rounds. Full validation
 # and all receipts remain mandatory. Restarting discards the cached plan.
 NOYRA_INCREMENTAL_MEMORY_PLANNING=false
+# Requires incremental planning. Only a dedicated LUKS data mount with private
+# directories is eligible. Otherwise use bounded RAM, never system temp files.
+NOYRA_PROTECTED_MEMORY_PAGES=false
 NOYRA_MEMORY_CONSOLIDATION_INTERVAL_SECONDS=86400
 NOYRA_MEMORY_STALE_AFTER_DAYS=30
 NOYRA_MEMORY_ARCHIVE_AFTER_DAYS=180
