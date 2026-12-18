@@ -63,6 +63,9 @@ from noyra.service import NoyraService, ServiceSettings
 ROOT = Path(__file__).resolve().parents[1]
 
 
+pytestmark = pytest.mark.usefixtures("isolated_storage_identities")
+
+
 def _posix_root_available() -> bool:
     geteuid = getattr(os, "geteuid", None)
     return os.name == "posix" and callable(geteuid) and int(geteuid()) == 0

@@ -23,6 +23,9 @@ from noyra.core.storage_mode import (
     ensure_system_disk_layout,
 )
 
+pytestmark = pytest.mark.usefixtures("isolated_storage_identities")
+
+
 requires_storage_root = pytest.mark.skipif(
     os.name == "posix" and getattr(os, "geteuid", lambda: -1)() != 0,
     reason="valid root-owned storage identities and provisioning require root",
