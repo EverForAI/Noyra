@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from bisect import insort
@@ -8,6 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import zip_longest
 
 from noyra.core.admission import current_commit_scope
 from noyra.core.database import Database
@@ -34,6 +36,15 @@ class _Entry:
     fingerprint: bytes
     access_count: int
     keeper: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Prepared:
+    # Preserve the verified traversal order without holding a second copy of
+    # the content or fingerprint of every retained memory.
+    memory_id: str
+    receipt: str | None
+    action: _Entry | None
 
 
 class _Plan:
@@ -185,6 +196,7 @@ class MemoryConsolidator:
         *,
         after: int | None = None,
         limit: int | None = None,
+        ordered_snapshot: bool = False,
     ) -> sqlite3.Cursor:
         clause = ""
         args: list[str | int] = [self.subject_id]
@@ -195,6 +207,13 @@ class MemoryConsolidator:
             markers = ",".join("?" for _ in ids)
             clause = f" AND m.rowid IN (SELECT rowid FROM memories WHERE memory_id IN ({markers}))"
             args.extend(ids)
+        if ordered_snapshot:
+            # Sort only integer positions, never private content in a temp sorter.
+            clause += (
+                " AND m.rowid IN (SELECT rowid FROM memories WHERE subject_id=?"
+                " AND status='active') ORDER BY m.rowid"
+            )
+            args.append(self.subject_id)
         if after is not None:
             clause += " AND m.rowid>?"
             args.append(after)
@@ -202,7 +221,7 @@ class MemoryConsolidator:
             clause += " ORDER BY m.rowid LIMIT ?"
             args.append(limit + 1)
         # A rowid range scan avoids re-sorting the whole active set per tick.
-        scan = " NOT INDEXED" if limit is not None or ids is not None else ""
+        scan = " NOT INDEXED" if ordered_snapshot or limit is not None or ids is not None else ""
         return connection.execute(
             f"""SELECT m.rowid AS position,m.*,
                    COALESCE((SELECT SUM(a.access_count) FROM memory_accesses a
@@ -286,13 +305,26 @@ class MemoryConsolidator:
                 yield item, row
             rows.clear()
 
+    def _compare_snapshots(self, reader: sqlite3.Connection, writer: sqlite3.Connection) -> None:
+        # The reader still owns the exact WAL snapshot already fingerprinted.
+        # Compare the complete projection, including current revision sources
+        # and recall counts. Never trust a timestamp, count or stored hash alone.
+        before = self._rows(reader, ordered_snapshot=True)
+        after = self._rows(writer, ordered_snapshot=True)
+        try:
+            for old, new in zip_longest(before, after):
+                if old != new:
+                    raise _SnapshotChanged
+        finally:
+            before.close()
+            after.close()
+
     @contextmanager
     def _apply_snapshot(
         self, candidates: _Plan
-    ) -> Iterator[tuple[sqlite3.Connection, list[tuple[str, str | None]] | None]]:
+    ) -> Iterator[tuple[sqlite3.Connection, list[_Prepared] | None]]:
         # A WAL read transaction can become a writer only if the snapshot is
-        # still current. Keep the same connection and transaction throughout.
-        # Never infer freshness from timestamps, a count, or a different reader.
+        # still current. Only reuse preparation after promotion or exact comparison.
         if len(candidates) >= _OPTIMISTIC_MIN_ROWS:
             with self.database.connection() as db:
                 db.execute("BEGIN")
@@ -315,7 +347,11 @@ class MemoryConsolidator:
                         if retained:
                             self._parse_time(row["updated_at"])
                         prepared.append(
-                            (item.memory_id, new_id("mconmember") if retained else None)
+                            _Prepared(
+                                item.memory_id,
+                                new_id("mconmember") if retained else None,
+                                None if retained else item,
+                            )
                         )
                     with current_commit_scope():
                         try:
@@ -329,11 +365,24 @@ class MemoryConsolidator:
                             yield db, prepared
                             db.commit()
                             return
+                    # A different WAL writer may have touched only unrelated
+                    # data. Compare under BEGIN IMMEDIATE, then release the old
+                    # reader *before* applying changes. Never pin a rollback-mode
+                    # reader while trying to commit on another connection.
+                    if (
+                        db.in_transaction
+                        and db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+                    ):
+                        with self.database.transaction() as writer:
+                            assert_private_inputs_available(writer)
+                            self._compare_snapshots(db, writer)
+                            db.rollback()
+                            yield writer, prepared
+                        return
                 finally:
                     if db.in_transaction:
                         db.rollback()
-            # A competing commit invalidated the optimistic read. Drop all
-            # shortcuts and use the original serialized validation exactly once.
+            # No pinned WAL reader: retain the original serialized validation.
             prepared.clear()
         with self.database.transaction() as db:
             yield db, None
@@ -342,25 +391,80 @@ class MemoryConsolidator:
         self,
         db: sqlite3.Connection,
         candidates: _Plan,
-        prepared: list[tuple[str, str | None]] | None,
-    ) -> Iterator[tuple[_Entry, sqlite3.Row | None]]:
+        prepared: list[_Prepared] | None,
+    ) -> Iterator[tuple[str, _Entry | None, sqlite3.Row | None]]:
         if prepared is None:
-            yield from self._recheck_pages(db, candidates)
+            for entry, row in self._recheck_pages(db, candidates):
+                yield entry.memory_id, entry, row
             return
-        positions = iter(prepared)
-        for page in candidates.pages():
-            changed = []
-            for item in page:
-                identifier, receipt = next(positions)
-                if identifier != item.memory_id:
-                    raise IntegrityError("consolidation plan order changed")
-                if receipt is None:
-                    changed.append(identifier)
+        if len(prepared) != len(candidates):
+            raise IntegrityError("incomplete consolidation preparation")
+        for offset in range(0, len(prepared), _PAGE_SIZE):
+            page = prepared[offset : offset + _PAGE_SIZE]
+            changed = [item.memory_id for item in page if item.action is not None]
             rows = {row["memory_id"]: row for row in self._rows(db, changed)} if changed else {}
             if len(rows) != len(changed):
                 raise _SnapshotChanged
             for item in page:
-                yield item, rows.get(item.memory_id)
+                yield item.memory_id, item.action, rows.get(item.memory_id)
+
+    @staticmethod
+    def _write_members(
+        connection: sqlite3.Connection,
+        consolidation_id: str,
+        now: str,
+        dispositions: list[tuple[str, str | None, str, str]],
+        prepared: list[_Prepared] | None,
+    ) -> None:
+        # Canonical JSON sorts created_at first. Retained members have the
+        # same ID twice, so encode it once. The independent lifecycle verifier
+        # still recomputes the full object with content_hash.
+        prefix = (
+            '{"created_at":'
+            + canonical_json(now)
+            + ',"disposition":"retained","reason":"retained","result_memory_id":'
+        ).encode()
+        sql = """INSERT INTO memory_consolidation_members(
+            member_id, consolidation_id, source_memory_id, result_memory_id,
+            disposition, reason, state_hash, created_at) VALUES """
+        # 512 bind parameters at most. Never commit a partial page.
+        for offset in range(0, len(dispositions), _PAGE_SIZE):
+            page = dispositions[offset : offset + _PAGE_SIZE]
+            values: list[str | None] = []
+            for index, (source, result, disposition, reason) in enumerate(page, offset):
+                receipt = None
+                if prepared is not None:
+                    if prepared[index].memory_id != source:
+                        raise IntegrityError("consolidation plan order changed")
+                    receipt = prepared[index].receipt
+                if disposition == reason == "retained" and source == result:
+                    encoded = canonical_json(source).encode()
+                    digest = hashlib.sha256(
+                        prefix + encoded + b',"source_memory_id":' + encoded + b"}"
+                    ).hexdigest()
+                else:
+                    digest = content_hash(
+                        {
+                            "source_memory_id": source,
+                            "result_memory_id": result,
+                            "disposition": disposition,
+                            "reason": reason,
+                            "created_at": now,
+                        }
+                    )
+                values.extend(
+                    (
+                        receipt or new_id("mconmember"),
+                        consolidation_id,
+                        source,
+                        result,
+                        disposition,
+                        reason,
+                        digest,
+                        now,
+                    )
+                )
+            connection.execute(sql + ",".join(["(?,?,?,?,?,?,?,?)"] * len(page)), values)
 
     def _commit(self, key: str, candidates: _Plan) -> str | None:
         archived: list[str] = []
@@ -369,6 +473,11 @@ class MemoryConsolidator:
         active_count = len(candidates)
         reviewed_count = len(candidates)
         with self._apply_snapshot(candidates) as (connection, prepared):
+            if reviewed_count >= 16384:
+                # Random receipt keys touch many index leaves. Keep the hot set
+                # local to this short-lived writer, without disabling spill or
+                # changing the database durability/checkpoint policy.
+                connection.execute("PRAGMA main.cache_size=-32768")
             if (
                 connection.execute(
                     "SELECT 1 FROM memory_consolidation_runs WHERE subject_id = ? "
@@ -412,12 +521,12 @@ class MemoryConsolidator:
                 event_id=None,
             )
             dispositions: list[tuple[str, str | None, str, str]] = []
-            for candidate, row in self._apply_rows(connection, candidates, prepared):
-                if row is None:
-                    dispositions.append(
-                        (candidate.memory_id, candidate.memory_id, "retained", "retained")
-                    )
+            for identifier, candidate, row in self._apply_rows(connection, candidates, prepared):
+                if candidate is None:
+                    dispositions.append((identifier, identifier, "retained", "retained"))
                     continue
+                if row is None:
+                    raise _SnapshotChanged
                 # The fingerprint proves equality with the validated snapshot.
                 # Do not rebuild a full record for an unchanged member.
                 age_days = max(
@@ -566,38 +675,7 @@ class MemoryConsolidator:
                     now,
                 ),
             )
-            # Stream members in the original order. A failed insert rolls back
-            # all prior rows, the parent receipt and every memory revision.
-            connection.executemany(
-                """INSERT INTO memory_consolidation_members(
-                    member_id, consolidation_id, source_memory_id, result_memory_id,
-                    disposition, reason, state_hash, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    (
-                        (prepared[index][1] if prepared is not None else None)
-                        or new_id("mconmember"),
-                        consolidation_id,
-                        source_id,
-                        result_id,
-                        disposition,
-                        reason,
-                        content_hash(
-                            {
-                                "source_memory_id": source_id,
-                                "result_memory_id": result_id,
-                                "disposition": disposition,
-                                "reason": reason,
-                                "created_at": now,
-                            }
-                        ),
-                        now,
-                    )
-                    for index, (source_id, result_id, disposition, reason) in enumerate(
-                        dispositions
-                    )
-                ),
-            )
+            self._write_members(connection, consolidation_id, now, dispositions, prepared)
         return f"memory_consolidation_{status}"
 
     @staticmethod
