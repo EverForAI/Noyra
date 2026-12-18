@@ -1439,3 +1439,152 @@ def test_cooperative_time_sensitive_rows_always_take_writer(case: Case) -> None:
             store.verify_lifecycle_integrity(case.subject)
         finally:
             w.discard_plan()
+
+
+@pytest.mark.parametrize("fault", ["normal", "rollback", "tamper", "restart", "action", "off"])
+def test_retained_delta_history(case: Case, fault: str, tmp_path: Path) -> None:
+    import sqlite3
+    import time
+
+    from noyra.core.at_rest import BackupKeyring, EncryptedBackupManager
+    from noyra.core.memory_receipts import LOGICAL_MEMBERS, verify_deltas
+    from noyra.core.runtime_export import RuntimeLogExporter
+    from noyra.interaction.erasure import _review_memory_consolidation_lineage
+    from noyra.interaction.reflection_lineage import _memory_counts
+
+    first = case.memory("first")
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        incremental=True,
+        delta_receipts=fault != "off",
+        interval_seconds=60,
+    )
+    with patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            case.now += timedelta(seconds=60)
+            case.memory("FIRST" if fault == "action" else "second")
+            if fault == "restart":
+                w.discard_plan()
+            if fault == "rollback":
+                before = snapshot(case)
+                with case.database.transaction() as c:
+                    c.execute(
+                        "CREATE TRIGGER stop_delta BEFORE INSERT ON memory_receipt_deltas "
+                        "BEGIN SELECT RAISE(ABORT,'stop'); END"
+                    )
+                with pytest.raises(sqlite3.IntegrityError, match="stop"):
+                    w.run_due()
+                assert snapshot(case) == before
+                return
+            assert w.run_due() == (
+                "memory_consolidation_committed"
+                if fault == "action"
+                else "memory_consolidation_no_change"
+            )
+            with case.database.read_transaction() as c:
+                assert (
+                    c.execute(LOGICAL_MEMBERS + "SELECT count(*) FROM logical_members").fetchone()[
+                        0
+                    ]
+                    == 3
+                )
+                count = c.execute("SELECT count(*) FROM memory_receipt_deltas").fetchone()[0]
+                assert count == int(fault in {"normal", "tamper"})
+                assert (
+                    c.execute("SELECT count(*) FROM memory_consolidation_members").fetchone()[0]
+                    == 3 - count
+                )
+                verify_deltas(c, case.subject)
+            MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+            if fault == "tamper":
+                with case.database.transaction() as c:
+                    c.execute("DROP TRIGGER memory_receipt_delta_update")
+                    c.execute("UPDATE memory_receipt_deltas SET evidence_hash=printf('%064d',0)")
+                with pytest.raises(IntegrityError, match="delta hash"):
+                    MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+            if fault == "normal":
+                with case.database.read_transaction() as c:
+                    assert _review_memory_consolidation_lineage(
+                        c, case.subject, {first.memory_id}, time.monotonic() + 10
+                    ) == (set(), {})
+                    counts = _memory_counts(
+                        c, case.subject, {first.memory_id}, 100, time.monotonic() + 10
+                    )
+                    assert counts["memory_consolidations_using_lineage"] == 2
+                assert (
+                    RuntimeLogExporter(case.database).export(case.subject, actor="test").row_count
+                    > 0
+                )
+                w.discard_plan()
+                key = tmp_path.parent / (tmp_path.name + ".key")
+                BackupKeyring.initialize(key)
+                manager = EncryptedBackupManager(tmp_path, key)
+                archive = tmp_path.parent / (tmp_path.name + ".noyra-backup")
+                manager.create(archive)
+                restored = manager.restore(archive, tmp_path.parent / (tmp_path.name + "-restored"))
+                MemoryStore(Database(restored / "noyra.sqlite3")).verify_lifecycle_integrity(
+                    case.subject
+                )
+        finally:
+            w.discard_plan()
+
+
+def test_delta_matches_full_and_rebases_without_chaining(case: Case, tmp_path: Path) -> None:
+    import sqlite3
+
+    from noyra.core.memory_receipts import LOGICAL_MEMBERS, verify_deltas
+
+    case.memory("first")
+    target = Database(tmp_path / "full.sqlite3")
+    delta = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        interval_seconds=0,
+        incremental=True,
+        delta_receipts=True,
+    )
+    with patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1):
+        try:
+            for i in range(8):
+                if i:
+                    case.now += timedelta(seconds=60)
+                    case.memory(f"second-{i}")
+                with case.database.connection() as c, target.connection() as other:
+                    c.backup(other)
+                full = MemoryConsolidator(
+                    target, case.subject, clock=case.clock, interval_seconds=0
+                )
+                assert full.run_due() == delta.run_due() == "memory_consolidation_no_change"
+
+                def members(worker: MemoryConsolidator) -> list[tuple[Any, ...]]:
+                    last = worker.latest()
+                    assert last is not None
+                    with worker.database.read_transaction() as db:
+                        verify_deltas(db, case.subject)
+                        return [
+                            tuple(r)
+                            for r in db.execute(
+                                LOGICAL_MEMBERS
+                                + "SELECT source_memory_id,result_memory_id,disposition,"
+                                "reason,created_at FROM logical_members "
+                                "WHERE consolidation_id=? ORDER BY source_memory_id",
+                                (last.consolidation_id,),
+                            )
+                        ]
+
+                assert members(full) == members(delta)
+            with case.database.transaction() as c:
+                assert tuple(
+                    c.execute(
+                        "SELECT count(*),count(DISTINCT baseline_id) FROM memory_receipt_deltas"
+                    ).fetchone()
+                ) == (6, 1)
+                with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                    c.execute("DELETE FROM memory_receipt_deltas")
+            MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+        finally:
+            delta.discard_plan()

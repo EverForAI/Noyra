@@ -109,6 +109,15 @@ _REVIEWED_SCHEMA_PAIRS: tuple[RecoverySchemaPair, ...] = (
         "831e5e2019db93adbd8f48f3d21c0c0d4fed98d185a2158c478f0020f89eca5e",
         "712899cb5719568a995418cd14be9e497769cd0d7d8807dae815e6f1f6a1e333",
     ),
+    # v128 adds empty receipt metadata; existing workflow evidence is unchanged.
+    RecoverySchemaPair(
+        127,
+        "31a93bcd0dcc6ad390fe0a6532229b6277ae9cb87fbd7888e07cb0f6f6c2c69d",
+        128,
+        "5316ece35ebc1cfd6ad302f7d951cc77ee065f7abe983050c5c312afbb8395ef",
+        "52db1d0afc223a4bbaf6f1d65b506d46e7073159088134e3300c57420a3bafa8",
+        "70622583bf36e0437541d9cb889be54f79df0aad20db1fd1a0f35476b72c2e71",
+    ),
     # v127 adds disposable maintenance hints, not workflow evidence.
     RecoverySchemaPair(
         126,

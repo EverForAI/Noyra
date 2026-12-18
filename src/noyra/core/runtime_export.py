@@ -807,6 +807,12 @@ _OWNERSHIP_GRAPHS[127] = {
 }
 
 
+_OWNERSHIP_GRAPHS[128] = {
+    **_OWNERSHIP_GRAPHS[127],
+    "memory_receipt_deltas": _OWNERSHIP_GRAPHS[127]["memory_consolidation_members"],
+}
+
+
 @dataclass(frozen=True)
 class RuntimeExportArtifact:
     filename: str
@@ -911,6 +917,14 @@ class RuntimeLogExporter:
                                 }
                             )
                             continue
+                        if table == "memory_receipt_deltas":
+                            from .memory_receipts import verify_deltas
+
+                            verify_deltas(
+                                connection,
+                                subject_id,
+                                checkpoint=control.checkpoint if control is not None else None,
+                            )
                         expected_rows = self._expected_rows(connection, table, subject_id, rule)
                         referential_gaps = self._referential_gap_count(
                             connection,

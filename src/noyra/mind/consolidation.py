@@ -20,6 +20,7 @@ from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
 from noyra.core.memory_maintenance import PlanBoundary, acknowledge_in_transaction, plan_boundary
+from noyra.core.memory_receipts import membership, seal
 from noyra.core.private_sources import assert_private_inputs_available
 from noyra.core.source_provenance import MAX_SOURCE_EVENT_IDS
 from noyra.core.types import canonical_json, content_hash, new_id, utc_now
@@ -60,6 +61,8 @@ class _Prepared:
     # retained row. The same index binds receipts to the verified traversal.
     def __init__(self) -> None:
         self.rows: list[str | _Entry] = []
+        self.root: str | None = None
+        self.inherit = 0
         # One random namespace per round keeps inserts on adjacent PK leaves.
         # Retain the 32-hex wire shape; these are opaque internal IDs, not secrets.
         self.prefix = "mconmember_" + uuid.uuid4().hex[:24]
@@ -82,6 +85,7 @@ class _Plan:
         self.key = key
         self.generation: str | None = None
         self.water = -1
+        self.full_receipts: tuple[str, int, str, int] | None = None
         self.anchor: str | None = None
         self.idle_checks = 0
         self.checked_at: float | None = None
@@ -178,6 +182,7 @@ class MemoryConsolidator:
         incremental: bool = False,
         protected_pages: bool = False,
         cooperative: bool = False,
+        delta_receipts: bool = False,
     ):
         self.database = database
         self.subject_id = subject_id
@@ -192,6 +197,7 @@ class MemoryConsolidator:
         self.incremental = incremental
         self.protected_pages = protected_pages and incremental
         self.cooperative = cooperative and incremental
+        self.delta_receipts = delta_receipts and incremental
         self._yielded_key: str | None = None
         self._yield_until = 0.0
         self._idle_checks = 0
@@ -707,6 +713,28 @@ class MemoryConsolidator:
                         if retained:
                             self._parse_time(row["updated_at"])
                         prepared.append(item, retained)
+                    if (
+                        self.delta_receipts
+                        and prepared.rows
+                        and all(isinstance(item, str) for item in prepared.rows)
+                    ):
+                        prepared.root = membership(
+                            item for item in prepared.rows if isinstance(item, str)
+                        )
+                        baseline = candidates.full_receipts
+                        if baseline is not None and candidates.refresh_input is not None:
+                            _, count, digest, uses = baseline
+                            if (
+                                uses < 6
+                                and count < len(prepared.rows) <= count + 4096
+                                and membership(
+                                    item
+                                    for i, item in enumerate(prepared.rows)
+                                    if i < count and isinstance(item, str)
+                                )
+                                == digest
+                            ):
+                                prepared.inherit = count
                     self._elapsed("prepare_ms", validation_start)
                     if self._can_wait(db, candidates, prepared):
                         raise _IdleCheck
@@ -1084,8 +1112,48 @@ class MemoryConsolidator:
                 ),
             )
             receipts = time.perf_counter()
-            self._write_members(connection, consolidation_id, now, dispositions, prepared)
+            base = candidates.full_receipts
+            next_base = None
+            if (
+                status == "no_change"
+                and prepared is not None
+                and prepared.root is not None
+                and len(dispositions) == len(prepared.rows)
+                and all(a == b for a, b in zip(dispositions, prepared.rows, strict=True))
+            ):
+                if prepared.inherit and base is not None:
+                    base_id, count, root, uses = base
+                    # Only omit an exact retained prefix, never an action. Persist the
+                    # suffix and its direct full-baseline binding in this transaction.
+                    suffix = _Prepared()
+                    suffix.rows = prepared.rows[count:]
+                    self._write_members(
+                        connection, consolidation_id, now, dispositions[count:], suffix
+                    )
+                    connection.execute(
+                        "INSERT INTO memory_receipt_deltas VALUES (?,?,?,?)",
+                        (
+                            consolidation_id,
+                            base_id,
+                            count,
+                            seal(
+                                self.subject_id,
+                                consolidation_id,
+                                base_id,
+                                count,
+                                now,
+                                prepared.root,
+                            ),
+                        ),
+                    )
+                    next_base = (base_id, count, root, uses + 1)
+                else:
+                    self._write_members(connection, consolidation_id, now, dispositions, prepared)
+                    next_base = (consolidation_id, reviewed_count, prepared.root, 0)
+            else:
+                self._write_members(connection, consolidation_id, now, dispositions, prepared)
             self._elapsed("receipts_ms", receipts)
+        candidates.full_receipts = next_base
         candidates.anchor = consolidation_id if status == "no_change" else None
         candidates.idle_checks = 0
         candidates.checked_at = None

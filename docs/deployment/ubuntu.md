@@ -506,6 +506,8 @@ NOYRA_PROTECTED_MEMORY_PAGES=false
 # Opt in only if read-only scheduling checks between full rounds are acceptable.
 # Requires incremental planning. Off preserves the original receipt cadence.
 NOYRA_COOPERATIVE_MEMORY_MAINTENANCE=false
+# Experimental; requires incremental planning and schema 128.
+NOYRA_DELTA_MEMORY_RECEIPTS=false
 NOYRA_MEMORY_CONSOLIDATION_INTERVAL_SECONDS=86400
 NOYRA_MEMORY_STALE_AFTER_DAYS=30
 NOYRA_MEMORY_ARCHIVE_AFTER_DAYS=180
@@ -1000,7 +1002,7 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   After a full no-change round, the same process may recheck an unchanged snapshot
   without starting a new round. This is **not** receipt deduplication: no synthetic
   success, event, acknowledgement or durable evidence is produced by a scheduling
-  check. Every actual round still writes its complete set of member receipts.
+  check. Every actual round still requires complete logical member evidence.
   The operator summary distinguishes `verified_idle` from `completed`. Only rows
   proven retained independently of age qualify. Pending work, a lost baseline,
   restart, freeze or generation change prevents reuse. At most six consecutive
@@ -1010,6 +1012,20 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   head start once per predecessor before normal serialized fallback. This does
   not bound the duration of the subsequent write transaction. Switch off for
   strict per-interval evidence; restart to apply. No schema change is needed.
+  Schema 128 adds optional one-hop receipt storage. With delta writes enabled,
+  a fully retained large round can refer to the exact ordered prefix from an
+  earlier fully retained round in the same process. Up to 4096 additional rows
+  are written in full (including previous additions); after six uses the next
+  round establishes a fresh baseline. Actions, missing baselines, reordering,
+  removals or larger changes fall back to full receipts. No prior rows are deleted.
+  The runtime export contains physical rows plus `memory_receipt_deltas`.
+  For a delta, concatenate the referenced full run and its own suffix, each
+  ordered by member ID. Inherited members preserve their source receipt hash and
+  timestamp; the new seal binds subject, both runs, prefix count, child time and
+  SHA-256 of the ordered length-prefixed UTF-8 source IDs (retained-v1).
+  `reviewed_count` counts logical members, not only newly inserted rows. Only
+  enable with compatible consumers. Privacy review limits still apply to the
+  expanded history. Turning off writes leaves validation and expansion enabled.
   Prepared receipt IDs use a random round prefix and a traversal ordinal. Treat
   member IDs as opaque identifiers, not authorization tokens or timestamps.
 - Proactive social cognition considers one known human relationship at a time, only after a channel

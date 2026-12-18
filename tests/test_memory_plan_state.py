@@ -220,3 +220,25 @@ def test_failed_reset_cannot_publish_or_damage_original(tmp_path: Path) -> None:
     )
     assert boundary(restored).generation != prior.generation
     assert not boundary(restored).pending
+
+
+def test_receipt_upgrade_preserves_v127_after_interruption(tmp_path: Path) -> None:
+    path = tmp_path / "db"
+    with patch.object(database, "CURRENT_SCHEMA_VERSION", 127):
+        old = Database(path, strict_schema_contract=True)
+        add(old)
+        before = boundary(old)
+    execute = Database._execute_sql_script
+
+    def interrupt(c: sqlite3.Connection, script: str) -> None:
+        execute(c, script)
+        if script == database.MIGRATIONS[128]:
+            raise RuntimeError("interrupt 128")
+
+    with (
+        patch.object(Database, "_execute_sql_script", side_effect=interrupt),
+        pytest.raises(RuntimeError, match="interrupt 128"),
+    ):
+        Database(path)
+    old.assert_schema_contract()
+    assert boundary(Database(path, strict_schema_contract=True)) == before

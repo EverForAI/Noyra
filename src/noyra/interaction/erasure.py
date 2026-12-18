@@ -2988,16 +2988,29 @@ def _review_memory_consolidation_lineage(
     """Follow deterministic consolidation links; never infer from memory text."""
     if not seeds:
         return set(), {}
+    from noyra.core.errors import PayloadLimitError
+    from noyra.core.memory_receipts import LOGICAL_MEMBERS, verify_deltas
     from noyra.mind.consolidation import MemoryConsolidator
     from noyra.mind.memory import MemoryStore
 
+    try:
+        inherited = verify_deltas(connection, subject, limit=MAX_ERASURE_ROWS, deadline=deadline)
+    except PayloadLimitError as exc:
+        raise ErasureReviewRequired("private_erasure_scope_exceeds_limit") from exc
     review_required = "memory_consolidation_review_required"
     rows = connection.execute(
-        "SELECT m.consolidation_id,m.member_id,m.source_memory_id,m.result_memory_id,"
+        (
+            LOGICAL_MEMBERS
+            if inherited
+            else "WITH logical_members AS (SELECT m.*,1 AS segment, "
+            "m.rowid AS ordinal,m.created_at AS proof_time FROM memory_consolidation_members m) "
+        )
+        + "SELECT m.proof_time,m.consolidation_id,m.member_id,"
+        "m.source_memory_id,m.result_memory_id,"
         "m.disposition,m.reason,m.state_hash AS member_hash,m.created_at AS member_created_at "
-        "FROM memory_consolidation_members m JOIN memory_consolidation_runs r "
+        "FROM logical_members m JOIN memory_consolidation_runs r "
         "ON r.consolidation_id=m.consolidation_id WHERE r.subject_id=? "
-        "ORDER BY r.rowid,m.rowid LIMIT ?",
+        "ORDER BY r.rowid,m.segment,m.ordinal LIMIT ?",
         (subject, MAX_ERASURE_ROWS + 1),
     ).fetchall()
     if len(rows) > MAX_ERASURE_ROWS:
@@ -3077,7 +3090,7 @@ def _review_memory_consolidation_lineage(
                     "result_memory_id": result_id,
                     "disposition": disposition,
                     "reason": member["reason"],
-                    "created_at": member["member_created_at"],
+                    "created_at": member["proof_time"],
                 }
             )
             if member["member_hash"] != expected_member_hash:

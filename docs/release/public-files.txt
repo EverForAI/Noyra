@@ -637,6 +637,7 @@ src/noyra/core/locking.py
 src/noyra/core/maintenance_evidence.py
 src/noyra/core/managed_data_root.py
 src/noyra/core/memory_maintenance.py
+src/noyra/core/memory_receipts.py
 src/noyra/core/model_admission.py
 src/noyra/core/operator_controls.py
 src/noyra/core/participant_schema.py
