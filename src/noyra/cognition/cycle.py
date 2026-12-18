@@ -254,6 +254,7 @@ class CognitionCycle:
             planning_batch=1024,
             incremental=self.settings.incremental_memory_planning,
             protected_pages=self.settings.protected_memory_pages,
+            cooperative=self.settings.cooperative_memory_maintenance,
         )
         self.memory_integrator = SemanticMemoryIntegrator(
             kernel.database,

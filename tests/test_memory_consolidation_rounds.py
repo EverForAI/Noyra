@@ -1271,3 +1271,171 @@ def test_prepared_receipts_preserve_order_hashes_and_atomicity() -> None:
         ] == 2 * len(ids)
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("change", ["none", "append", "freeze", "restart", "clock_jump"])
+def test_cooperative_idle_checks_do_not_claim_a_round(case: Case, change: str) -> None:
+    case.memory("stable")
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        interval_seconds=60,
+        incremental=True,
+        cooperative=True,
+    )
+    with (
+        patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1),
+        patch("noyra.mind.consolidation.time.monotonic", return_value=1000) as clock,
+    ):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            before = snapshot(case)
+            success = w.observation()["last_success_at"]
+            case.now += timedelta(seconds=60)
+            with patch.object(w, "_write_members", side_effect=AssertionError("idle write")):
+                assert w.run_due() is None
+            assert w.observation()["status"] == "verified_idle"
+            assert w.observation()["last_success_at"] == success
+            assert snapshot(case) == before
+            with patch.object(w, "_recheck_pages", side_effect=AssertionError("hot loop")):
+                assert w.run_due() is None
+            if change == "none":
+                for i in range(2, 7):
+                    clock.return_value += 60
+                    case.now += timedelta(seconds=60)
+                    assert w.run_due() is None
+                    assert w.observation()["idle_checks"] == i
+                assert snapshot(case) == before
+                clock.return_value += 60
+                case.now += timedelta(seconds=60)
+            elif change == "append":
+                case.memory("new")
+            elif change == "freeze":
+                with case.database.transaction() as c:
+                    c.execute("UPDATE memory_plan_state SET frozen=1")
+                assert w.run_due() is None and w._baseline is None
+                assert w.observation()["status"] == "suspended"
+                return
+            elif change == "restart":
+                w.discard_plan()
+            else:
+                case.now += timedelta(days=8)
+            assert w.run_due() == "memory_consolidation_no_change"
+            assert w.observation()["idle_checks"] == 0
+            assert len(snapshot(case)["memory_consolidation_runs"]) == 2
+            MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+        finally:
+            w.discard_plan()
+
+
+def test_cooperative_writer_yields_once_then_revalidates(case: Case) -> None:
+    from collections.abc import Iterator
+
+    case.memory("stable")
+    w = MemoryConsolidator(
+        case.database, case.subject, clock=case.clock, incremental=True, cooperative=True
+    )
+    original = w._recheck_pages
+
+    def contend(*args: Any) -> Iterator[Any]:
+        yield from original(*args)
+        EventStore(case.database).append(case.subject, "experience", "test", {})
+
+    with (
+        patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1),
+        patch("noyra.mind.consolidation.time.monotonic", return_value=1000) as clock,
+        patch.object(w, "_recheck_pages", side_effect=contend) as checks,
+        patch.object(w, "_compare_snapshots", wraps=w._compare_snapshots) as compare,
+    ):
+        try:
+            assert w.run_due() is None and w.latest() is None
+            assert w.observation()["writer_retry_seconds"] == 30
+            assert w.run_due() is None and checks.call_count == 1 and not compare.called
+            clock.return_value += 30
+            assert w.run_due() == "memory_consolidation_no_change"
+            assert compare.call_count == 1
+            MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+        finally:
+            w.discard_plan()
+
+
+def test_cooperative_setting_requires_incremental(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from noyra.cognition.settings import CognitionSettings
+
+    monkeypatch.delenv("NOYRA_COOPERATIVE_MEMORY_MAINTENANCE", raising=False)
+    assert not CognitionSettings.from_env().cooperative_memory_maintenance
+    monkeypatch.setenv("NOYRA_COOPERATIVE_MEMORY_MAINTENANCE", "true")
+    assert CognitionSettings.from_env().cooperative_memory_maintenance
+    assert not MemoryConsolidator(case.database, case.subject, cooperative=True).cooperative
+
+
+@pytest.mark.parametrize("change", ["append", "freeze", "competing_round"])
+def test_cooperative_rechecks_boundary_after_read(case: Case, change: str) -> None:
+    case.memory("stable")
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        incremental=True,
+        cooperative=True,
+        interval_seconds=60,
+    )
+    original = w._can_wait
+
+    def intervene(*args: Any) -> bool:
+        assert original(*args)
+        if change == "append":
+            case.memory("added during check")
+        elif change == "freeze":
+            with case.database.transaction() as c:
+                c.execute("UPDATE memory_plan_state SET frozen=1")
+        else:
+            assert case.worker().run_due() == "memory_consolidation_no_change"
+        return True
+
+    with patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            case.now += timedelta(seconds=60)
+            with patch.object(w, "_can_wait", side_effect=intervene):
+                assert w.run_due() is None
+            assert w.observation()["status"] == "retry" and w._baseline is None
+            assert len(snapshot(case)["memory_consolidation_runs"]) == (
+                2 if change == "competing_round" else 1
+            )
+        finally:
+            w.discard_plan()
+
+
+def test_cooperative_time_sensitive_rows_always_take_writer(case: Case) -> None:
+    event = EventStore(case.database).append(case.subject, "experience", "fixture", {})
+    store = MemoryStore(case.database, clock=case.clock)
+    store.create(
+        case.subject,
+        "episodic",
+        "age",
+        salience=0.1,
+        confidence=0.2,
+        source_event_ids=(event.event_id,),
+    )
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        incremental=True,
+        cooperative=True,
+        interval_seconds=60,
+        minimum_active_memories=0,
+        archive_after_days=1,
+    )
+    with patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            case.now += timedelta(seconds=60)
+            assert w.run_due() == "memory_consolidation_no_change"
+            store.verify_lifecycle_integrity(case.subject)
+        finally:
+            w.discard_plan()

@@ -503,6 +503,9 @@ NOYRA_INCREMENTAL_MEMORY_PLANNING=false
 # Requires incremental planning. Only a dedicated LUKS data mount with private
 # directories is eligible. Otherwise use bounded RAM, never system temp files.
 NOYRA_PROTECTED_MEMORY_PAGES=false
+# Opt in only if read-only scheduling checks between full rounds are acceptable.
+# Requires incremental planning. Off preserves the original receipt cadence.
+NOYRA_COOPERATIVE_MEMORY_MAINTENANCE=false
 NOYRA_MEMORY_CONSOLIDATION_INTERVAL_SECONDS=86400
 NOYRA_MEMORY_STALE_AFTER_DAYS=30
 NOYRA_MEMORY_ARCHIVE_AFTER_DAYS=180
@@ -993,6 +996,20 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   not an exact lock duration. `writer_window_ms` measures from successful writer
   admission through commit (including any snapshot comparison and context cleanup),
   not SQLite's exact lock lifetime. Missing phases are not measured zeros.
+  Cooperative scheduling is opt-in and applies to optimistic large plans only.
+  After a full no-change round, the same process may recheck an unchanged snapshot
+  without starting a new round. This is **not** receipt deduplication: no synthetic
+  success, event, acknowledgement or durable evidence is produced by a scheduling
+  check. Every actual round still writes its complete set of member receipts.
+  The operator summary distinguishes `verified_idle` from `completed`. Only rows
+  proven retained independently of age qualify. Pending work, a lost baseline,
+  restart, freeze or generation change prevents reuse. At most six consecutive
+  checks are allowed, with a full round due by the seventh interval or seven days
+  (whichever comes first, without shortening longer configured intervals).
+  On writer promotion contention, `yielded` allows business writes a 30-second
+  head start once per predecessor before normal serialized fallback. This does
+  not bound the duration of the subsequent write transaction. Switch off for
+  strict per-interval evidence; restart to apply. No schema change is needed.
   Prepared receipt IDs use a random round prefix and a traversal ordinal. Treat
   member IDs as opaque identifiers, not authorization tokens or timestamps.
 - Proactive social cognition considers one known human relationship at a time, only after a channel

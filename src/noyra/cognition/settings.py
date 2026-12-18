@@ -77,6 +77,7 @@ class CognitionSettings(BaseModel):
     max_belief_confidence_delta: float = Field(default=0.15, ge=0.01, le=0.3)
     incremental_memory_planning: bool = False
     protected_memory_pages: bool = False
+    cooperative_memory_maintenance: bool = False
     memory_consolidation_interval_seconds: float = Field(default=86_400, ge=60, le=2_592_000)
     memory_stale_after_days: float = Field(default=30, ge=1, le=3_650)
     memory_archive_after_days: float = Field(default=180, ge=7, le=7_300)
@@ -230,6 +231,9 @@ class CognitionSettings(BaseModel):
                     ),
                     "max_belief_confidence_delta": os.getenv(
                         "NOYRA_MAX_BELIEF_CONFIDENCE_DELTA", "0.15"
+                    ),
+                    "cooperative_memory_maintenance": os.getenv(
+                        "NOYRA_COOPERATIVE_MEMORY_MAINTENANCE", "false"
                     ),
                     "protected_memory_pages": os.getenv("NOYRA_PROTECTED_MEMORY_PAGES", "false"),
                     "incremental_memory_planning": os.getenv(

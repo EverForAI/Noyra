@@ -1584,3 +1584,15 @@ test("memory maintenance separates resource deferral from autonomy and clears st
   sandbox.renderRuntimeObservation(data,{});
   assert.doesNotMatch(summary.innerHTML,/共享预算不足|连续资源延期/);
 });
+
+test("cooperative scheduling distinguishes read-only checks and writer delays", () => {
+  const {sandbox,nodes}=observationContext();
+  const data={format:"noyra-runtime-observation/v1",database_observation:"ok",cognition:{enabled:true},lifecycle:"active",autonomy:{status:"running",blockers:[]}};
+  sandbox.renderRuntimeObservation({...data,memory_maintenance:{status:"verified_idle",idle_checks:3}},{});
+  const summary=nodes.get("#cognition-summary");
+  assert.match(summary.innerHTML,/只读复核无变化，未新增整理轮次/);
+  assert.match(summary.innerHTML,/3 次/);
+  sandbox.renderRuntimeObservation({...data,memory_maintenance:{status:"yielded",writer_retry_seconds:17}},{});
+  assert.match(summary.innerHTML,/最早 17 秒后重试/);
+  assert.doesNotMatch(summary.innerHTML,/只读复核/);
+});

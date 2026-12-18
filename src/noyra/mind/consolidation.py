@@ -34,6 +34,14 @@ _OPTIMISTIC_MIN_ROWS = 1024
 _MAX_RESIDENT_BYTES = 64 * 1024 * 1024
 
 
+class _IdleCheck(Exception):
+    """Scheduling only: no new round, receipt, acknowledgement or success."""
+
+
+class _YieldWriter(Exception):
+    """One bounded courtesy delay before the serialized fallback."""
+
+
 class _SnapshotChanged(Exception):
     """The selected plan no longer describes the active memory set."""
 
@@ -74,6 +82,9 @@ class _Plan:
         self.key = key
         self.generation: str | None = None
         self.water = -1
+        self.anchor: str | None = None
+        self.idle_checks = 0
+        self.checked_at: float | None = None
         self.seal = -1
         self.refresh_input: PlanBoundary | None = None
         self.cursor: int | None = None
@@ -166,6 +177,7 @@ class MemoryConsolidator:
         planning_batch: int | None = None,
         incremental: bool = False,
         protected_pages: bool = False,
+        cooperative: bool = False,
     ):
         self.database = database
         self.subject_id = subject_id
@@ -179,6 +191,10 @@ class MemoryConsolidator:
         self.planning_batch = planning_batch
         self.incremental = incremental
         self.protected_pages = protected_pages and incremental
+        self.cooperative = cooperative and incremental
+        self._yielded_key: str | None = None
+        self._yield_until = 0.0
+        self._idle_checks = 0
         self._deferred_until = 0.0
         self._metrics_lock = threading.Lock()
         self._deferrals = 0
@@ -200,6 +216,8 @@ class MemoryConsolidator:
             self._plan.close()
             self._plan = None
         self._retry_whole = False
+        with self._metrics_lock:
+            self._idle_checks = 0
 
     def _new_plan(self, key: str) -> _Plan:
         if not self.protected_pages:
@@ -219,6 +237,10 @@ class MemoryConsolidator:
         with self._metrics_lock:
             return {
                 "status": self._status,
+                "idle_checks": self._idle_checks,
+                "writer_retry_seconds": max(0, math.ceil(self._yield_until - time.monotonic()))
+                if self._status == "yielded"
+                else 0,
                 "last_mode": self._mode,
                 "fallback_reason": self._fallback,
                 "consecutive_deferrals": self._deferrals,
@@ -255,6 +277,9 @@ class MemoryConsolidator:
             with self._metrics_lock:
                 if result in {"memory_consolidation_committed", "memory_consolidation_no_change"}:
                     self._success_at = utc_now()
+                    self._idle_checks = 0
+                    self._yielded_key = None
+                    self._yield_until = 0.0
                     self._deferrals = 0
                     self._status = "completed"
                 elif self._status == "running":
@@ -275,7 +300,8 @@ class MemoryConsolidator:
         if self.incremental:
             with self.database.read_transaction() as c:
                 state = c.execute(
-                    "SELECT generation,frozen FROM memory_plan_state WHERE subject_id=?",
+                    "SELECT generation,frozen,sequence,acknowledged,rebuild_required,"
+                    "pending_count,overflow FROM memory_plan_state WHERE subject_id=?",
                     (self.subject_id,),
                 ).fetchone()
             if state is None or state["frozen"]:
@@ -288,6 +314,29 @@ class MemoryConsolidator:
                 p is not None and p.generation != generation for p in (self._plan, self._baseline)
             ):
                 self.discard_plan()
+            base = self._baseline
+            if due and self.cooperative:
+                if self._yielded_key == key and time.monotonic() < self._yield_until:
+                    with self._metrics_lock:
+                        self._status = "yielded"
+                    return None
+                if (
+                    base is not None
+                    and base.checked_at is not None
+                    and latest is not None
+                    and base.anchor == latest.consolidation_id
+                    and (
+                        self._parse_time(self.clock()) - self._parse_time(latest.created_at)
+                    ).total_seconds()
+                    < min(7 * self.interval_seconds, 7 * 86400)
+                    and time.monotonic() - base.checked_at < self.interval_seconds
+                    # New work must not be hidden by a previous idle check.
+                    and state["sequence"] == state["acknowledged"] == base.water
+                    and not state["rebuild_required"]
+                    and not state["pending_count"]
+                    and not state["overflow"]
+                ):
+                    return None
         if self._plan is not None and (not due or self._plan.key != key):
             self.discard_plan()
         if not due:
@@ -333,6 +382,31 @@ class MemoryConsolidator:
             }:
                 self._baseline = plan
             return result
+        except _IdleCheck:
+            # A writer may have advanced during the read. Never suppress a new
+            # generation, a privacy freeze or a competing completed round.
+            with self.database.read_transaction() as fresh:
+                assert_private_inputs_available(fresh)
+                if (
+                    plan_boundary(fresh, self.subject_id) != plan.refresh_input
+                    or self._round_key(self._latest_connection(fresh)) != key
+                ):
+                    with self._metrics_lock:
+                        self._status = "retry"
+                    return None
+            plan.idle_checks += 1
+            plan.checked_at = time.monotonic()
+            self._baseline = plan
+            with self._metrics_lock:
+                self._status = "verified_idle"
+                self._idle_checks = plan.idle_checks
+            return None
+        except _YieldWriter:
+            with self._metrics_lock:
+                self._yielded_key = key
+                self._yield_until = time.monotonic() + 30
+                self._status = "yielded"
+            return None
         except _SnapshotChanged:
             # Retry from one fresh snapshot next time, never in a tight loop.
             self._retry_whole = True
@@ -571,6 +645,39 @@ class MemoryConsolidator:
             before.close()
             after.close()
 
+    def _can_wait(self, db: sqlite3.Connection, plan: _Plan, prepared: _Prepared) -> bool:
+        # Only the unchanged plan retained after our own completed no-op can
+        # qualify. A notification is never proof: every fingerprint and action
+        # was rechecked in this same read snapshot, including clock-sensitive rows.
+        boundary = plan.refresh_input
+        if (
+            not self.cooperative
+            or plan.anchor is None
+            or boundary is None
+            or boundary.pending
+            or boundary.rebuild_required
+            or boundary.frozen
+            or boundary.sequence != plan.water
+            or plan.idle_checks >= 6
+            or self.interval_seconds <= 0
+            or self._deferrals
+            or not all(isinstance(row, str) for row in prepared.rows)
+        ):
+            return False
+        latest = self._latest_connection(db)
+        if (
+            latest is None
+            or latest.consolidation_id != plan.anchor
+            or latest.status != "no_change"
+            or latest.reviewed_count != len(prepared.rows)
+            or plan_boundary(db, self.subject_id) != boundary
+        ):
+            return False
+        elapsed = (
+            self._parse_time(self.clock()) - self._parse_time(latest.created_at)
+        ).total_seconds()
+        return self.interval_seconds <= elapsed < min(7 * self.interval_seconds, 7 * 86400)
+
     @contextmanager
     def _apply_snapshot(
         self, candidates: _Plan
@@ -601,6 +708,8 @@ class MemoryConsolidator:
                             self._parse_time(row["updated_at"])
                         prepared.append(item, retained)
                     self._elapsed("prepare_ms", validation_start)
+                    if self._can_wait(db, candidates, prepared):
+                        raise _IdleCheck
                     with current_commit_scope():
                         try:
                             # Acquire the writer without changing a single row.
@@ -615,6 +724,10 @@ class MemoryConsolidator:
                             db.commit()
                             self._elapsed("writer_window_ms", acquired)
                             return
+                    if self.cooperative and self._yielded_key != self._round_key(
+                        self._latest_connection(db)
+                    ):
+                        raise _YieldWriter
                     # A different WAL writer may have touched only unrelated
                     # data. Compare under BEGIN IMMEDIATE, then release the old
                     # reader *before* applying changes. Never pin a rollback-mode
@@ -973,6 +1086,9 @@ class MemoryConsolidator:
             receipts = time.perf_counter()
             self._write_members(connection, consolidation_id, now, dispositions, prepared)
             self._elapsed("receipts_ms", receipts)
+        candidates.anchor = consolidation_id if status == "no_change" else None
+        candidates.idle_checks = 0
+        candidates.checked_at = None
         self._elapsed("apply_commit_ms", writer_start)
         return f"memory_consolidation_{status}"
 
