@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from bisect import insort
@@ -35,6 +36,15 @@ class _Entry:
     fingerprint: bytes
     access_count: int
     keeper: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Prepared:
+    # Preserve the verified traversal order without holding a second copy of
+    # the content or fingerprint of every retained memory.
+    memory_id: str
+    receipt: str | None
+    action: _Entry | None
 
 
 class _Plan:
@@ -312,7 +322,7 @@ class MemoryConsolidator:
     @contextmanager
     def _apply_snapshot(
         self, candidates: _Plan
-    ) -> Iterator[tuple[sqlite3.Connection, list[tuple[str, str | None]] | None]]:
+    ) -> Iterator[tuple[sqlite3.Connection, list[_Prepared] | None]]:
         # A WAL read transaction can become a writer only if the snapshot is
         # still current. Only reuse preparation after promotion or exact comparison.
         if len(candidates) >= _OPTIMISTIC_MIN_ROWS:
@@ -337,7 +347,11 @@ class MemoryConsolidator:
                         if retained:
                             self._parse_time(row["updated_at"])
                         prepared.append(
-                            (item.memory_id, new_id("mconmember") if retained else None)
+                            _Prepared(
+                                item.memory_id,
+                                new_id("mconmember") if retained else None,
+                                None if retained else item,
+                            )
                         )
                     with current_commit_scope():
                         try:
@@ -377,25 +391,80 @@ class MemoryConsolidator:
         self,
         db: sqlite3.Connection,
         candidates: _Plan,
-        prepared: list[tuple[str, str | None]] | None,
-    ) -> Iterator[tuple[_Entry, sqlite3.Row | None]]:
+        prepared: list[_Prepared] | None,
+    ) -> Iterator[tuple[str, _Entry | None, sqlite3.Row | None]]:
         if prepared is None:
-            yield from self._recheck_pages(db, candidates)
+            for entry, row in self._recheck_pages(db, candidates):
+                yield entry.memory_id, entry, row
             return
-        positions = iter(prepared)
-        for page in candidates.pages():
-            changed = []
-            for item in page:
-                identifier, receipt = next(positions)
-                if identifier != item.memory_id:
-                    raise IntegrityError("consolidation plan order changed")
-                if receipt is None:
-                    changed.append(identifier)
+        if len(prepared) != len(candidates):
+            raise IntegrityError("incomplete consolidation preparation")
+        for offset in range(0, len(prepared), _PAGE_SIZE):
+            page = prepared[offset : offset + _PAGE_SIZE]
+            changed = [item.memory_id for item in page if item.action is not None]
             rows = {row["memory_id"]: row for row in self._rows(db, changed)} if changed else {}
             if len(rows) != len(changed):
                 raise _SnapshotChanged
             for item in page:
-                yield item, rows.get(item.memory_id)
+                yield item.memory_id, item.action, rows.get(item.memory_id)
+
+    @staticmethod
+    def _write_members(
+        connection: sqlite3.Connection,
+        consolidation_id: str,
+        now: str,
+        dispositions: list[tuple[str, str | None, str, str]],
+        prepared: list[_Prepared] | None,
+    ) -> None:
+        # Canonical JSON sorts created_at first. Retained members have the
+        # same ID twice, so encode it once. The independent lifecycle verifier
+        # still recomputes the full object with content_hash.
+        prefix = (
+            '{"created_at":'
+            + canonical_json(now)
+            + ',"disposition":"retained","reason":"retained","result_memory_id":'
+        ).encode()
+        sql = """INSERT INTO memory_consolidation_members(
+            member_id, consolidation_id, source_memory_id, result_memory_id,
+            disposition, reason, state_hash, created_at) VALUES """
+        # 512 bind parameters at most. Never commit a partial page.
+        for offset in range(0, len(dispositions), _PAGE_SIZE):
+            page = dispositions[offset : offset + _PAGE_SIZE]
+            values: list[str | None] = []
+            for index, (source, result, disposition, reason) in enumerate(page, offset):
+                receipt = None
+                if prepared is not None:
+                    if prepared[index].memory_id != source:
+                        raise IntegrityError("consolidation plan order changed")
+                    receipt = prepared[index].receipt
+                if disposition == reason == "retained" and source == result:
+                    encoded = canonical_json(source).encode()
+                    digest = hashlib.sha256(
+                        prefix + encoded + b',"source_memory_id":' + encoded + b"}"
+                    ).hexdigest()
+                else:
+                    digest = content_hash(
+                        {
+                            "source_memory_id": source,
+                            "result_memory_id": result,
+                            "disposition": disposition,
+                            "reason": reason,
+                            "created_at": now,
+                        }
+                    )
+                values.extend(
+                    (
+                        receipt or new_id("mconmember"),
+                        consolidation_id,
+                        source,
+                        result,
+                        disposition,
+                        reason,
+                        digest,
+                        now,
+                    )
+                )
+            connection.execute(sql + ",".join(["(?,?,?,?,?,?,?,?)"] * len(page)), values)
 
     def _commit(self, key: str, candidates: _Plan) -> str | None:
         archived: list[str] = []
@@ -452,12 +521,12 @@ class MemoryConsolidator:
                 event_id=None,
             )
             dispositions: list[tuple[str, str | None, str, str]] = []
-            for candidate, row in self._apply_rows(connection, candidates, prepared):
-                if row is None:
-                    dispositions.append(
-                        (candidate.memory_id, candidate.memory_id, "retained", "retained")
-                    )
+            for identifier, candidate, row in self._apply_rows(connection, candidates, prepared):
+                if candidate is None:
+                    dispositions.append((identifier, identifier, "retained", "retained"))
                     continue
+                if row is None:
+                    raise _SnapshotChanged
                 # The fingerprint proves equality with the validated snapshot.
                 # Do not rebuild a full record for an unchanged member.
                 age_days = max(
@@ -606,38 +675,7 @@ class MemoryConsolidator:
                     now,
                 ),
             )
-            # Stream members in the original order. A failed insert rolls back
-            # all prior rows, the parent receipt and every memory revision.
-            connection.executemany(
-                """INSERT INTO memory_consolidation_members(
-                    member_id, consolidation_id, source_memory_id, result_memory_id,
-                    disposition, reason, state_hash, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    (
-                        (prepared[index][1] if prepared is not None else None)
-                        or new_id("mconmember"),
-                        consolidation_id,
-                        source_id,
-                        result_id,
-                        disposition,
-                        reason,
-                        content_hash(
-                            {
-                                "source_memory_id": source_id,
-                                "result_memory_id": result_id,
-                                "disposition": disposition,
-                                "reason": reason,
-                                "created_at": now,
-                            }
-                        ),
-                        now,
-                    )
-                    for index, (source_id, result_id, disposition, reason) in enumerate(
-                        dispositions
-                    )
-                ),
-            )
+            self._write_members(connection, consolidation_id, now, dispositions, prepared)
         return f"memory_consolidation_{status}"
 
     @staticmethod

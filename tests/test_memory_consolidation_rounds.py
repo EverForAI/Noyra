@@ -590,6 +590,66 @@ def test_second_member_failure_rolls_back_batch_and_retries_once(case: Case) -> 
     MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
 
 
+def test_member_pages_are_atomic_and_canonical_across_tail(case: Case) -> None:
+    import sqlite3
+
+    from noyra.mind.consolidation import _PAGE_SIZE
+
+    store = MemoryStore(case.database, clock=case.clock)
+    event = EventStore(case.database).append(case.subject, "experience", "synthetic", {})
+    with case.database.transaction() as db:
+        for index in range(_PAGE_SIZE + 1):
+            store._create_connection(
+                db,
+                case.subject,
+                "semantic",
+                f"entry {index}",
+                salience=0.5,
+                confidence=0.8,
+                source_event_ids=(event.event_id,),
+            )
+        db.execute(f"""CREATE TRIGGER fail_tail BEFORE INSERT ON memory_consolidation_members
+            WHEN (SELECT COUNT(*) FROM memory_consolidation_members) = {_PAGE_SIZE}
+            BEGIN SELECT RAISE(ABORT, 'tail interrupted'); END""")
+    before = snapshot(case)
+    with patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1):
+        with pytest.raises(sqlite3.IntegrityError, match="tail interrupted"):
+            case.worker().run_due()
+        assert snapshot(case) == before
+        with case.database.transaction() as db:
+            db.execute("DROP TRIGGER fail_tail")
+        assert case.worker().run_due() == "memory_consolidation_no_change"
+    assert len(snapshot(case)["memory_consolidation_members"]) == _PAGE_SIZE + 1
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_retained_member_hash_matches_canonical_json_with_escaping() -> None:
+    import sqlite3
+
+    identifier = '记忆"\\\n🙂'
+    now = 'timestamp"\t'
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("""CREATE TABLE memory_consolidation_members(member_id,consolidation_id,
+            source_memory_id,result_memory_id,disposition,reason,state_hash,created_at)""")
+        MemoryConsolidator._write_members(
+            db, "test", now, [(identifier, identifier, "retained", "retained")], None
+        )
+        assert db.execute("SELECT state_hash FROM memory_consolidation_members").fetchone()[
+            0
+        ] == content_hash(
+            {
+                "created_at": now,
+                "source_memory_id": identifier,
+                "result_memory_id": identifier,
+                "reason": "retained",
+                "disposition": "retained",
+            }
+        )
+    finally:
+        db.close()
+
+
 def test_metadata_revisions_preserve_fts_but_text_and_status_still_refresh(case: Case) -> None:
     item = case.memory("originaltoken")
     store = MemoryStore(case.database, clock=case.clock)
