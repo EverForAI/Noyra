@@ -567,6 +567,8 @@ class RuntimeObserver:
             "model_sample": None,
             "waiting_sample": None,
             "queue_sample": {"status": "unavailable"},
+            "exploration": {"status": "unavailable"},
+            "research_trend": {"status": "unavailable"},
             "attention": None,
             "sleep": {"available": False},
             "evidence_capacity": {"available": False, "blocked": None, "blocking_tables": []},
@@ -625,6 +627,8 @@ class RuntimeObserver:
                 recovery = read_recovery(connection, self.subject_id)
                 try:
                     schedule = ScheduleState.read_connection(connection, self.subject_id)
+                    schedule.pop("world_rotation", None)
+                    schedule.pop("advice_rotation", None)
                 except sqlite3.OperationalError:
                     # A pre-upgrade observation can still show valid A0 data;
                     # missing scheduling evidence is explicitly unknown.
@@ -953,6 +957,49 @@ class RuntimeObserver:
                 TimeoutError,
             ):
                 pass  # Preserve loop health and leave optional counters unavailable.
+            try:
+                if time.monotonic() < deadline and connection.in_transaction:
+                    from noyra.cognition.exploration_trace import exploration_trace
+
+                    history = (
+                        self._review_history
+                        if result["goal_shadow"].get("review_history") == "complete"
+                        else None
+                    )
+                    result["exploration"] = exploration_trace(
+                        connection, self.subject_id, history, deadline
+                    )
+            except (
+                sqlite3.Error,
+                IntegrityError,
+                KeyError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                RecursionError,
+                TimeoutError,
+            ):
+                pass  # An incomplete trace says nothing about service health.
+            try:
+                if (
+                    result["exploration"].get("truncated")
+                    and time.monotonic() < deadline
+                    and connection.in_transaction
+                ):
+                    from noyra.cognition.exploration_trace import research_trend
+
+                    result["research_trend"] = research_trend(connection, self.subject_id, deadline)
+            except (
+                sqlite3.Error,
+                IntegrityError,
+                KeyError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                RecursionError,
+                TimeoutError,
+            ):
+                pass  # Older gaps must not erase the validated recent window.
         except (OSError, sqlite3.Error, IntegrityError):
             # Incomplete queries never masquerade as zero usage or healthy state.
             pass

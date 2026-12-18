@@ -7,7 +7,7 @@ from typing import Self
 
 import pytest
 
-from noyra.core import EventStore, SubjectKernel
+from noyra.core import Database, EventStore, IdentityStore, SubjectKernel
 from noyra.core.errors import IntegrityError
 from noyra.core.source_provenance import MAX_SOURCE_EVENT_IDS
 from noyra.core.types import canonical_json, content_hash, utc_now
@@ -379,3 +379,109 @@ class MemoryIntegrationTestCase(unittest.TestCase):
                 )
             with self.assertRaises(IntegrityError):
                 memories.verify_lifecycle_integrity(kernel.subject_id)
+
+
+@pytest.mark.parametrize("operation", ["merge", "supersede"])
+def test_conflict_revert_does_not_revive_corrected_history(tmp_path: Path, operation: str) -> None:
+    path = tmp_path / "correction.sqlite3"
+    subject = "correction"
+    db = Database(path)
+    IdentityStore(db).ensure(subject, content_hash(subject))
+    event = EventStore(db).append(subject, "evidence", "test", {})
+    store = MemoryStore(db)
+    ids = tuple(
+        store.create(
+            subject,
+            "semantic",
+            text,
+            salience=0.9,
+            confidence=0.9,
+            source_event_ids=(event.event_id,),
+        ).memory_id
+        for text in ("北站开放", "北站未开放", "北站复核")
+    )
+    for i in range(12):
+        store.recall(subject, "北站开放", context_type="test", context_id=str(i), limit=1)
+    supervisor = MemoryIntegrationSupervisor(db, subject)
+
+    def integrate(kind: str, sources: tuple[str, ...], text: str) -> str:
+        return supervisor.integrate(
+            kind,
+            sources,
+            synthesis=text,
+            confidence=0.8,
+            evidence_event_ids=(event.event_id,),
+            reason="review",
+        ).integration_id
+
+    conflict = integrate("contradict", ids[:2], "北站状态有争议")
+    assert all(store.get(mid).status == "active" for mid in ids)
+    correction = integrate(operation, ids[:2], "北站暂时关闭")
+    output = supervisor.get(correction).output_memory_id
+    assert output is not None
+    before = [store.revisions(mid) for mid in ids]
+    reopened = Database(path)
+    supervisor = MemoryIntegrationSupervisor(reopened, subject)
+    supervisor.revert(conflict, reason="resolved")
+    store = MemoryStore(reopened)
+    hits = store.recall(
+        subject, "北站开放", context_type="test", context_id="check", record_access=False
+    )
+    assert {hit.memory.memory_id for hit in hits} == {ids[2], output}
+    assert before == [store.revisions(mid) for mid in ids]
+    with pytest.raises(MemoryIntegrationError):
+        integrate(operation, (ids[0], ids[2]), "obsolete")
+    later = integrate(operation, (output, ids[2]), "北站关闭维修")
+    with pytest.raises(MemoryIntegrationError):
+        supervisor.revert(correction, reason="out of order")
+    assert supervisor.get(correction).status == "active"
+    supervisor.revert(later, reason="reverse order")
+    supervisor.revert(correction, reason="restore")
+    assert all(store.get(mid).status == "active" for mid in ids)
+    assert store.get(output).status == "archived"
+    assert store.verify_lifecycle_integrity(subject)["memory_integrations"] == 3
+
+
+def test_changed_replacement_rolls_back_all_source_restorations(tmp_path: Path) -> None:
+    db = Database(tmp_path / "later_revision.sqlite3")
+    subject = "later-revision"
+    IdentityStore(db).ensure(subject, content_hash(subject))
+    event = EventStore(db).append(subject, "evidence", "test", {})
+    store = MemoryStore(db)
+    ids = tuple(
+        store.create(
+            subject,
+            "semantic",
+            text,
+            salience=0.6,
+            confidence=0.8,
+            source_event_ids=(event.event_id,),
+        ).memory_id
+        for text in ("old", "review")
+    )
+    supervisor = MemoryIntegrationSupervisor(db, subject)
+    record = supervisor.integrate(
+        "supersede",
+        ids,
+        synthesis="corrected",
+        confidence=0.8,
+        evidence_event_ids=(event.event_id,),
+        reason="review",
+    )
+    assert record.output_memory_id is not None
+    store.revise(
+        ids[1],
+        content="independent update",
+        salience=0.5,
+        confidence=0.7,
+        status="superseded",
+        reason="another decision",
+        source_event_ids=(event.event_id,),
+    )
+    before = [store.revisions(mid) for mid in ids]
+    with pytest.raises(MemoryIntegrationError, match="source replacement has changed"):
+        supervisor.revert(record.integration_id, reason="stale rollback")
+    assert before == [store.revisions(mid) for mid in ids]
+    assert supervisor.get(record.integration_id) == record
+    assert store.get(record.output_memory_id).status == "active"
+    assert store.verify_lifecycle_integrity(subject)["memory_integration_revisions"] == 1

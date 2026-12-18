@@ -112,6 +112,11 @@ def test_ci_runner_runs_every_test_and_propagates_worker_failure(
     scratch = Path(scratch_line.removeprefix("CI test scratch: ")).resolve()
     assert scratch.is_relative_to((tmp_path / "short scratch").resolve())
     assert "=== CI shard 1: exit 0 ===" in result.stdout
+    summary = next(
+        line for line in result.stdout.splitlines() if line.startswith("CI shard final progress:")
+    )
+    assert "test_case_" not in summary
+    assert [entry["completed"] for entry in json.loads(summary.split(": ", 1)[1])] == [2, 2]
     evidence = next((tmp_path / "nested" / "evidence").glob("noyra-ci-*"))
     assert load_runner().verify_manifests(evidence, 2) == 4
     for index in range(2):
@@ -278,3 +283,38 @@ def test_runner_rejects_shared_pytest_base_before_starting_workers(
     assert exit_info.value.code == 2
     assert "--temp-root" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
+
+
+def test_progress_distinguishes_slow_work_from_missing_or_corrupt_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_runner()
+    monkeypatch.setattr(runner.time, "time", lambda: 1000.0)
+    path = tmp_path / "shard-0.progress.json"
+    snapshot = dict(
+        shard=0,
+        shards=2,
+        total=9,
+        completed=3,
+        passed=2,
+        failed=1,
+        skipped=0,
+        updated_at=600,
+        active_since=599.5,
+        nodeid="private-test-text",
+    )
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    active, missing = runner.read_progress(tmp_path, 2)
+    assert active["snapshot_age_seconds"] == 400 and active["active_seconds"] == 400
+    assert active["available"] and active["failed"] == 1 and "private" not in str(active)
+    assert missing == {"shard": 1, "available": False}
+    bad: object
+    for bad in (
+        [],
+        {**snapshot, "active_since": float("inf")},
+        {**snapshot, "updated_at": True},
+        {**snapshot, "completed": 10},
+        {**snapshot, "shard": False},
+    ):
+        path.write_text(json.dumps(bad), encoding="utf-8")
+        assert runner.read_progress(tmp_path, 2)[0] == {"shard": 0, "available": False}

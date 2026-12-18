@@ -418,3 +418,394 @@ def test_stale_cluster_work_is_linear_and_preserves_summary(case: Case) -> None:
             row[0] for row in db.execute("SELECT content FROM memories WHERE status='active'")
         ] == ["Consolidated memory cluster: " + ", ".join(sorted(ids)[:8])]
     store.verify_lifecycle_integrity(case.subject)
+
+
+def test_changed_winner_cannot_archive_a_distinct_memory(case: Case) -> None:
+    first = case.memory("shared content", salience=0.1)
+    winner = case.memory("SHARED   content", salience=0.9)
+    worker = case.worker()
+    plan = worker._candidates
+    store = MemoryStore(case.database, clock=case.clock)
+
+    def change() -> Any:
+        result = plan()
+        store.revise(
+            winner.memory_id,
+            content="entirely different",
+            salience=0.9,
+            confidence=0.8,
+            status="active",
+            reason="corrected before commit",
+            source_event_ids=store.source_event_ids(winner.memory_id),
+        )
+        return result
+
+    with patch.object(worker, "_candidates", side_effect=change):
+        assert worker.run_due() is None
+    assert worker.latest() is None
+    assert store.get(first.memory_id).status == "active"
+    assert case.worker().run_due() == "memory_consolidation_no_change"
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_cross_page_duplicates_and_interrupted_apply_replay_once(case: Case) -> None:
+    first = case.memory("repeated fact", salience=0.1)
+    case.memory("other fact")
+    winner = case.memory("Repeated    FACT", salience=0.9)
+    worker = case.worker()
+    before = snapshot(case)
+    original = worker._recheck_pages
+
+    def interrupt(*args: Any) -> Any:
+        for number, item in enumerate(original(*args)):
+            if number == 2:
+                raise RuntimeError("page interruption")
+            yield item
+
+    with patch("noyra.mind.consolidation._PAGE_SIZE", 1):
+        plan = worker._candidates()
+        try:
+            assert len(plan) == 3
+            assert all("repeated fact" not in line.lower() for line in plan.db.iterdump())
+        finally:
+            plan.db.close()
+        with (
+            patch.object(worker, "_recheck_pages", side_effect=interrupt),
+            pytest.raises(RuntimeError, match="page interruption"),
+        ):
+            worker.run_due()
+        assert snapshot(case) == before
+        assert case.worker().run_due() == "memory_consolidation_committed"
+        assert case.worker().run_due() is None
+    store = MemoryStore(case.database)
+    assert store.get(first.memory_id).status == "archived"
+    assert store.get(winner.memory_id).status == "active"
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_partial_plan_is_disposable_and_preserves_global_winner(case: Case) -> None:
+    first = case.memory("identical", salience=0.1)
+    case.memory("middle")
+    worker = case.worker()
+    worker.planning_batch = 1
+    before = snapshot(case)
+    assert worker.run_due() is None
+    worker.discard_plan()
+    assert snapshot(case) == before
+    winner = case.memory("IDENTICAL", salience=0.9)
+    worker = case.worker()
+    worker.planning_batch = 1
+    assert worker.run_due() is None
+    assert worker.run_due() is None
+    assert worker.latest() is None
+    assert worker.run_due() == "memory_consolidation_committed"
+    assert worker.run_due() is None
+    store = MemoryStore(case.database)
+    assert store.get(first.memory_id).status == "archived"
+    assert store.get(winner.memory_id).status == "active"
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_stale_early_page_cannot_override_revision_and_replans_once(case: Case) -> None:
+    first = case.memory("same fact", salience=0.1)
+    case.memory("same FACT", salience=0.9)
+    worker = case.worker()
+    worker.planning_batch = 1
+    assert worker.run_due() is None
+    store = MemoryStore(case.database, clock=case.clock)
+    store.revise(
+        first.memory_id,
+        content="corrected",
+        salience=0.2,
+        confidence=0.8,
+        status="active",
+        reason="changed",
+        source_event_ids=store.source_event_ids(first.memory_id),
+    )
+    before = snapshot(case)
+    assert worker.run_due() is None
+    assert snapshot(case) == before
+    assert worker.run_due() == "memory_consolidation_no_change"
+    assert store.get(first.memory_id).content == "corrected"
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_recheck_page_cost_does_not_scale_with_unrelated_active_memories(case: Case) -> None:
+    worker = case.worker()
+    target = case.memory("page target")
+    ids = [target.memory_id] + [f"missing-{i}" for i in range(63)]
+
+    def steps() -> int:
+        count = 0
+
+        def progress() -> int:
+            nonlocal count
+            count += 1
+            return 0
+
+        with case.database.connection() as db:
+            db.execute("SELECT 1 FROM memories LIMIT 1").fetchone()
+            db.set_progress_handler(progress, 1)
+            rows = worker._rows(db, ids).fetchall()
+            db.set_progress_handler(None, 0)
+        assert [row["memory_id"] for row in rows] == [target.memory_id]
+        return count
+
+    baseline = steps()
+    sources = worker.memories.source_event_ids(target.memory_id)
+    with case.database.transaction() as db:
+        for i in range(512):
+            worker.memories._create_connection(
+                db,
+                case.subject,
+                "semantic",
+                f"background {i}",
+                salience=0.5,
+                confidence=0.8,
+                source_event_ids=sources,
+            )
+    measured = steps()
+    assert measured <= baseline * 2 + 100, (baseline, measured)
+
+
+def test_second_member_failure_rolls_back_batch_and_retries_once(case: Case) -> None:
+    import sqlite3
+
+    case.memory("repeat", salience=0.1)
+    case.memory("REPEAT", salience=0.9)
+    before = snapshot(case)
+    with case.database.transaction() as db:
+        db.execute("""CREATE TRIGGER fail_second_member BEFORE INSERT
+            ON memory_consolidation_members
+            WHEN EXISTS (SELECT 1 FROM memory_consolidation_members)
+            BEGIN SELECT RAISE(ABORT, 'second member interrupted'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="second member interrupted"):
+        case.worker().run_due()
+    assert snapshot(case) == before
+    with case.database.transaction() as db:
+        db.execute("DROP TRIGGER fail_second_member")
+    assert case.worker().run_due() == "memory_consolidation_committed"
+    assert case.worker().run_due() is None
+    assert len(snapshot(case)["memory_consolidation_members"]) == 2
+    MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+
+
+def test_metadata_revisions_preserve_fts_but_text_and_status_still_refresh(case: Case) -> None:
+    item = case.memory("originaltoken")
+    store = MemoryStore(case.database, clock=case.clock)
+    sources = store.source_event_ids(item.memory_id)
+    with case.database.transaction() as db:
+        db.execute("CREATE TABLE test_refreshes(id TEXT)")
+        db.execute("""CREATE TRIGGER test_refresh AFTER UPDATE OF content,status ON memories
+                   BEGIN INSERT INTO test_refreshes VALUES(NEW.memory_id); END""")
+
+    def revise(text: str, status: str, changes: int, hits: int) -> None:
+        store.revise(
+            item.memory_id,
+            content=text,
+            status=status,
+            salience=0.8,
+            confidence=0.75,
+            reason="test revision",
+            source_event_ids=sources,
+        )
+        with case.database.connection() as db:
+            assert db.execute("SELECT COUNT(*) FROM test_refreshes").fetchone()[0] == changes
+            assert (
+                db.execute(
+                    "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH ?", (text,)
+                ).fetchone()[0]
+                == hits
+            )
+
+    revise("originaltoken", "active", 0, 1)
+    revise("replacedtoken", "active", 1, 1)
+    revise("replacedtoken", "archived", 2, 0)
+    revise("replacedtoken", "active", 3, 1)
+    with case.database.connection() as db:
+        assert not db.execute(
+            "SELECT 1 FROM memory_fts WHERE memory_fts MATCH 'originaltoken'"
+        ).fetchone()
+    assert len(store.revisions(item.memory_id)) == 5
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_locator_upgrade_survives_vacuum_reopen_and_archive(tmp_path: Path) -> None:
+    from noyra.core import database as database_module
+    from noyra.core.at_rest import BackupKeyring, EncryptedBackupManager
+
+    root = tmp_path / "data"
+    with patch.object(database_module, "CURRENT_SCHEMA_VERSION", 125):
+        db = Database(root / "noyra.sqlite3", strict_schema_contract=True)
+        case = Case(db, datetime(2026, 11, 15, 12, tzinfo=UTC))
+        IdentityStore(db).ensure(case.subject, content_hash("M03"))
+        first = case.memory("firsttoken")
+        second = case.memory("secondtoken")
+        with db.transaction() as c:
+            c.execute("UPDATE memories SET content=content WHERE memory_id=?", (first.memory_id,))
+            assert (
+                c.execute(
+                    "SELECT rowid FROM memory_fts WHERE memory_id=?", (first.memory_id,)
+                ).fetchone()[0]
+                != c.execute(
+                    "SELECT rowid FROM memories WHERE memory_id=?", (first.memory_id,)
+                ).fetchone()[0]
+            )
+    upgraded = Database(db.path, strict_schema_contract=True)
+    with upgraded.connection() as c:
+        c.execute("VACUUM")
+    keys = tmp_path / "keyring.json"
+    BackupKeyring.initialize(keys)
+    manager = EncryptedBackupManager(root, keys)
+    backup = tmp_path / "locator.noyra-backup"
+    manager.create(backup)
+    target = manager.restore(backup, tmp_path / "restored")
+    restored = Database(target / "noyra.sqlite3", strict_schema_contract=True)
+    store = MemoryStore(restored)
+    store.revise(
+        first.memory_id,
+        content=first.content,
+        status="archived",
+        salience=0.5,
+        confidence=0.8,
+        reason="archive",
+        source_event_ids=store.source_event_ids(first.memory_id),
+    )
+    with restored.connection() as c:
+        assert [
+            tuple(r)
+            for r in c.execute(
+                "SELECT l.memory_id,f.content FROM memory_fts_locator l "
+                "JOIN memory_fts f ON f.rowid=l.document_id"
+            )
+        ] == [(second.memory_id, second.content)]
+    store.verify_lifecycle_integrity(case.subject)
+
+
+def test_missing_locator_blocks_revision_without_partial_history(case: Case) -> None:
+    import sqlite3
+
+    item = case.memory("preserved")
+    store = MemoryStore(case.database)
+    with case.database.transaction() as c:
+        c.execute("DELETE FROM memory_fts_locator WHERE memory_id=?", (item.memory_id,))
+    with pytest.raises(sqlite3.IntegrityError, match="locator mismatch"):
+        store.revise(
+            item.memory_id,
+            content="replacement",
+            status="active",
+            salience=0.5,
+            confidence=0.8,
+            reason="edit",
+            source_event_ids=store.source_event_ids(item.memory_id),
+        )
+    assert store.get(item.memory_id) == item and len(store.revisions(item.memory_id)) == 1
+    with pytest.raises(IntegrityError, match="locator"):
+        Database(case.database.path)
+
+
+@pytest.mark.parametrize("change", ["unrelated", "memory", "none"])
+def test_optimistic_recheck_never_commits_stale_plan(case: Case, change: str) -> None:
+    from collections.abc import Iterator
+
+    worker = case.worker()
+    first = case.memory("same", salience=0.2)
+    winner = case.memory("SAME", salience=0.9)
+    store = MemoryStore(case.database, clock=case.clock)
+    original = worker._recheck_pages
+    checks = 0
+
+    def intervene(*args: Any) -> Iterator[Any]:
+        nonlocal checks
+        checks += 1
+        yield from original(*args)
+        if checks == 1 and change == "memory":
+            store.revise(
+                winner.memory_id,
+                content="independent",
+                status="active",
+                salience=0.9,
+                confidence=0.8,
+                source_event_ids=store.source_event_ids(winner.memory_id),
+                reason="correction",
+            )
+        elif checks == 1 and change == "unrelated":
+            EventStore(case.database).append(case.subject, "experience", "test", {})
+
+    with (
+        patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1),
+        patch.object(worker, "_recheck_pages", side_effect=intervene),
+    ):
+        result = worker.run_due()
+    assert checks == (1 if change == "none" else 2)
+    if change == "memory":
+        assert result is None and worker.latest() is None
+        assert store.get(first.memory_id).status == "active"
+        assert worker.run_due() == "memory_consolidation_no_change"
+    else:
+        assert result == "memory_consolidation_committed"
+        assert store.get(first.memory_id).status == "archived"
+    assert worker.run_due() is None
+    store.verify_lifecycle_integrity(case.subject)
+
+
+@pytest.mark.parametrize("version", [124, 125])
+def test_historical_locator_migration_rolls_back_and_preserves_subjects(
+    tmp_path: Path, version: int
+) -> None:
+    import sqlite3
+
+    from noyra.core import database as module
+    from noyra.core.at_rest import BackupKeyring, EncryptedBackupManager
+
+    root = tmp_path / "historical"
+    path = root / "noyra.sqlite3"
+    with patch.object(module, "CURRENT_SCHEMA_VERSION", version):
+        old = Database(path, strict_schema_contract=True)
+        for name in ("one", "two"):
+            IdentityStore(old).ensure(name, content_hash(name))
+            Case(old, datetime(2026, 11, 15, 12, tzinfo=UTC), name).memory("sharedtoken")
+        keys = tmp_path / "keyring.json"
+        BackupKeyring.initialize(keys)
+        manager = EncryptedBackupManager(root, keys)
+        artifact = tmp_path / "old.noyra-backup"
+        manager.create(artifact)
+    original = Database._execute_sql_script
+
+    def interrupted(c: sqlite3.Connection, script: str) -> None:
+        original(c, script)
+        if script == module.MIGRATIONS[126]:
+            raise RuntimeError("interrupted locator migration")
+
+    with (
+        patch.object(Database, "_execute_sql_script", side_effect=interrupted),
+        pytest.raises(RuntimeError, match="interrupted locator"),
+    ):
+        Database(path)
+    with old.connection() as c:
+        assert c.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[
+            0
+        ] == str(version)
+        assert (
+            c.execute("SELECT 1 FROM sqlite_master WHERE name='memory_fts_locator'").fetchone()
+            is None
+        )
+    restored = manager.restore(artifact, tmp_path / "restored")
+    for target in (path, restored / "noyra.sqlite3"):
+        Database(target, strict_schema_contract=True)
+        with (
+            patch.object(module, "CURRENT_SCHEMA_VERSION", 125),
+            pytest.raises(RuntimeError, match="newer than runtime"),
+        ):
+            Database(target)
+        db = Database(target, strict_schema_contract=True)
+        with db.connection() as c:
+            assert [
+                tuple(r)
+                for r in c.execute(
+                    "SELECT m.subject_id, f.subject_id FROM memory_fts_locator l "
+                    "JOIN memories m USING(memory_id) JOIN memory_fts f "
+                    "ON f.rowid=l.document_id AND f.memory_id=m.memory_id "
+                    "WHERE memory_fts MATCH 'sharedtoken' ORDER BY m.subject_id"
+                )
+            ] == [("one", "one"), ("two", "two")]

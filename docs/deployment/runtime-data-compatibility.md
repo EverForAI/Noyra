@@ -8,7 +8,7 @@ version or matching schema numbers alone.
 
 ## Runtime and database boundary
 
-The current source tree has package version `0.1.0` and schema ceiling `125`.
+The current source tree has package version `0.1.0` and schema ceiling `126`.
 The schema ceiling and migration list are defined in
 [`src/noyra/core/schema/base.py`](../../src/noyra/core/schema/base.py) and
 [`src/noyra/core/schema/migrations.py`](../../src/noyra/core/schema/migrations.py).
@@ -17,8 +17,9 @@ The schema ceiling and migration list are defined in
 | --- | --- | --- |
 | A build whose schema ceiling is `124` | A valid schema `124` database is within its ceiling; a schema `125` database is rejected as newer than the runtime. | This build must not be pointed at a database already migrated to `125`. |
 | A build whose schema ceiling is `125` | A fresh database is initialized at `125`; a valid schema `124` database can migrate forward through migration `125`. | Migration `125` adds entity-creation-evidence preservation/invalidation rules and an index for private-erasure receipt lookup. Returning to a schema-`124` build after migration requires restoring a matching pre-upgrade backup; changing only the runtime pointer is not a data rollback. |
+| A build whose schema ceiling is `126` | Migration `125 → 126` binds active memory search postings to stable integer document IDs. | Verify an encrypted backup before migration. Do not open the upgraded database with a `125` runtime. Restore the matching pre-upgrade image for rollback. |
 
-Both runtime classes may report package version `0.1.0`; the table therefore uses
+These runtime classes may report package version `0.1.0`; the table therefore uses
 the schema ceiling, not the package version, to distinguish them. The `124 → 125`
 migration is in the current migration chain and is covered by schema/recovery
 tests. The recovery-publication tests also exercise historical source/target
@@ -64,3 +65,33 @@ When a change alters the schema or a supported recovery format, update this
 compatibility record and the relevant deployment notes in the same change. Add
 only the exact build/schema/recovery pairs that were reviewed or tested; do not
 infer compatibility from `0.1.0`, a format label, or a matching schema number.
+
+## Historical private deletion recovery
+
+New deletion requests remain disabled. Before an offline restore, preserve the
+current data root (including `privacy-deletions/`, the database and its WAL)
+and the encrypted backup. Do not substitute an empty root to avoid a recovery
+error: an older backup alone cannot establish later deletion history.
+
+Boot and restore warn at 8,000 of 10,000 distinct subject/conversation pairs.
+The journal is shared across subjects. A job missing a file still needs a slot;
+a completed job or a marker without a surviving conversation is not disposable.
+The restore limit applies to the **union** of both roots, not each separately.
+For an offline inventory on a protected copy, use the installed runtime:
+
+```python
+from noyra.core import Database
+from noyra.interaction.erasure import ConversationErasure
+
+db = Database("noyra.sqlite3", initialize=False, read_only=True)
+print(ConversationErasure(db).recovery_capacity())
+```
+
+Run from the copied data directory. Compare only aggregate counts over time;
+this does not validate receipts or authorize publication. At the warning,
+rehearse recovery into a fresh isolated target with the relevant older backups.
+If capacity is exceeded, identities disagree, or evidence is unreadable, keep
+service and exports stopped. Preserve both roots, investigate the discrepancy
+and require a verified recovery plan before retrying. Never delete markers,
+truncate jobs, raise the limit or edit completion flags to force startup.
+A restart repeats the inventory; no persisted cursor skips deletion evidence.

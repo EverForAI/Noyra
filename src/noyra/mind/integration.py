@@ -89,6 +89,10 @@ class MemoryIntegrationSupervisor:
         ]
         if any(record.subject_id != self.subject_id for record in records):
             raise MemoryIntegrationError("memory integration crosses subject boundary")
+        if operation in {"merge", "supersede"} and any(
+            record.status != "active" for record in records
+        ):
+            raise MemoryIntegrationError("replacement requires active source memories")
         if confidence > max(record.confidence for record in records):
             raise MemoryIntegrationError("integration confidence exceeds source evidence")
         source_events = {
@@ -170,9 +174,31 @@ class MemoryIntegrationSupervisor:
                 if record.output_memory_id is not None
                 else None
             )
-            for memory_id in record.source_memory_ids:
+            if output is None or output.subject_id != self.subject_id:
+                raise MemoryIntegrationError("integration output is unavailable")
+            if output.status == "superseded":
+                raise MemoryIntegrationError("revert the downstream replacement first")
+            # A contradiction creates a reflection only. It never owns any
+            # source status transition, even if a later review replaced it.
+            sources = () if record.operation == "contradict" else record.source_memory_ids
+            for memory_id in sources:
                 memory = self.memories._load_connection(connection, memory_id)
                 if memory.status == "superseded":
+                    # Legacy replacements could also consume inactive sources.
+                    # Restore only our own transition from an active revision.
+                    transition = connection.execute(
+                        "SELECT r.reason, p.status FROM memory_revisions r "
+                        "JOIN memory_revisions p ON p.memory_id=r.memory_id "
+                        "AND p.revision_number=r.revision_number-1 "
+                        "WHERE r.memory_id=? AND r.revision_number=? AND r.status='superseded'",
+                        (memory_id, memory.current_revision),
+                    ).fetchone()
+                    if (
+                        transition is None
+                        or transition["status"] != "active"
+                        or transition["reason"] != f"superseded by integration {output.memory_id}"
+                    ):
+                        raise MemoryIntegrationError("source replacement has changed")
                     self.memories._revise_connection(
                         connection,
                         memory_id,
@@ -184,7 +210,7 @@ class MemoryIntegrationSupervisor:
                         source_event_ids=self._current_source_events(connection, memory),
                         expected_revision=memory.current_revision,
                     )
-            if output is not None and output.status != "archived":
+            if output.status != "archived":
                 self.memories._revise_connection(
                     connection,
                     output.memory_id,

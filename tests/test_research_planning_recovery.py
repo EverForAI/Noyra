@@ -415,6 +415,41 @@ async def test_matching_prepared_legacy_request_resumes_without_new_identity_or_
 
 
 @pytest.mark.asyncio
+async def test_rotated_prepared_plan_keeps_original_order_on_new_suggestion(
+    case: research_base.ResearchTestCase,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = research_base.SearchFixtureProvider(
+        [ProviderResponse(wait_plan(case), ModelUsage(50, 15))]
+    )
+    worker = case.research(provider)
+    add_long_goals(case, 2)
+    targets = worker._active_goals()
+    original_prepare = worker.gateway.ledger.prepare_call
+
+    class InterruptedBeforeAttempt(Exception):
+        pass
+
+    def prepare_then_stop(*args: Any, **kwargs: Any) -> Any:
+        original_prepare(*args, **kwargs)
+        raise InterruptedBeforeAttempt
+
+    with (
+        patch.object(worker.gateway.ledger, "prepare_call", side_effect=prepare_then_stop),
+        pytest.raises(InterruptedBeforeAttempt),
+    ):
+        await worker.run_due(suggested_goal_id=targets[-1].goal_id)
+    assert len(planning_calls(case)) == 1 and planning_calls(case)[0]["status"] == "prepared"
+    assert provider.requests == []
+    worker.settings = worker.settings.model_copy(update={"max_research_model_calls_per_day": 1})
+    assert await worker.run_due(suggested_goal_id=targets[0].goal_id) == "research_waited"
+    assert provider.requests[0].messages[-1].content.index(targets[-1].goal_id) < provider.requests[
+        0
+    ].messages[-1].content.index(targets[0].goal_id)
+    assert len(provider.requests) == 1 and len(planning_calls(case)) == 1
+
+
+@pytest.mark.asyncio
 async def test_rejected_planner_is_recorded_once_then_retries_within_budget(
     case: research_base.ResearchTestCase,
     monkeypatch: pytest.MonkeyPatch,

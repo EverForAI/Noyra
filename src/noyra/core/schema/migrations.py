@@ -106,4 +106,40 @@ CREATE INDEX IF NOT EXISTS idx_waiting_cognitive_subject_status_first_waited
     123: MEMORY_BLOCK_EVENT_LINEAGE_SCHEMA,
     124: MIGRATION_V124,
     125: MIGRATION_V125,
+    # FTS rowids are independent of memories.rowid (including after VACUUM).
+    # Build the locator from existing postings, not from insertion order.
+    126: """
+DROP TRIGGER IF EXISTS memory_fts_insert;
+DROP TRIGGER IF EXISTS memory_fts_update;
+DROP TRIGGER IF EXISTS memory_fts_delete;
+CREATE TABLE IF NOT EXISTS memory_fts_locator (
+    document_id INTEGER PRIMARY KEY,
+    memory_id TEXT NOT NULL UNIQUE REFERENCES memories(memory_id) ON DELETE CASCADE
+);
+DELETE FROM memory_fts_locator;
+INSERT INTO memory_fts_locator(document_id,memory_id)
+    SELECT rowid,memory_id FROM memory_fts;
+CREATE TRIGGER memory_fts_insert AFTER INSERT ON memories WHEN NEW.status='active' BEGIN
+    INSERT INTO memory_fts_locator(memory_id) VALUES(NEW.memory_id);
+    INSERT INTO memory_fts(rowid,memory_id,subject_id,content)
+        VALUES(last_insert_rowid(),NEW.memory_id,NEW.subject_id,NEW.content);
+END;
+CREATE TRIGGER memory_fts_update AFTER UPDATE OF content,status ON memories BEGIN
+    SELECT RAISE(ABORT,'memory search locator mismatch') WHERE OLD.status='active'
+        AND NOT EXISTS (SELECT 1 FROM memory_fts_locator l JOIN memory_fts f
+            ON f.rowid=l.document_id WHERE l.memory_id=OLD.memory_id
+            AND f.memory_id=OLD.memory_id AND f.subject_id=OLD.subject_id);
+    DELETE FROM memory_fts WHERE rowid=(SELECT document_id FROM memory_fts_locator
+        WHERE memory_id=OLD.memory_id) AND memory_id=OLD.memory_id;
+    DELETE FROM memory_fts_locator WHERE memory_id=OLD.memory_id;
+    INSERT INTO memory_fts_locator(memory_id) SELECT NEW.memory_id WHERE NEW.status='active';
+    INSERT INTO memory_fts(rowid,memory_id,subject_id,content)
+        SELECT last_insert_rowid(),NEW.memory_id,NEW.subject_id,NEW.content
+        WHERE NEW.status='active';
+END;
+CREATE TRIGGER memory_fts_delete BEFORE DELETE ON memories BEGIN
+    DELETE FROM memory_fts WHERE rowid=(SELECT document_id FROM memory_fts_locator
+        WHERE memory_id=OLD.memory_id) AND memory_id=OLD.memory_id;
+END;
+""",
 }

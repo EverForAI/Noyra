@@ -12,6 +12,7 @@ from noyra.core.admission import assert_current_lease
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
+from noyra.core.model_admission import track_model_preparation
 from noyra.core.payload_codec import decompress_text
 from noyra.core.types import canonical_json, content_hash, new_id, utc_now
 from noyra.mind import GoalRecord, GoalStore
@@ -139,8 +140,8 @@ class AutonomousResearch:
     def clear_project_binding(self) -> None:
         self._project_binding = None
 
-    async def run_due(self) -> str | None:
-        return (await self._run_attempt(self._project_binding)).result
+    async def run_due(self, *, suggested_goal_id: str | None = None) -> str | None:
+        return (await self._run_attempt(self._project_binding, suggested_goal_id)).result
 
     async def run_for_phase(self, project_id: str, phase_id: str) -> ResearchAttempt:
         self.bind_project_phase(project_id, phase_id)
@@ -148,7 +149,9 @@ class AutonomousResearch:
         self.clear_project_binding()
         return await self._run_attempt(binding)
 
-    async def _run_attempt(self, binding: tuple[str, str, str] | None) -> ResearchAttempt:
+    async def _run_attempt(
+        self, binding: tuple[str, str, str] | None, suggested_goal_id: str | None = None
+    ) -> ResearchAttempt:
         goals = self._active_goals(binding)
         if not goals or (binding is None and not self._is_due()):
             return ResearchAttempt(None)
@@ -157,6 +160,40 @@ class AutonomousResearch:
         if uncertain:
             return ResearchAttempt("research_waiting_reconciliation", uncertain=True)
         providers = self.providers.active(self.subject_id)
+        preferred = None
+        if binding is None:
+            if pending is not None:
+                # A new suggestion cannot change the original prepared request.
+                # Legacy planners have no ordering receipt and retain their order.
+                with self.database.connection() as db:
+                    receipt = db.execute(
+                        "SELECT c.call_id,e.payload_hash FROM model_calls c JOIN events e "
+                        "ON e.event_id='evt_research_order_'||c.call_id "
+                        "AND e.subject_id=c.subject_id "
+                        "WHERE c.subject_id=? AND c.purpose=? "
+                        "AND c.status IN ('prepared','succeeded') "
+                        "AND e.event_type='research_order_bound' AND NOT EXISTS (SELECT 1 FROM "
+                        "research_search_runs r WHERE r.planner_call_id=c.call_id) AND NOT EXISTS "
+                        "(SELECT 1 FROM events x WHERE "
+                        "x.event_id='evt_research_rejected_'||c.call_id) "
+                        "ORDER BY c.created_at,c.call_id LIMIT 1",
+                        (self.subject_id, pending),
+                    ).fetchone()
+                if receipt:
+                    preferred = next(
+                        (
+                            g.goal_id
+                            for g in goals
+                            if content_hash({"call": receipt[0], "goal": g.goal_id}) == receipt[1]
+                        ),
+                        None,
+                    )
+                    if preferred is None:
+                        return ResearchAttempt("research_planner_context_wait", uncertain=True)
+            elif suggested_goal_id and any(g.goal_id == suggested_goal_id for g in goals[1:]):
+                preferred = suggested_goal_id
+            if preferred:
+                goals.sort(key=lambda g: g.goal_id != preferred)
         context = self._context(goals, providers)
         controls = list_search_provider_controls(self.database, self.subject_id)
         providers = [
@@ -181,16 +218,37 @@ class AutonomousResearch:
             self._calls_today(budget_day) >= self.settings.max_research_model_calls_per_day
         ):
             return ResearchAttempt(None)
+
+        def bind_order(connection: Any, call: Any) -> None:
+            if (
+                preferred
+                and call.purpose == purpose
+                and call.subject_id == self.subject_id
+                and call.status == "prepared"
+            ):
+                self.events._append_connection(
+                    connection,
+                    self.subject_id,
+                    "research_order_bound",
+                    "research_supervisor",
+                    {"call": call.call_id, "goal": preferred},
+                    privacy_level="private",
+                    causal_parent_ids=(),
+                    occurred_at=None,
+                    event_id="evt_research_order_" + call.call_id,
+                )
+
         try:
-            result = await self.gateway.complete_structured(
-                self.subject_id,
-                purpose,
-                self._planning_messages(context),
-                ResearchPlanProposal,
-                idempotency_key=planner_key,
-                max_output_tokens=min(2_000, self.settings.max_output_tokens),
-                temperature=self.settings.temperature,
-            )
+            with track_model_preparation(bind_order):
+                result = await self.gateway.complete_structured(
+                    self.subject_id,
+                    purpose,
+                    self._planning_messages(context),
+                    ResearchPlanProposal,
+                    idempotency_key=planner_key,
+                    max_output_tokens=min(2_000, self.settings.max_output_tokens),
+                    temperature=self.settings.temperature,
+                )
         except BudgetExhaustedError:
             self._budget_fatigue()
             return ResearchAttempt("research_budget_exhausted")
@@ -405,6 +463,57 @@ class AutonomousResearch:
         if self._owns_browser_search:
             await self.browser_search.aclose()
 
+    @classmethod
+    def verified_readings(
+        cls, connection: Any, subject_id: str, row: Any
+    ) -> list[dict[str, Any]] | None:
+        """Validate one retained run with the same rules as the full audit."""
+        if row["subject_id"] != subject_id:
+            raise IntegrityError("research subject mismatch")
+        record = cls._from_row(row)
+        plan = cls._json_object(row["plan_json"])
+        if content_hash(plan) != row["plan_hash"]:
+            raise IntegrityError("research plan hash mismatch")
+        accepted = cls._string_list(row["accepted_source_ids_json"], "accepted sources")
+        rounds = cls._json_list(row["rounds_json"], "rounds")
+        if record.result_count != sum(
+            durable_int(item["result_count"], "research round", row["research_id"])
+            for item in rounds
+        ):
+            raise IntegrityError("research result count mismatch")
+        with durable_boundary("research run", row["research_id"]):
+            expected = cls._state_hash(
+                row["planner_call_id"],
+                row["goal_id"],
+                row["status"],
+                row["initial_method"],
+                row["final_method"],
+                row["provider_config_id"],
+                row["query_hash"],
+                tuple(accepted),
+                tuple(rounds),
+                row["plan_hash"],
+                row["created_at"],
+            )
+        if expected != row["state_hash"]:
+            raise IntegrityError("research state hash mismatch")
+        verified = verify_reading_evidence(
+            connection,
+            subject_id,
+            rounds,
+            accepted,
+            goal_id=row["goal_id"],
+            project_id=row["project_id"],
+            phase_id=row["phase_id"],
+        )
+        call = connection.execute(
+            "SELECT subject_id, status FROM model_calls WHERE call_id = ?",
+            (row["planner_call_id"],),
+        ).fetchone()
+        if call is None or call["subject_id"] != subject_id or call["status"] != "succeeded":
+            raise IntegrityError("research planner call is invalid")
+        return list(rounds[-1]["readings"]) if verified else None
+
     def verify_integrity(self) -> int:
         with self.database.connection() as connection:
             rows = connection.execute(
@@ -412,52 +521,7 @@ class AutonomousResearch:
                 (self.subject_id,),
             ).fetchall()
             for row in rows:
-                record = self._from_row(row)
-                plan = self._json_object(row["plan_json"])
-                if content_hash(plan) != row["plan_hash"]:
-                    raise IntegrityError("research plan hash mismatch")
-                accepted = self._string_list(row["accepted_source_ids_json"], "accepted sources")
-                rounds = self._json_list(row["rounds_json"], "rounds")
-                if record.result_count != sum(
-                    durable_int(item["result_count"], "research round", row["research_id"])
-                    for item in rounds
-                ):
-                    raise IntegrityError("research result count mismatch")
-                with durable_boundary("research run", row["research_id"]):
-                    expected = self._state_hash(
-                        row["planner_call_id"],
-                        row["goal_id"],
-                        row["status"],
-                        row["initial_method"],
-                        row["final_method"],
-                        row["provider_config_id"],
-                        row["query_hash"],
-                        tuple(accepted),
-                        tuple(rounds),
-                        row["plan_hash"],
-                        row["created_at"],
-                    )
-                if expected != row["state_hash"]:
-                    raise IntegrityError("research state hash mismatch")
-                verify_reading_evidence(
-                    connection,
-                    self.subject_id,
-                    rounds,
-                    accepted,
-                    goal_id=row["goal_id"],
-                    project_id=row["project_id"],
-                    phase_id=row["phase_id"],
-                )
-                call = connection.execute(
-                    "SELECT subject_id, status FROM model_calls WHERE call_id = ?",
-                    (row["planner_call_id"],),
-                ).fetchone()
-                if (
-                    call is None
-                    or call["subject_id"] != self.subject_id
-                    or call["status"] != "succeeded"
-                ):
-                    raise IntegrityError("research planner call is invalid")
+                self.verified_readings(connection, self.subject_id, row)
             configured_store = getattr(self, "providers", None)
             provider_store = object.__new__(SearchProviderStore)
             provider_store.database = self.database
@@ -495,6 +559,7 @@ class AutonomousResearch:
             event_rows = connection.execute(
                 "SELECT event_id, event_type, source, occurred_at, payload_hash FROM events "
                 "WHERE subject_id = ? AND event_type NOT LIKE 'interaction_%' "
+                "AND event_type!='research_order_bound' "
                 "ORDER BY occurred_at DESC, event_id DESC LIMIT 48",
                 (self.subject_id,),
             ).fetchall()

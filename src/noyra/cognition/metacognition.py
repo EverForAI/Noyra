@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -8,10 +9,13 @@ from typing import Any, Literal
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
+from noyra.core.goal_contract import goal_evidence_gap
+from noyra.core.goal_evidence import ReviewHistory
 from noyra.core.payload_codec import decompress_text
 from noyra.core.relationship_identity import context_rows
 from noyra.core.types import content_hash, new_id, utc_now
 from noyra.learning.outcomes import has_pending_outcome
+from noyra.mind import GoalStore
 
 from ._integrity import durable_boundary, durable_float, durable_int
 from .attention import attention_batch
@@ -107,6 +111,7 @@ class MetacognitiveControl:
         self.events = EventStore(database)
         self.agenda_inspector = agenda_inspector
         self.routed_epistemic = routed_epistemic
+        self._goal_history = ReviewHistory()
 
     def run_due(self) -> MetacognitiveDecisionRecord:
         pending = self._pending_decision()
@@ -333,10 +338,23 @@ class MetacognitiveControl:
                     LIMIT 1""",
                 (self.subject_id,),
             ).fetchone()
+            # Suggestions are opportunities, not evidence of actual progress.
+            # Count only completed independent research turns, not budget waits.
+            suggestions = connection.execute(
+                "SELECT d.target_id FROM metacognitive_outcomes o "
+                "JOIN metacognitive_decisions d ON d.decision_id=o.decision_id "
+                "AND d.subject_id=o.subject_id AND d.strategy=o.strategy "
+                "JOIN research_search_runs r ON r.research_id=o.source_id "
+                "AND r.subject_id=o.subject_id AND r.project_id IS NULL AND r.phase_id IS NULL "
+                "WHERE o.subject_id=? AND o.strategy='research' AND o.source_type='research_run' "
+                "AND d.target_type='goal' AND r.goal_id IS NOT NULL AND r.status!='waited' "
+                "ORDER BY o.rowid DESC LIMIT 8",
+                (self.subject_id,),
+            ).fetchall()
             active_goal = connection.execute(
                 "SELECT goal_id, priority, commitment, progress, emotional_pressure "
                 "FROM goals WHERE subject_id = ? AND origin != 'human_proposal' "
-                "AND status = 'active' ORDER BY priority DESC, commitment DESC LIMIT 1",
+                "AND status = 'active' ORDER BY priority DESC, commitment DESC, goal_id LIMIT 1",
                 (self.subject_id,),
             ).fetchone()
             review_goal = connection.execute(
@@ -433,28 +451,37 @@ class MetacognitiveControl:
                 )
             )
         if active_goal is not None:
-            uncertainty = self._goal_uncertainty()
-            progress_gap = 1 - float(active_goal["progress"])
-            candidates.append(
-                _Candidate(
-                    "research",
-                    "goal",
-                    str(active_goal["goal_id"]),
-                    "active_goal_needs_new_evidence",
-                    min(
-                        1.0,
-                        0.35
-                        + float(active_goal["priority"]) * 0.25
-                        + progress_gap * 0.2
-                        + uncertainty * 0.2,
-                    ),
-                    uncertainty,
-                    self._recent_failure_risk("research"),
-                    self._interval_due(
-                        last_times["research"], self.settings.research_interval_seconds
-                    ),
+            pool = GoalStore(self.database).top_ranked(self.subject_id, limit=8, autonomous=True)
+            # Do not rotate a blocked planner to another goal: the planner's
+            # business round, daily quota and prepared retry fence are shared.
+            recent_targets = [r[0] for r in suggestions[: max(0, len(pool) - 1)]]
+            if pool:
+                goal = next((g for g in pool if g.goal_id not in recent_targets), pool[0])
+                gap = self._goal_uncertainty(goal.goal_id)
+                candidates.append(
+                    _Candidate(
+                        "research",
+                        "goal",
+                        goal.goal_id,
+                        "active_goal_needs_new_evidence"
+                        if goal == pool[0]
+                        else "research_goal_rotation",
+                        min(
+                            1.0, 0.35 + goal.priority * 0.25 + (1 - goal.progress) * 0.2 + gap * 0.2
+                        ),
+                        gap,
+                        self._recent_failure_risk("research"),
+                        self._interval_due(
+                            last_times["research"], self.settings.research_interval_seconds
+                        ),
+                    )
                 )
+            uncertainty = (
+                gap
+                if pool and goal.goal_id == active_goal["goal_id"]
+                else self._goal_uncertainty(str(active_goal["goal_id"]))
             )
+            progress_gap = 1 - float(active_goal["progress"])
             candidates.append(
                 _Candidate(
                     "action",
@@ -698,13 +725,22 @@ class MetacognitiveControl:
                     )
             elif decision.strategy == "research":
                 row = connection.execute(
-                    "SELECT research_id,status,planner_call_id FROM "
+                    "SELECT research_id,status,planner_call_id,goal_id FROM "
                     "research_search_runs WHERE subject_id=? AND planner_call_id=? "
-                    "AND project_id IS NULL AND phase_id IS NULL AND (goal_id=? OR "
-                    "goal_id IS NULL)",
-                    (self.subject_id, call_id, decision.target_id),
+                    "AND project_id IS NULL AND phase_id IS NULL AND 'research_'||status=?",
+                    (self.subject_id, call_id, result),
                 ).fetchone()
                 if row is not None:
+                    if row["goal_id"] is not None and row["goal_id"] != decision.target_id:
+                        # Preserve the exact work receipt and cost without rewarding
+                        # or penalizing the suggested goal for another goal's work.
+                        return (
+                            "research_run",
+                            str(row["research_id"]),
+                            "unknown",
+                            "research_other_goal",
+                            self._call_tokens(connection, row["planner_call_id"]),
+                        )
                     outcome = (
                         "productive"
                         if row["status"] == "accepted"
@@ -1097,29 +1133,23 @@ class MetacognitiveControl:
             productive, stagnant, failed = self._quality_counts(connection, strategy)
         return (failed + stagnant * 0.5) / max(1, productive + stagnant + failed)
 
-    def _goal_uncertainty(self) -> float:
-        import json
-
-        with self.database.connection() as connection:
-            belief = connection.execute(
-                "SELECT AVG(confidence) FROM beliefs WHERE subject_id = ? "
-                "AND status != 'retracted'",
-                (self.subject_id,),
-            ).fetchone()[0]
-            self_model = connection.execute(
-                "SELECT uncertainties_json FROM self_models WHERE subject_id = ? "
-                "ORDER BY version DESC LIMIT 1",
-                (self.subject_id,),
-            ).fetchone()
-        belief_uncertainty = 0.5 if belief is None else 1 - float(belief)
-        if self_model is None:
-            model_uncertainty = 0.5
-        else:
-            uncertainties = json.loads(self_model["uncertainties_json"])
-            if not isinstance(uncertainties, list):
-                raise IntegrityError("self-model uncertainty list is invalid")
-            model_uncertainty = min(1.0, len(uncertainties) / 6)
-        return min(1.0, belief_uncertainty * 0.6 + model_uncertainty * 0.4)
+    def _goal_uncertainty(self, goal_id: str) -> float:
+        # The planner may choose a different goal. This signal describes only
+        # the suggested target, never the actual result or learning credit.
+        try:
+            with self.database.read_transaction() as connection:
+                return goal_evidence_gap(
+                    connection,
+                    self.subject_id,
+                    goal_id,
+                    self._goal_history,
+                    time.monotonic() + 0.05,
+                )
+        except TimeoutError:
+            return 0.5
+        except (ValueError, TypeError, KeyError, OverflowError):
+            self._goal_history.reset()
+            return 0.5
 
     def _interval_due(self, latest: str | None, interval: float) -> bool:
         if latest is None:

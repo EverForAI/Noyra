@@ -219,13 +219,16 @@ class GoalRecord:
 
     @property
     def selection_score(self) -> float:
-        score = (
-            self.priority * 0.45
-            + self.commitment * 0.35
-            + self.emotional_pressure * 0.15
-            + (1 - self.progress) * 0.05
+        return goal_selection_score(
+            self.priority, self.commitment, self.progress, self.emotional_pressure
         )
-        return max(0.0, min(1.0, score))
+
+
+def goal_selection_score(
+    priority: float, commitment: float, progress: float, emotional_pressure: float
+) -> float:
+    score = priority * 0.45 + commitment * 0.35 + emotional_pressure * 0.15 + (1 - progress) * 0.05
+    return max(0.0, min(1.0, score))
 
 
 @dataclass(frozen=True)

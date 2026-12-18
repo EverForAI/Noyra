@@ -1128,12 +1128,40 @@ CREATE INDEX IF NOT EXISTS idx_observation_content_segments_subject_key
                 "CREATE INDEX IF NOT EXISTS idx_events_subject_archive_time "
                 "ON events(subject_id, payload_archive_key, occurred_at, event_id)"
             )
-            connection.execute(
-                "INSERT INTO memory_fts(memory_id, subject_id, content) "
-                "SELECT m.memory_id, m.subject_id, m.content FROM memories m "
-                "WHERE m.status = 'active' AND NOT EXISTS ("
-                "SELECT 1 FROM memory_fts f WHERE f.memory_id = m.memory_id)"
-            )
+            if schema_version >= 126:
+                # Unlike base-table rowids, the explicit INTEGER PRIMARY KEY
+                # survives VACUUM. Refill missing postings by locator, never by
+                # a correlated scan of the FTS UNINDEXED memory_id column.
+                # Do not allocate a second document for an orphaned active
+                # posting or silently bind another subject's text to this ID.
+                if connection.execute(
+                    "SELECT 1 FROM memory_fts f JOIN memories m ON m.memory_id=f.memory_id "
+                    "LEFT JOIN memory_fts_locator l ON l.document_id=f.rowid "
+                    "WHERE m.status='active' AND (l.memory_id IS NOT m.memory_id "
+                    "OR f.subject_id IS NOT m.subject_id OR f.content IS NOT m.content) LIMIT 1"
+                ).fetchone():
+                    from .errors import IntegrityError
+
+                    raise IntegrityError("memory search locator or content mismatch")
+                connection.execute(
+                    "INSERT INTO memory_fts_locator(memory_id) SELECT m.memory_id FROM memories m "
+                    "WHERE m.status='active' AND NOT EXISTS (SELECT 1 FROM memory_fts_locator l "
+                    "WHERE l.memory_id=m.memory_id)"
+                )
+                connection.execute(
+                    "INSERT INTO memory_fts(rowid,memory_id,subject_id,content) "
+                    "SELECT l.document_id,m.memory_id,m.subject_id,m.content "
+                    "FROM memory_fts_locator l JOIN memories m ON m.memory_id=l.memory_id "
+                    "WHERE m.status='active' AND NOT EXISTS "
+                    "(SELECT 1 FROM memory_fts f WHERE f.rowid=l.document_id)"
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO memory_fts(memory_id, subject_id, content) "
+                    "SELECT m.memory_id, m.subject_id, m.content FROM memories m "
+                    "WHERE m.status = 'active' AND NOT EXISTS ("
+                    "SELECT 1 FROM memory_fts f WHERE f.memory_id = m.memory_id)"
+                )
             delivery_columns = {
                 str(row["name"])
                 for row in connection.execute(
