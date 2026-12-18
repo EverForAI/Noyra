@@ -1573,3 +1573,14 @@ test("longer research view does not add overlapping windows or infer missing evi
   research.counter = null;
   assert.match(render(),/复核历史未就绪/);
 });
+
+test("memory maintenance separates resource deferral from autonomy and clears stale data", () => {
+  const {sandbox,nodes}=observationContext();
+  const data={format:"noyra-runtime-observation/v1",database_observation:"ok",cognition:{enabled:true},lifecycle:"active",autonomy:{status:"running",blockers:[]}};
+  sandbox.renderRuntimeObservation({...data,memory_maintenance:{status:"deferred",last_mode:"memory_fallback",fallback_reason:"pool_budget",consecutive_deferrals:2,retry_after_seconds:78}},{});
+  const summary=nodes.get("#cognition-summary");
+  assert.match(summary.innerHTML,/受限内存回退 · 共享预算不足/);
+  assert.match(summary.innerHTML,/2 次 · 最早 78 秒后重试/);
+  sandbox.renderRuntimeObservation(data,{});
+  assert.doesNotMatch(summary.innerHTML,/共享预算不足|连续资源延期/);
+});

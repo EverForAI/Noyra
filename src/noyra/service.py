@@ -614,6 +614,7 @@ class NoyraHTTPServer:
             "status": "unavailable",
             "restart_required": True,
         }
+        self.memory_maintenance: Callable[[], dict[str, object] | None] = lambda: None
         self.cognition_is_enabled: Callable[[], bool] = lambda: False
         self.cognition_gateway: RoutedModelGateway | None = None
         self._pending_cognitive_resource_proposals: tuple[CognitiveResourceGroupInput, ...] = ()
@@ -1974,6 +1975,11 @@ class NoyraService:
         self._initialize_common_key_after_integrity = initialize_common_key_after_integrity
         self.cognition: CognitionCycle | None = None
         self.http.cognition_is_enabled = lambda: self.cognition is not None
+        self.http.memory_maintenance = lambda: (
+            cycle.memory_consolidator.observation()
+            if (cycle := self.cognition) is not None
+            else None
+        )
         self.http.embedding_runtime_status = self._embedding_runtime_status
         self.http.migration_runtime.to_thread = self._tracked_to_thread
         self.cognitive_resources = self.http.cognitive_resources

@@ -90,6 +90,7 @@ def test_file_reuse_privacy_and_backup_boundary(tmp_path: Path) -> None:
         with w.database.transaction() as c:
             c.execute("UPDATE memory_plan_state SET frozen=1")
         assert w.run_due() is None and not list(folder.iterdir())
+        assert w.observation()["status"] == "suspended"
 
 
 @linux
@@ -193,3 +194,131 @@ os._exit(37)
         finally:
             pages.close()
         assert not list(pages.folder.iterdir())
+
+
+def test_observation_cooldown_and_recovery(tmp_path: Path) -> None:
+    w = worker(tmp_path)
+    with patch("noyra.mind.consolidation.time.monotonic", return_value=100) as clock:
+        with patch.object(
+            w, "_commit", side_effect=PlanUnavailable("secret owner /path")
+        ) as commit:
+            w.run_due()
+            clock.return_value = 399.5
+            w.run_due()
+            assert commit.call_count == 1
+            assert w.observation()["retry_after_seconds"] == 1
+            clock.return_value = 400
+            w.run_due()
+            snapshot = w.observation()
+            assert snapshot["status"] == "deferred"
+            assert snapshot["consecutive_deferrals"] == 2
+            assert snapshot["last_mode"] == "memory_fallback"
+            assert snapshot["fallback_reason"] == "unverified_mount"
+            assert snapshot["last_success_at"] is None
+            assert "owner" not in str(snapshot) and "secret" not in str(snapshot)
+        clock.return_value = 700
+        assert w.run_due() == "memory_consolidation_committed"
+        recovered = w.observation()
+        assert recovered["last_success_at"] and recovered["status"] == "completed"
+        assert recovered["reason"] is None and recovered["consecutive_deferrals"] == 0
+        assert recovered["retry_after_seconds"] == 0
+        times = recovered["timings"]
+        assert isinstance(times, dict) and times["apply_commit_ms"] >= times["receipts_ms"]
+        assert snapshot["consecutive_deferrals"] == 2
+    w.discard_plan()
+
+
+@linux
+def test_shared_pool_limits_and_release(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    with (
+        patch.object(plan_pages, "_eligible", return_value=True),
+        patch.object(plan_pages, "_POOL_BYTES", plan_pages._SLOT_BYTES),
+    ):
+        a = PlanPages(tmp_path, "a")
+        b = PlanPages(tmp_path, "b")
+        try:
+            assert a.directory is not None and b.directory is None
+            assert b.fallback_reason == "pool_budget" and not b.folder.exists()
+            a.check()
+        finally:
+            a.close()
+            b.close()
+        c = PlanPages(tmp_path, "c")
+        try:
+            assert c.directory is not None
+        finally:
+            c.close()
+
+
+@linux
+def test_pool_rejects_unexpected_sibling(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    with patch.object(plan_pages, "_eligible", return_value=True):
+        a = PlanPages(tmp_path, "a")
+        try:
+            link = a.folder.parent / ("f" * 64)
+            link.symlink_to(a.folder)
+            b = PlanPages(tmp_path, "b")
+            try:
+                assert b.directory is None and link.is_symlink()
+                a.check()
+            finally:
+                b.close()
+        finally:
+            a.close()
+
+
+@linux
+def test_other_process_respects_live_pool_and_folder_cap(tmp_path: Path) -> None:
+    import subprocess
+
+    tmp_path.chmod(0o700)
+    script = """
+import sys
+from pathlib import Path
+from noyra.mind import plan_pages
+plan_pages._eligible = lambda root: True
+plan_pages._POOL_BYTES = plan_pages._SLOT_BYTES
+pages = plan_pages.PlanPages(Path(sys.argv[1]), 'child')
+assert pages.directory is None and pages.fallback_reason == 'pool_budget'
+pages.close()
+"""
+    with patch.object(plan_pages, "_eligible", return_value=True):
+        a = PlanPages(tmp_path, "a")
+        try:
+            assert a.directory is not None
+            subprocess.run([sys.executable, "-c", script, str(tmp_path)], timeout=60, check=True)
+            a.check()
+        finally:
+            a.close()
+        with patch.object(plan_pages, "_MAX_FOLDERS", 1):
+            b = PlanPages(tmp_path, "new")
+            try:
+                assert b.directory is None and not b.folder.exists()
+            finally:
+                b.close()
+            reopened = PlanPages(tmp_path, "a")
+            try:
+                assert reopened.directory is not None
+            finally:
+                reopened.close()
+
+
+def test_batch_observation_does_not_claim_success_before_commit(tmp_path: Path) -> None:
+    w = worker(tmp_path)
+    w.planning_batch = 1
+    try:
+        assert w.run_due() is None
+        assert w.observation()["status"] == "planning"
+        assert w.observation()["last_success_at"] is None
+        for _ in range(4):
+            if w.run_due():
+                break
+        assert w.observation()["status"] == "completed"
+        w.interval_seconds = 86400
+        assert w.run_due() is None
+        assert w.observation()["status"] == "idle"
+        assert w.observation()["last_success_at"]
+    finally:
+        w.discard_plan()

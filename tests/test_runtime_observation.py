@@ -871,6 +871,7 @@ def test_summary_authentication_and_no_expensive_or_external_probes(tmp_path: Pa
         assert body["goal_shadow"]["subject_calibration"]["mean_brier"] is None
         assert body["format"] == "noyra-runtime-observation/v1"
         assert body["database_observation"] == "ok"
+        assert body["memory_maintenance"] is None
         assert body["cognition"]["enabled"] is False
         assert body["autonomy"]["status"] == "blocked"
         assert body["autonomy"]["reason_code"] == "storage_pressure"
@@ -879,12 +880,15 @@ def test_summary_authentication_and_no_expensive_or_external_probes(tmp_path: Pa
         assert "observation-operator-token-long-enough" not in json.dumps(body)
         with (
             patch.object(server, "cognition_is_enabled", return_value=True),
+            patch.object(server, "memory_maintenance", return_value={"status": "deferred"}),
             patch("noyra.core.runtime_observation.CACHE_SECONDS", 0),
             patch.object(server, "diagnostics", side_effect=AssertionError("heavy diagnostics")),
             patch.object(server, "_current_storage", side_effect=AssertionError("storage scan")),
             urlopen(Request(url, headers=headers), timeout=5) as enabled_response,
         ):
-            assert json.load(enabled_response)["cognition"]["enabled"] is True
+            enabled = json.load(enabled_response)
+            assert enabled["cognition"]["enabled"] is True
+            assert enabled["memory_maintenance"] == {"status": "deferred"}
         with urlopen(
             Request(url.replace("/api/v1/", "/api/"), headers=headers), timeout=5
         ) as alias:

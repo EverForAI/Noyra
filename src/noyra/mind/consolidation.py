@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
+import threading
 import time
 import uuid
 from bisect import insort
@@ -45,13 +47,24 @@ class _Entry:
     position: int
 
 
-@dataclass(frozen=True, slots=True)
 class _Prepared:
-    # Preserve the verified traversal order without holding a second copy of
-    # the content or fingerprint of every retained memory.
-    memory_id: str
-    receipt: bytes | None
-    action: _Entry | None
+    # A flat ID/action vector and packed UUIDs avoid two Python objects per
+    # retained row. The same index binds receipts to the verified traversal.
+    def __init__(self) -> None:
+        self.rows: list[str | _Entry] = []
+        self.receipts = bytearray()
+
+    def append(self, item: _Entry, retained: bool) -> None:
+        self.rows.append(item.memory_id if retained else item)
+        self.receipts.extend(uuid.uuid4().bytes if retained else bytes(16))
+
+    def receipt(self, index: int, source: str) -> str | None:
+        row = self.rows[index]
+        if (row if isinstance(row, str) else row.memory_id) != source:
+            raise IntegrityError("consolidation plan order changed")
+        if isinstance(row, str):
+            return "mconmember_" + self.receipts[index * 16 : index * 16 + 16].hex()
+        return None
 
 
 class _Plan:
@@ -168,6 +181,14 @@ class MemoryConsolidator:
         self.incremental = incremental
         self.protected_pages = protected_pages and incremental
         self._deferred_until = 0.0
+        self._metrics_lock = threading.Lock()
+        self._deferrals = 0
+        self._success_at: str | None = None
+        self._mode = "pending" if self.protected_pages else "memory"
+        self._fallback: str | None = None
+        self._status = "idle"
+        self._times: dict[str, int] = {}
+        self._started = 0.0
         self._baseline: _Plan | None = None
         self._plan: _Plan | None = None
         self._retry_whole = False
@@ -185,23 +206,67 @@ class MemoryConsolidator:
         if not self.protected_pages:
             return _Plan(key)
         pages = PlanPages(self.database.path.parent, self.subject_id)
+        with self._metrics_lock:
+            self._mode = "protected" if pages.directory is not None else "memory_fallback"
+            self._fallback = pages.fallback_reason
         try:
             return _Plan(key, pages)
         except BaseException:
             pages.close()
             raise
 
+    def observation(self) -> dict[str, object]:
+        # Process-local only. Never serialize exception text or subject identifiers.
+        with self._metrics_lock:
+            return {
+                "status": self._status,
+                "last_mode": self._mode,
+                "fallback_reason": self._fallback,
+                "consecutive_deferrals": self._deferrals,
+                "reason": "cache_unavailable" if self._deferrals else None,
+                "retry_after_seconds": max(0, math.ceil(self._deferred_until - time.monotonic())),
+                "last_success_at": self._success_at,
+                "timings": self._times.copy(),
+            }
+
+    def _elapsed(self, key: str, start: float) -> None:
+        with self._metrics_lock:
+            self._times[key] = round((time.perf_counter() - start) * 1000)
+
     def run_due(self) -> str | None:
-        if self._deferred_until and time.monotonic() < self._deferred_until:
-            return None
+        with self._metrics_lock:
+            if self._deferred_until and time.monotonic() < self._deferred_until:
+                return None
+            self._deferred_until = 0.0
+            self._started = time.perf_counter()
         try:
-            return self._run_due()
+            result = self._run_due()
         except PlanUnavailable:
-            # No maintenance acknowledgement survives a failed write transaction.
-            # Never retry unbounded or treat a primary database error as a cache miss.
             self.discard_plan()
-            self._deferred_until = time.monotonic() + 300
+            with self._metrics_lock:
+                self._deferred_until = time.monotonic() + 300
+                self._deferrals += 1
+                self._status = "deferred"
             return None
+        except BaseException:
+            with self._metrics_lock:
+                self._status = "failed"
+            raise
+        else:
+            with self._metrics_lock:
+                if result in {"memory_consolidation_committed", "memory_consolidation_no_change"}:
+                    self._success_at = utc_now()
+                    self._deferrals = 0
+                    self._status = "completed"
+                elif self._status == "running":
+                    self._status = (
+                        "retry"
+                        if self._retry_whole
+                        else "planning"
+                        if self._plan is not None
+                        else "idle"
+                    )
+            return result
 
     def _run_due(self) -> str | None:
         latest = self.latest()
@@ -216,6 +281,8 @@ class MemoryConsolidator:
                 ).fetchone()
             if state is None or state["frozen"]:
                 self.discard_plan()
+                with self._metrics_lock:
+                    self._status = "suspended"
                 return None
             generation = state["generation"]
             if any(
@@ -225,7 +292,12 @@ class MemoryConsolidator:
         if self._plan is not None and (not due or self._plan.key != key):
             self.discard_plan()
         if not due:
+            with self._metrics_lock:
+                self._status = "idle"
             return None
+        with self._metrics_lock:
+            self._status = "running"
+            self._times = {}
         plan = self._take_baseline() if self.incremental else None
         if plan is None:
             if self.planning_batch is None or self._retry_whole:
@@ -237,6 +309,7 @@ class MemoryConsolidator:
                 try:
                     if not self._extend(plan, max(1, self.planning_batch)):
                         self._plan = plan
+                        self._elapsed("planning_ms", self._started)
                         return None
                     plan.finish()
                 except BaseException:
@@ -252,6 +325,7 @@ class MemoryConsolidator:
         try:
             plan.check_storage()
             retain = self.incremental and plan.retain()
+            self._elapsed("planning_ms", self._started)
             result = self._commit(key, plan)
             self._retry_whole = False
             if retain and result in {
@@ -501,7 +575,7 @@ class MemoryConsolidator:
     @contextmanager
     def _apply_snapshot(
         self, candidates: _Plan
-    ) -> Iterator[tuple[sqlite3.Connection, list[_Prepared] | None]]:
+    ) -> Iterator[tuple[sqlite3.Connection, _Prepared | None]]:
         # A WAL read transaction can become a writer only if the snapshot is
         # still current. Only reuse preparation after promotion or exact comparison.
         if len(candidates) >= _OPTIMISTIC_MIN_ROWS:
@@ -509,7 +583,8 @@ class MemoryConsolidator:
                 db.execute("BEGIN")
                 try:
                     assert_private_inputs_available(db)
-                    prepared = []
+                    prepared = _Prepared()
+                    validation_start = time.perf_counter()
                     for item, row in self._recheck_pages(db, candidates):
                         # Even if the clock advances, these rows cannot be
                         # archived or strengthened. Defer all other decisions.
@@ -525,13 +600,8 @@ class MemoryConsolidator:
                         )
                         if retained:
                             self._parse_time(row["updated_at"])
-                        prepared.append(
-                            _Prepared(
-                                item.memory_id,
-                                uuid.uuid4().bytes if retained else None,
-                                None if retained else item,
-                            )
-                        )
+                        prepared.append(item, retained)
+                    self._elapsed("prepare_ms", validation_start)
                     with current_commit_scope():
                         try:
                             # Acquire the writer without changing a single row.
@@ -554,7 +624,9 @@ class MemoryConsolidator:
                     ):
                         with self.database.transaction() as writer:
                             assert_private_inputs_available(writer)
+                            comparison = time.perf_counter()
                             self._compare_snapshots(db, writer)
+                            self._elapsed("compare_ms", comparison)
                             db.rollback()
                             yield writer, prepared
                         return
@@ -562,7 +634,7 @@ class MemoryConsolidator:
                     if db.in_transaction:
                         db.rollback()
             # No pinned WAL reader: retain the original serialized validation.
-            prepared.clear()
+            del prepared
         with self.database.transaction() as db:
             yield db, None
 
@@ -570,22 +642,25 @@ class MemoryConsolidator:
         self,
         db: sqlite3.Connection,
         candidates: _Plan,
-        prepared: list[_Prepared] | None,
+        prepared: _Prepared | None,
     ) -> Iterator[tuple[str, _Entry | None, sqlite3.Row | None]]:
         if prepared is None:
             for entry, row in self._recheck_pages(db, candidates):
                 yield entry.memory_id, entry, row
             return
-        if len(prepared) != len(candidates):
+        if len(prepared.rows) != len(candidates):
             raise IntegrityError("incomplete consolidation preparation")
-        for offset in range(0, len(prepared), _PAGE_SIZE):
-            page = prepared[offset : offset + _PAGE_SIZE]
-            changed = [item.memory_id for item in page if item.action is not None]
+        for offset in range(0, len(prepared.rows), _PAGE_SIZE):
+            page = prepared.rows[offset : offset + _PAGE_SIZE]
+            changed = [item.memory_id for item in page if isinstance(item, _Entry)]
             rows = {row["memory_id"]: row for row in self._rows(db, changed)} if changed else {}
             if len(rows) != len(changed):
                 raise _SnapshotChanged
             for item in page:
-                yield item.memory_id, item.action, rows.get(item.memory_id)
+                if isinstance(item, str):
+                    yield item, None, None
+                else:
+                    yield item.memory_id, item, rows.get(item.memory_id)
 
     @staticmethod
     def _write_members(
@@ -593,7 +668,7 @@ class MemoryConsolidator:
         consolidation_id: str,
         now: str,
         dispositions: Sequence[str | tuple[str, str | None, str, str]],
-        prepared: list[_Prepared] | None,
+        prepared: _Prepared | None,
     ) -> None:
         # Canonical JSON sorts created_at first. Retained members have the
         # same ID twice, so encode it once. The independent lifecycle verifier
@@ -621,13 +696,7 @@ class MemoryConsolidator:
             )
             values: list[str | None] = []
             for index, (source, result, disposition, reason) in enumerate(page, offset):
-                receipt = None
-                if prepared is not None:
-                    if prepared[index].memory_id != source:
-                        raise IntegrityError("consolidation plan order changed")
-                    compact = prepared[index].receipt
-                    if compact is not None:
-                        receipt = "mconmember_" + compact.hex()
+                receipt = prepared.receipt(index, source) if prepared is not None else None
                 if disposition == reason == "retained" and source == result:
                     encoded = json.encoder.encode_basestring(source).encode()
                     digest = hashlib.sha256(
@@ -679,6 +748,7 @@ class MemoryConsolidator:
         active_count = len(candidates)
         reviewed_count = len(candidates)
         with self._apply_snapshot(candidates) as (connection, prepared):
+            writer_start = time.perf_counter()
             if reviewed_count >= 16384:
                 # Random receipt keys touch many index leaves. Keep the hot set
                 # local to this short-lived writer, without disabling spill or
@@ -896,7 +966,10 @@ class MemoryConsolidator:
                     now,
                 ),
             )
+            receipts = time.perf_counter()
             self._write_members(connection, consolidation_id, now, dispositions, prepared)
+            self._elapsed("receipts_ms", receipts)
+        self._elapsed("apply_commit_ms", writer_start)
         return f"memory_consolidation_{status}"
 
     @staticmethod

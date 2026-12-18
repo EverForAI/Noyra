@@ -153,6 +153,7 @@ def admin_runtime_summary(self: RequestHandler, owner: NoyraHTTPServer) -> bool:
         return True
     observation = {
         **observation,
+        "memory_maintenance": owner.memory_maintenance(),
         "autonomy": autonomy_progress_observation(
             observation,
             now=datetime.now(UTC),

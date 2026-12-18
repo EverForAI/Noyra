@@ -976,6 +976,21 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   consolidation decisions are included in the developer export. Consolidation archives weak
   inactive memories instead of deleting them; tune its interval, age thresholds and minimum active
   set with the `NOYRA_MEMORY_*` settings.
+  With both planning switches enabled, each dedicated mount admits up to two live
+  protected plans (800 MiB shared admission budget, 400 MiB per plan including
+  rollback journal allowance, plus 64 MiB free reserve). This is not an OS quota.
+  A busy pool, unsafe layout, or insufficient space selects a 64 MiB SQLite RAM
+  page limit per fallback plan, not a process RSS limit. No system temp spill.
+  Admission scans at most 256 subject folders plus one overflow check. If full,
+  new subjects use RAM. Only validated, exclusively locked stale plan files are removed.
+  The operator runtime summary `memory_maintenance` reports process-local status,
+  last selected mode, consecutive cache deferrals and earliest retry (300 seconds
+  after a cache failure; the scheduler may run later). Restart clears these metrics.
+  Timings in ms describe the latest due tick, not an entire multi-tick round:
+  `planning_ms` includes eligibility checks, `prepare_ms` covers optimistic revalidation,
+  `compare_ms` is optional snapshot comparison, and `apply_commit_ms` includes
+  `receipts_ms` but excludes acquiring the writer and any prior comparison. This is
+  not an exact lock duration. Missing phases are not measured zeros.
 - Proactive social cognition considers one known human relationship at a time, only after a channel
   has already been established by an interaction. It may record a contact or help-request delivery
   intent in the durable mailbox, or choose to wait. The built-in web mailbox is a local transport
