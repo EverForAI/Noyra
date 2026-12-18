@@ -948,3 +948,55 @@ def test_historical_locator_migration_rolls_back_and_preserves_subjects(
                     "WHERE memory_fts MATCH 'sharedtoken' ORDER BY m.subject_id"
                 )
             ] == [("one", "one"), ("two", "two")]
+
+
+@pytest.mark.parametrize("optimistic", [False, True])
+def test_restored_snapshot_rejects_future_plan_with_same_ids_and_clock(
+    tmp_path: Path, optimistic: bool
+) -> None:
+    from noyra.core.at_rest import BackupKeyring, EncryptedBackupManager
+
+    root = tmp_path / "current"
+    case = Case(Database(root / "noyra.sqlite3"), datetime(2026, 11, 15, 12, tzinfo=UTC))
+    IdentityStore(case.database).ensure(case.subject, content_hash("restore"))
+    original = case.memory("distinct fact", salience=0.1)
+    case.memory("other fact", salience=0.9)
+    keys = tmp_path / "keys.json"
+    BackupKeyring.initialize(keys)
+    manager = EncryptedBackupManager(root, keys)
+    archive = tmp_path / "before.noyra-backup"
+    manager.create(archive)
+    store = MemoryStore(case.database, clock=case.clock)
+    store.revise(
+        original.memory_id,
+        content="other fact",
+        status="active",
+        salience=0.1,
+        confidence=0.8,
+        reason="synthetic correction",
+        source_event_ids=store.source_event_ids(original.memory_id),
+    )
+    future = case.worker()._candidates()
+    try:
+        assert future.db.execute("SELECT count(*) FROM duplicates").fetchone()[0] == 1
+        restored = manager.restore(archive, tmp_path / "restored")
+        target = Case(
+            Database(restored / "noyra.sqlite3", initialize=False, strict_schema_contract=True),
+            case.now,
+            case.subject,
+        )
+        worker = target.worker()
+        before = snapshot(target)
+        with (
+            patch.object(worker, "_candidates", return_value=future),
+            patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1 if optimistic else 1024),
+        ):
+            assert worker.run_due() is None
+        assert snapshot(target) == before
+        assert worker.run_due() == "memory_consolidation_no_change"
+        assert worker.run_due() is None
+        recovered = MemoryStore(target.database)
+        assert recovered.get(original.memory_id) == original
+        recovered.verify_lifecycle_integrity(case.subject)
+    finally:
+        future.db.close()
