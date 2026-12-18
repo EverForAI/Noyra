@@ -530,6 +530,33 @@ def test_stale_early_page_cannot_override_revision_and_replans_once(case: Case) 
     store.verify_lifecycle_integrity(case.subject)
 
 
+def test_changed_row_position_cannot_substitute_another_memory(case: Case) -> None:
+    first = case.memory("original", salience=0.1)
+    second = case.memory("ORIGINAL", salience=0.9)
+    worker = case.worker()
+    plan = worker._candidates()
+    before = snapshot(case)
+    # Model a stale locator pointing to another active row, with the same
+    # subject, active count and duplicate cluster. It must not be trusted.
+    plan.db.execute(
+        "UPDATE plan SET position=(SELECT position FROM plan WHERE id=?) WHERE id=?",
+        (second.memory_id, first.memory_id),
+    )
+    with patch.object(worker, "_candidates", return_value=plan):
+        assert worker.run_due() is None
+    assert snapshot(case) == before
+    assert worker.run_due() == "memory_consolidation_committed"
+    MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+
+
+def test_transient_fingerprint_covers_the_canonical_projection(case: Case) -> None:
+    case.memory('测试 "escaped" \n 🧠')
+    worker = case.worker()
+    with case.database.read_transaction() as db:
+        row = worker._rows(db).fetchone()
+        assert worker._fingerprint(row) == bytes.fromhex(content_hash(tuple(row)[1:]))
+
+
 def test_recheck_page_cost_does_not_scale_with_unrelated_active_memories(case: Case) -> None:
     worker = case.worker()
     target = case.memory("page target")

@@ -22,6 +22,7 @@ from noyra.core.types import canonical_json, content_hash, new_id, utc_now
 from .memory import MemoryStore
 from .types import MemoryConsolidationRecord, MemoryRecord
 
+_ROW_ENCODER = json.JSONEncoder(allow_nan=False, ensure_ascii=False, separators=(",", ":"))
 _PAGE_SIZE = 64
 _OPTIMISTIC_MIN_ROWS = 1024
 
@@ -36,6 +37,7 @@ class _Entry:
     fingerprint: bytes
     access_count: int
     keeper: str
+    position: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +59,8 @@ class _Plan:
         self.db.execute("PRAGMA temp_store=MEMORY")
         self.db.execute("""CREATE TABLE plan (
             id TEXT PRIMARY KEY, kind TEXT, digest BLOB, fingerprint BLOB,
-            confidence REAL, salience REAL, uses INTEGER, created TEXT, updated TEXT
+            confidence REAL, salience REAL, uses INTEGER, created TEXT, updated TEXT,
+            position INTEGER
         ) WITHOUT ROWID""")
 
     def __len__(self) -> int:
@@ -75,7 +78,8 @@ class _Plan:
         self.db.commit()
 
     def pages(self) -> Iterator[list[_Entry]]:
-        cursor = self.db.execute("""SELECT p.id,p.fingerprint,p.uses,coalesce(d.keeper,p.id)
+        cursor = self.db.execute("""
+            SELECT p.id,p.fingerprint,p.uses,coalesce(d.keeper,p.id),p.position
             FROM plan p LEFT JOIN duplicates d ON d.id=p.id ORDER BY p.updated,p.id""")
         while rows := cursor.fetchmany(_PAGE_SIZE):
             yield [_Entry(*row) for row in rows]
@@ -197,6 +201,7 @@ class MemoryConsolidator:
         after: int | None = None,
         limit: int | None = None,
         ordered_snapshot: bool = False,
+        positions: list[int] | None = None,
     ) -> sqlite3.Cursor:
         clause = ""
         args: list[str | int] = [self.subject_id]
@@ -207,6 +212,11 @@ class MemoryConsolidator:
             markers = ",".join("?" for _ in ids)
             clause = f" AND m.rowid IN (SELECT rowid FROM memories WHERE memory_id IN ({markers}))"
             args.extend(ids)
+        if positions is not None:
+            # Positions are hints from this disposable plan, never identities.
+            # The caller still verifies IDs, fingerprints and active cardinality.
+            clause = " AND m.rowid IN (" + ",".join("?" for _ in positions) + ")"
+            args.extend(positions)
         if ordered_snapshot:
             # Sort only integer positions, never private content in a temp sorter.
             clause += (
@@ -221,7 +231,11 @@ class MemoryConsolidator:
             clause += " ORDER BY m.rowid LIMIT ?"
             args.append(limit + 1)
         # A rowid range scan avoids re-sorting the whole active set per tick.
-        scan = " NOT INDEXED" if ordered_snapshot or limit is not None or ids is not None else ""
+        scan = (
+            " NOT INDEXED"
+            if ordered_snapshot or limit is not None or ids is not None or positions is not None
+            else ""
+        )
         return connection.execute(
             f"""SELECT m.rowid AS position,m.*,
                    COALESCE((SELECT SUM(a.access_count) FROM memory_accesses a
@@ -248,7 +262,7 @@ class MemoryConsolidator:
     def _fingerprint(row: sqlite3.Row) -> bytes:
         # Include raw content, stored hashes, provenance and access count.
         # Ignore only the transient SQLite row position.
-        return bytes.fromhex(content_hash(tuple(row)[1:]))
+        return hashlib.sha256(_ROW_ENCODER.encode(tuple(row)[1:]).encode()).digest()
 
     def _extend(self, plan: _Plan, limit: int | None) -> bool:
         with self.database.read_transaction() as connection:
@@ -258,7 +272,7 @@ class MemoryConsolidator:
                 m, _ = self._decode(row)
                 digest = bytes.fromhex(content_hash(" ".join(m.content.casefold().split())))
                 plan.db.execute(
-                    "INSERT INTO plan VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO plan VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (
                         m.memory_id,
                         m.memory_type,
@@ -269,6 +283,7 @@ class MemoryConsolidator:
                         int(row["total_access_count"]),
                         m.created_at,
                         m.updated_at,
+                        row["position"],
                     ),
                 )
                 plan.cursor = row["position"]
@@ -296,7 +311,7 @@ class MemoryConsolidator:
         for page in candidates.pages():
             rows = {
                 row["memory_id"]: row
-                for row in self._rows(connection, [item.memory_id for item in page])
+                for row in self._rows(connection, positions=[item.position for item in page])
             }
             for item in page:
                 row = rows.get(item.memory_id)
@@ -427,9 +442,15 @@ class MemoryConsolidator:
         sql = """INSERT INTO memory_consolidation_members(
             member_id, consolidation_id, source_memory_id, result_memory_id,
             disposition, reason, state_hash, created_at) VALUES """
+        # Keep positional placeholders portable across sqlite3 versions.
+        retained_sql = sql + ",".join(["(?,?,?,?,'retained','retained',?,?)"] * _PAGE_SIZE)
         # 512 bind parameters at most. Never commit a partial page.
         for offset in range(0, len(dispositions), _PAGE_SIZE):
             page = dispositions[offset : offset + _PAGE_SIZE]
+            retained_page = len(page) == _PAGE_SIZE and all(
+                source == result and disposition == reason == "retained"
+                for source, result, disposition, reason in page
+            )
             values: list[str | None] = []
             for index, (source, result, disposition, reason) in enumerate(page, offset):
                 receipt = None
@@ -438,7 +459,7 @@ class MemoryConsolidator:
                         raise IntegrityError("consolidation plan order changed")
                     receipt = prepared[index].receipt
                 if disposition == reason == "retained" and source == result:
-                    encoded = canonical_json(source).encode()
+                    encoded = json.encoder.encode_basestring(source).encode()
                     digest = hashlib.sha256(
                         prefix + encoded + b',"source_memory_id":' + encoded + b"}"
                     ).hexdigest()
@@ -452,6 +473,18 @@ class MemoryConsolidator:
                             "created_at": now,
                         }
                     )
+                if retained_page:
+                    values.extend(
+                        (
+                            receipt or new_id("mconmember"),
+                            consolidation_id,
+                            source,
+                            source,
+                            digest,
+                            now,
+                        )
+                    )
+                    continue
                 values.extend(
                     (
                         receipt or new_id("mconmember"),
@@ -464,7 +497,10 @@ class MemoryConsolidator:
                         now,
                     )
                 )
-            connection.execute(sql + ",".join(["(?,?,?,?,?,?,?,?)"] * len(page)), values)
+            statement = (
+                retained_sql if retained_page else sql + ",".join(["(?,?,?,?,?,?,?,?)"] * len(page))
+            )
+            connection.execute(statement, values)
 
     def _commit(self, key: str, candidates: _Plan) -> str | None:
         archived: list[str] = []
