@@ -8,7 +8,7 @@ version or matching schema numbers alone.
 
 ## Runtime and database boundary
 
-The current source tree has package version `0.1.0` and schema ceiling `126`.
+The current source tree has package version `0.1.0` and schema ceiling `127`.
 The schema ceiling and migration list are defined in
 [`src/noyra/core/schema/base.py`](../../src/noyra/core/schema/base.py) and
 [`src/noyra/core/schema/migrations.py`](../../src/noyra/core/schema/migrations.py).
@@ -18,6 +18,7 @@ The schema ceiling and migration list are defined in
 | A build whose schema ceiling is `124` | A valid schema `124` database is within its ceiling; a schema `125` database is rejected as newer than the runtime. | This build must not be pointed at a database already migrated to `125`. |
 | A build whose schema ceiling is `125` | A fresh database is initialized at `125`; a valid schema `124` database can migrate forward through migration `125`. | Migration `125` adds entity-creation-evidence preservation/invalidation rules and an index for private-erasure receipt lookup. Returning to a schema-`124` build after migration requires restoring a matching pre-upgrade backup; changing only the runtime pointer is not a data rollback. |
 | A build whose schema ceiling is `126` | Migration `125 → 126` binds active memory search postings to stable integer document IDs. | Verify an encrypted backup before migration. Do not open the upgraded database with a `125` runtime. Restore the matching pre-upgrade image for rollback. |
+| A build whose schema ceiling is `127` | Migration `126 → 127` adds bounded, subject-scoped memory planning hints. | Restore a matching encrypted pre-upgrade backup to return to 126. Restored hints are invalidated; the full planner remains authoritative. |
 
 These runtime classes may report package version `0.1.0`; the table therefore uses
 the schema ceiling, not the package version, to distinguish them. The `124 → 125`

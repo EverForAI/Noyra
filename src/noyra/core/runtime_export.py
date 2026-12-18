@@ -796,6 +796,16 @@ _OWNERSHIP_GRAPHS[126] = {
     "memory_fts_locator": _OWNERSHIP_GRAPHS[125]["memory_fts"],
 }
 
+_OWNERSHIP_GRAPHS[127] = {
+    **_OWNERSHIP_GRAPHS[126],
+    **{
+        name: _ExportOwnershipRule(
+            "skipped", "derived:memory planning", reason="disposable memory maintenance hints"
+        )
+        for name in ("memory_plan_state", "memory_plan_dirty")
+    },
+}
+
 
 @dataclass(frozen=True)
 class RuntimeExportArtifact:

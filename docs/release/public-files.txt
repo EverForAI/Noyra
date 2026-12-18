@@ -636,6 +636,7 @@ src/noyra/core/lifecycle_inventory.py
 src/noyra/core/locking.py
 src/noyra/core/maintenance_evidence.py
 src/noyra/core/managed_data_root.py
+src/noyra/core/memory_maintenance.py
 src/noyra/core/model_admission.py
 src/noyra/core/operator_controls.py
 src/noyra/core/participant_schema.py
@@ -670,6 +671,7 @@ src/noyra/core/schema/email_identity.py
 src/noyra/core/schema/evidence.py
 src/noyra/core/schema/memory_block_event_lineage.py
 src/noyra/core/schema/memory_block_lineage.py
+src/noyra/core/schema/memory_plan.py
 src/noyra/core/schema/migrations.py
 src/noyra/core/schema/migrations_v002_v005.py
 src/noyra/core/schema/migrations_v006_v017.py
@@ -1192,6 +1194,7 @@ tests/test_memory_consolidation_rounds.py
 tests/test_memory_integration.py
 tests/test_memory_lifecycle.py
 tests/test_memory_literal_search.py
+tests/test_memory_plan_state.py
 tests/test_memory_recovery_http.py
 tests/test_metacognitive_control.py
 tests/test_metacognitive_work_usage.py

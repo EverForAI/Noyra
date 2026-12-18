@@ -1053,7 +1053,11 @@ class EncryptedBackupManager:
             self._verify_database(restored / "noyra.sqlite3")
             from noyra.interaction.erasure import replay_privacy_deletions
 
+            from .memory_maintenance import check_restore_contract, invalidate_restored_plans
+
+            check_restore_contract(restored / "noyra.sqlite3")
             replay_privacy_deletions(self.data_root, restored)
+            invalidate_restored_plans(restored / "noyra.sqlite3")
             _harden_tree(restored)
             # Replay may change files after extraction's per-file fsync. Persist
             # the final tree, including nested directory entries, before rename.

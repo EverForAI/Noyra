@@ -702,6 +702,8 @@ def test_explicit_graph_reconciles_every_table_and_prevents_id_collision_leaks(
         "memory_fts_docsize",
         "memory_fts_idx",
         "memory_fts_locator",
+        "memory_plan_state",
+        "memory_plan_dirty",
         "persistent_features",
         "participant_credentials",
         "participant_sessions",

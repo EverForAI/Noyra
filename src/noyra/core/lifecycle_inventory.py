@@ -66,6 +66,7 @@ _GROUPS: dict[str, str] = {
     persistent_features runtime_state schema_meta subject_identity
     """,
     "memory": """
+    memory_plan_state memory_plan_dirty
     memories memory_accesses memory_block_revision_event_coverage
     memory_block_revision_event_sources memory_block_revision_lineage
     memory_block_revision_sources memory_block_revisions memory_blocks

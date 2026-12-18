@@ -109,6 +109,15 @@ _REVIEWED_SCHEMA_PAIRS: tuple[RecoverySchemaPair, ...] = (
         "831e5e2019db93adbd8f48f3d21c0c0d4fed98d185a2158c478f0020f89eca5e",
         "712899cb5719568a995418cd14be9e497769cd0d7d8807dae815e6f1f6a1e333",
     ),
+    # v127 adds disposable maintenance hints, not workflow evidence.
+    RecoverySchemaPair(
+        126,
+        "24f8d4d11561a80c93883d7d66f19c0d493f21f55fdbd91cede32ba12f181bf1",
+        127,
+        "31a93bcd0dcc6ad390fe0a6532229b6277ae9cb87fbd7888e07cb0f6f6c2c69d",
+        "316358abc7056f95e1ceebe9801f306bc978452f01328943208643eca6ec7d01",
+        "52db1d0afc223a4bbaf6f1d65b506d46e7073159088134e3300c57420a3bafa8",
+    ),
     # v126 adds only rebuildable search metadata and maintenance triggers.
     RecoverySchemaPair(
         125,

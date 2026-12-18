@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -27,8 +29,20 @@ def archive(tmp_path_factory: pytest.TempPathFactory) -> tuple[EncryptedBackupMa
 
 
 def tree_hashes(root: Path) -> dict[str, str]:
+    def digest(path: Path) -> str:
+        raw = path.read_bytes()
+        if path.name == "noyra.sqlite3":
+            # Every restore rotates the one fixture subject's epoch. Compare
+            # all other bytes, including the complete schema and business data.
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                (epoch,) = db.execute("SELECT generation FROM memory_plan_state").fetchall()
+                token = epoch[0].encode("ascii")
+                assert len(token) == 32 and raw.count(token) == 1
+                raw = raw.replace(token, b"0" * 32)
+        return hashlib.sha256(raw).hexdigest()
+
     return {
-        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        path.relative_to(root).as_posix(): digest(path)
         for path in root.rglob("*")
         if path.is_file()
     }
