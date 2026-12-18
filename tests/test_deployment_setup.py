@@ -23,6 +23,8 @@ from noyra.deployment_setup import (
     validate_hostname,
 )
 
+pytestmark = pytest.mark.usefixtures("isolated_storage_identities")
+
 
 class FakeRunner:
     def __init__(self: Self, healthy: bool = True) -> None:

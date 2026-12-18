@@ -31,6 +31,21 @@ def child_processes_do_not_inherit_pytest_coverage() -> Iterator[None]:
 
 
 @pytest.fixture
+def isolated_storage_identities(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Synthetic layouts must not inherit an installed instance's mount identities."""
+    from noyra.core import storage_mode
+
+    # Redirect paths, not the readers. Tests can still install explicit identity
+    # files and exercise the real ownership, parsing and mount checks.
+    config = tmp_path / "synthetic-etc-noyra"
+    monkeypatch.setattr(storage_mode, "STORAGE_IDENTITY_PATH", config / "storage-identity.conf")
+    monkeypatch.setattr(
+        storage_mode, "BACKUP_STORAGE_IDENTITY_PATH", config / "backup-storage-identity.conf"
+    )
+    monkeypatch.delenv("NOYRA_EXPECTED_STORAGE_MODE", raising=False)
+
+
+@pytest.fixture
 def rotation_directory(tmp_path: Path) -> Iterator[Path]:
     uid = getattr(os, "geteuid", None)
     if os.name == "nt":
