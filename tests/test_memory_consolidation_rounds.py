@@ -1219,3 +1219,55 @@ def test_incremental_paged_cold_start_and_strict_wal_recheck(case: Case) -> None
         recheck.assert_called_once()
     MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
     worker.discard_plan()
+
+
+def test_prepared_receipts_preserve_order_hashes_and_atomicity() -> None:
+    import sqlite3
+
+    from noyra.mind.consolidation import _PAGE_SIZE, _Entry, _Prepared
+
+    ids = [f'记忆"{i}🙂' for i in range(_PAGE_SIZE * 2 + 1)]
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("""CREATE TABLE memory_consolidation_members(member_id TEXT PRIMARY KEY,
+            consolidation_id,source_memory_id,result_memory_id,disposition,reason,state_hash,
+            created_at, UNIQUE(consolidation_id,source_memory_id))""")
+        for run in ("one", "two"):
+            plan = _Prepared()
+            for i, mid in enumerate(ids):
+                plan.append(_Entry(mid, b"", 0, mid, i), i != _PAGE_SIZE)
+            with db:
+                MemoryConsolidator._write_members(db, run, "now", ids, plan)
+            rows = db.execute(
+                "SELECT * FROM memory_consolidation_members "
+                "WHERE consolidation_id=? ORDER BY rowid",
+                (run,),
+            ).fetchall()
+            assert [row[2] for row in rows] == ids
+            for member, _, source, result, disposition, reason, digest, created in rows:
+                assert (
+                    member.startswith("mconmember_")
+                    and len(bytes.fromhex(member.removeprefix("mconmember_"))) == 16
+                )
+                assert source == result and disposition == reason == "retained"
+                assert digest == content_hash(
+                    dict(
+                        source_memory_id=source,
+                        result_memory_id=result,
+                        disposition=disposition,
+                        reason=reason,
+                        created_at=created,
+                    )
+                )
+        broken = _Prepared()
+        broken.rows.extend(ids)
+        broken.rows[-1] = "wrong"
+        with pytest.raises(IntegrityError, match="order changed"), db:
+            MemoryConsolidator._write_members(db, "three", "now", ids, broken)
+        with pytest.raises(IntegrityError, match="incomplete"), db:
+            MemoryConsolidator._write_members(db, "four", "now", ids[:-1], broken)
+        assert db.execute("SELECT count(*) FROM memory_consolidation_members").fetchone()[
+            0
+        ] == 2 * len(ids)
+    finally:
+        db.close()

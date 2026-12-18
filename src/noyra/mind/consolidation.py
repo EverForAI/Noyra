@@ -48,23 +48,22 @@ class _Entry:
 
 
 class _Prepared:
-    # A flat ID/action vector and packed UUIDs avoid two Python objects per
+    # A flat ID/action vector and one round prefix avoid per-row UUIDs for each
     # retained row. The same index binds receipts to the verified traversal.
     def __init__(self) -> None:
         self.rows: list[str | _Entry] = []
-        self.receipts = bytearray()
+        # One random namespace per round keeps inserts on adjacent PK leaves.
+        # Retain the 32-hex wire shape; these are opaque internal IDs, not secrets.
+        self.prefix = "mconmember_" + uuid.uuid4().hex[:24]
 
     def append(self, item: _Entry, retained: bool) -> None:
         self.rows.append(item.memory_id if retained else item)
-        self.receipts.extend(uuid.uuid4().bytes if retained else bytes(16))
 
-    def receipt(self, index: int, source: str) -> str | None:
+    def receipt(self, index: int, source: str) -> str:
         row = self.rows[index]
         if (row if isinstance(row, str) else row.memory_id) != source:
             raise IntegrityError("consolidation plan order changed")
-        if isinstance(row, str):
-            return "mconmember_" + self.receipts[index * 16 : index * 16 + 16].hex()
-        return None
+        return self.prefix + format(index, "08x") if index < 2**32 else new_id("mconmember")
 
 
 class _Plan:
@@ -610,9 +609,11 @@ class MemoryConsolidator:
                             if getattr(exc, "sqlite_errorcode", 0) & 255 != sqlite3.SQLITE_BUSY:
                                 raise
                         else:
+                            acquired = time.perf_counter()
                             assert_private_inputs_available(db)
                             yield db, prepared
                             db.commit()
+                            self._elapsed("writer_window_ms", acquired)
                             return
                     # A different WAL writer may have touched only unrelated
                     # data. Compare under BEGIN IMMEDIATE, then release the old
@@ -623,12 +624,14 @@ class MemoryConsolidator:
                         and db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
                     ):
                         with self.database.transaction() as writer:
+                            acquired = time.perf_counter()
                             assert_private_inputs_available(writer)
                             comparison = time.perf_counter()
                             self._compare_snapshots(db, writer)
                             self._elapsed("compare_ms", comparison)
                             db.rollback()
                             yield writer, prepared
+                        self._elapsed("writer_window_ms", acquired)
                         return
                 finally:
                     if db.in_transaction:
@@ -636,7 +639,9 @@ class MemoryConsolidator:
             # No pinned WAL reader: retain the original serialized validation.
             del prepared
         with self.database.transaction() as db:
+            acquired = time.perf_counter()
             yield db, None
+        self._elapsed("writer_window_ms", acquired)
 
     def _apply_rows(
         self,
@@ -683,17 +688,30 @@ class MemoryConsolidator:
             disposition, reason, state_hash, created_at) VALUES """
         # Keep positional placeholders portable across sqlite3 versions.
         retained_sql = sql + ",".join(["(?,?,?,?,'retained','retained',?,?)"] * _PAGE_SIZE)
-        # 512 bind parameters at most. Never commit a partial page.
+        if prepared is not None and len(prepared.rows) != len(dispositions):
+            raise IntegrityError("incomplete consolidation receipts")
         for offset in range(0, len(dispositions), _PAGE_SIZE):
-            # A retained row needs only its existing ID until this bounded batch.
+            batch = dispositions[offset : offset + _PAGE_SIZE]
+            if len(batch) == _PAGE_SIZE and all(isinstance(item, str) for item in batch):
+                retained_values: list[str] = []
+                for index, source_id in enumerate(batch, offset):
+                    assert isinstance(source_id, str)
+                    member = (
+                        prepared.receipt(index, source_id) if prepared else new_id("mconmember")
+                    )
+                    encoded = json.encoder.encode_basestring(source_id).encode()
+                    digest = hashlib.sha256(
+                        prefix + encoded + b',"source_memory_id":' + encoded + b"}"
+                    ).hexdigest()
+                    retained_values.extend(
+                        (member, consolidation_id, source_id, source_id, digest, now)
+                    )
+                connection.execute(retained_sql, retained_values)
+                continue
             page = [
                 (item, item, "retained", "retained") if isinstance(item, str) else item
-                for item in dispositions[offset : offset + _PAGE_SIZE]
+                for item in batch
             ]
-            retained_page = len(page) == _PAGE_SIZE and all(
-                source == result and disposition == reason == "retained"
-                for source, result, disposition, reason in page
-            )
             values: list[str | None] = []
             for index, (source, result, disposition, reason) in enumerate(page, offset):
                 receipt = prepared.receipt(index, source) if prepared is not None else None
@@ -712,18 +730,6 @@ class MemoryConsolidator:
                             "created_at": now,
                         }
                     )
-                if retained_page:
-                    values.extend(
-                        (
-                            receipt or new_id("mconmember"),
-                            consolidation_id,
-                            source,
-                            source,
-                            digest,
-                            now,
-                        )
-                    )
-                    continue
                 values.extend(
                     (
                         receipt or new_id("mconmember"),
@@ -736,9 +742,7 @@ class MemoryConsolidator:
                         now,
                     )
                 )
-            statement = (
-                retained_sql if retained_page else sql + ",".join(["(?,?,?,?,?,?,?,?)"] * len(page))
-            )
+            statement = sql + ",".join(["(?,?,?,?,?,?,?,?)"] * len(page))
             connection.execute(statement, values)
 
     def _commit(self, key: str, candidates: _Plan) -> str | None:
@@ -750,7 +754,7 @@ class MemoryConsolidator:
         with self._apply_snapshot(candidates) as (connection, prepared):
             writer_start = time.perf_counter()
             if reviewed_count >= 16384:
-                # Random receipt keys touch many index leaves. Keep the hot set
+                # Random source keys touch many index leaves. Keep the hot set
                 # local to this short-lived writer, without disabling spill or
                 # changing the database durability/checkpoint policy.
                 connection.execute("PRAGMA main.cache_size=-32768")

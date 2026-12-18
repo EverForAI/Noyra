@@ -990,7 +990,11 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   `planning_ms` includes eligibility checks, `prepare_ms` covers optimistic revalidation,
   `compare_ms` is optional snapshot comparison, and `apply_commit_ms` includes
   `receipts_ms` but excludes acquiring the writer and any prior comparison. This is
-  not an exact lock duration. Missing phases are not measured zeros.
+  not an exact lock duration. `writer_window_ms` measures from successful writer
+  admission through commit (including any snapshot comparison and context cleanup),
+  not SQLite's exact lock lifetime. Missing phases are not measured zeros.
+  Prepared receipt IDs use a random round prefix and a traversal ordinal. Treat
+  member IDs as opaque identifiers, not authorization tokens or timestamps.
 - Proactive social cognition considers one known human relationship at a time, only after a channel
   has already been established by an interaction. It may record a contact or help-request delivery
   intent in the durable mailbox, or choose to wait. The built-in web mailbox is a local transport
