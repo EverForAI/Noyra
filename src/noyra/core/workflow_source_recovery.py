@@ -109,6 +109,15 @@ _REVIEWED_SCHEMA_PAIRS: tuple[RecoverySchemaPair, ...] = (
         "831e5e2019db93adbd8f48f3d21c0c0d4fed98d185a2158c478f0020f89eca5e",
         "712899cb5719568a995418cd14be9e497769cd0d7d8807dae815e6f1f6a1e333",
     ),
+    # v129 only changes the receipt insert guard, not workflow evidence.
+    RecoverySchemaPair(
+        128,
+        "5316ece35ebc1cfd6ad302f7d951cc77ee065f7abe983050c5c312afbb8395ef",
+        129,
+        "c42e8d79bbbf0a38557ed756dc600c5934be1b0928ec2022384b999f340d9ca6",
+        "70622583bf36e0437541d9cb889be54f79df0aad20db1fd1a0f35476b72c2e71",
+        "70622583bf36e0437541d9cb889be54f79df0aad20db1fd1a0f35476b72c2e71",
+    ),
     # v128 adds empty receipt metadata; existing workflow evidence is unchanged.
     RecoverySchemaPair(
         127,

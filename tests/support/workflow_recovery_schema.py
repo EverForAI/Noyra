@@ -16,7 +16,7 @@ from noyra.core import workflow_source_recovery as recovery
 from noyra.core.schema.contracts import _SCHEMA_DDL_FINGERPRINTS, _SCHEMA_STRUCTURE_FINGERPRINTS
 from test_d2b_workflow_export_control import control as current_control
 
-TARGET_BY_SOURCE = {116: 118, 117: 118, 124: 125, 125: 126, 126: 127, 127: 128}
+TARGET_BY_SOURCE = {116: 118, 117: 118, 124: 125, 125: 126, 126: 127, 127: 128, 128: 129}
 
 
 @pytest.fixture

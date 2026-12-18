@@ -20,7 +20,7 @@ from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
 from noyra.core.memory_maintenance import PlanBoundary, acknowledge_in_transaction, plan_boundary
-from noyra.core.memory_receipts import membership, seal
+from noyra.core.memory_receipts import membership, mixed_seal, seal
 from noyra.core.private_sources import assert_private_inputs_available
 from noyra.core.source_provenance import MAX_SOURCE_EVENT_IDS
 from noyra.core.types import canonical_json, content_hash, new_id, utc_now
@@ -713,28 +713,23 @@ class MemoryConsolidator:
                         if retained:
                             self._parse_time(row["updated_at"])
                         prepared.append(item, retained)
-                    if (
-                        self.delta_receipts
-                        and prepared.rows
-                        and all(isinstance(item, str) for item in prepared.rows)
-                    ):
-                        prepared.root = membership(
-                            item for item in prepared.rows if isinstance(item, str)
-                        )
+                    if self.delta_receipts and prepared.rows:
                         baseline = candidates.full_receipts
                         if baseline is not None and candidates.refresh_input is not None:
                             _, count, digest, uses = baseline
                             if (
                                 uses < 6
                                 and count < len(prepared.rows) <= count + 4096
-                                and membership(
-                                    item
-                                    for i, item in enumerate(prepared.rows)
-                                    if i < count and isinstance(item, str)
-                                )
+                                and all(isinstance(prepared.rows[i], str) for i in range(count))
+                                and membership(str(prepared.rows[i]) for i in range(count))
                                 == digest
                             ):
                                 prepared.inherit = count
+                        if prepared.inherit or all(isinstance(item, str) for item in prepared.rows):
+                            prepared.root = membership(
+                                item if isinstance(item, str) else item.memory_id
+                                for item in prepared.rows
+                            )
                     self._elapsed("prepare_ms", validation_start)
                     if self._can_wait(db, candidates, prepared):
                         raise _IdleCheck
@@ -764,6 +759,39 @@ class MemoryConsolidator:
                         db.in_transaction
                         and db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
                     ):
+                        # With a sporadic competing writer, do the expensive
+                        # comparison read-only. Promotion must succeed on that exact
+                        # second snapshot; a second race gets the serialized check.
+                        if self.delta_receipts:
+                            with self.database.connection() as fresh:
+                                fresh.execute("BEGIN")
+                                try:
+                                    assert_private_inputs_available(fresh)
+                                    comparison = time.perf_counter()
+                                    self._compare_snapshots(db, fresh)
+                                    self._elapsed("read_compare_ms", comparison)
+                                    with current_commit_scope():
+                                        try:
+                                            fresh.execute(
+                                                "UPDATE memories SET salience=salience WHERE 0"
+                                            )
+                                        except sqlite3.OperationalError as exc:
+                                            if (
+                                                getattr(exc, "sqlite_errorcode", 0) & 255
+                                                != sqlite3.SQLITE_BUSY
+                                            ):
+                                                raise
+                                        else:
+                                            acquired = time.perf_counter()
+                                            assert_private_inputs_available(fresh)
+                                            db.rollback()
+                                            yield fresh, prepared
+                                            fresh.commit()
+                                            self._elapsed("writer_window_ms", acquired)
+                                            return
+                                finally:
+                                    if fresh.in_transaction:
+                                        fresh.rollback()
                         with self.database.transaction() as writer:
                             acquired = time.perf_counter()
                             assert_private_inputs_available(writer)
@@ -1115,11 +1143,15 @@ class MemoryConsolidator:
             base = candidates.full_receipts
             next_base = None
             if (
-                status == "no_change"
-                and prepared is not None
+                prepared is not None
                 and prepared.root is not None
                 and len(dispositions) == len(prepared.rows)
-                and all(a == b for a, b in zip(dispositions, prepared.rows, strict=True))
+                and (prepared.inherit or status == "no_change")
+                and all(
+                    a == b
+                    for i, (a, b) in enumerate(zip(dispositions, prepared.rows, strict=True))
+                    if not prepared.inherit or i < prepared.inherit
+                )
             ):
                 if prepared.inherit and base is not None:
                     base_id, count, root, uses = base
@@ -1130,21 +1162,25 @@ class MemoryConsolidator:
                     self._write_members(
                         connection, consolidation_id, now, dispositions[count:], suffix
                     )
+                    proof = seal(
+                        self.subject_id, consolidation_id, base_id, count, now, prepared.root
+                    )
+                    if status == "committed":
+                        # Bind every physical tail action, including its result and reason.
+                        hashes = [
+                            r[0]
+                            for r in connection.execute(
+                                "SELECT state_hash FROM memory_consolidation_members "
+                                "WHERE consolidation_id=? ORDER BY member_id",
+                                (consolidation_id,),
+                            )
+                        ]
+                        if len(hashes) != reviewed_count - count:
+                            raise IntegrityError("incomplete mixed receipt tail")
+                        proof = mixed_seal(proof, hashes)
                     connection.execute(
                         "INSERT INTO memory_receipt_deltas VALUES (?,?,?,?)",
-                        (
-                            consolidation_id,
-                            base_id,
-                            count,
-                            seal(
-                                self.subject_id,
-                                consolidation_id,
-                                base_id,
-                                count,
-                                now,
-                                prepared.root,
-                            ),
-                        ),
+                        (consolidation_id, base_id, count, proof),
                     )
                     next_base = (base_id, count, root, uses + 1)
                 else:

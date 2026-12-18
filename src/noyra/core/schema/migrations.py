@@ -109,6 +109,23 @@ CREATE INDEX IF NOT EXISTS idx_waiting_cognitive_subject_status_first_waited
     125: MIGRATION_V125,
     # FTS rowids are independent of memories.rowid (including after VACUUM).
     # Build the locator from existing postings, not from insertion order.
+    129: """
+DROP TRIGGER IF EXISTS memory_receipt_delta_guard;
+CREATE TRIGGER IF NOT EXISTS memory_receipt_delta_guard BEFORE INSERT ON memory_receipt_deltas
+BEGIN
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM memory_consolidation_runs r JOIN memory_consolidation_runs b
+        ON b.subject_id=r.subject_id AND b.rowid<r.rowid
+        WHERE r.consolidation_id=NEW.consolidation_id AND b.consolidation_id=NEW.baseline_id
+        AND r.status IN ('committed','no_change') AND b.status='no_change'
+        AND r.reviewed_count<=b.reviewed_count+4096
+        AND b.reviewed_count=NEW.inherited_count AND r.reviewed_count>b.reviewed_count
+        AND NOT EXISTS(SELECT 1 FROM memory_receipt_deltas
+                       WHERE consolidation_id=b.consolidation_id)
+        AND NOT EXISTS(SELECT 1 FROM memory_receipt_deltas WHERE baseline_id=r.consolidation_id)
+    ) THEN RAISE(ABORT,'invalid memory receipt baseline') END;
+END;
+""",
     128: """
 CREATE TABLE IF NOT EXISTS memory_receipt_deltas (
     consolidation_id TEXT PRIMARY KEY NOT NULL

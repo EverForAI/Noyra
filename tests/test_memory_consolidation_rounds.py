@@ -1492,7 +1492,7 @@ def test_retained_delta_history(case: Case, fault: str, tmp_path: Path) -> None:
                     == 3
                 )
                 count = c.execute("SELECT count(*) FROM memory_receipt_deltas").fetchone()[0]
-                assert count == int(fault in {"normal", "tamper"})
+                assert count == int(fault in {"normal", "tamper", "action"})
                 assert (
                     c.execute("SELECT count(*) FROM memory_consolidation_members").fetchone()[0]
                     == 3 - count
@@ -1577,6 +1577,15 @@ def test_delta_matches_full_and_rebases_without_chaining(case: Case, tmp_path: P
                         ]
 
                 assert members(full) == members(delta)
+            from noyra.core.errors import PayloadLimitError
+
+            with case.database.read_transaction() as c:
+                queries: list[str] = []
+                c.set_trace_callback(queries.append)
+                assert len(verify_deltas(c, case.subject)) == 6
+                assert sum("SELECT m.*,s.subject_id AS owner" in q for q in queries) == 7
+                with pytest.raises(PayloadLimitError):
+                    verify_deltas(c, case.subject, limit=26)
             with case.database.transaction() as c:
                 assert tuple(
                     c.execute(
@@ -1588,3 +1597,142 @@ def test_delta_matches_full_and_rebases_without_chaining(case: Case, tmp_path: P
             MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
         finally:
             delta.discard_plan()
+
+
+@pytest.mark.parametrize("race", ["quiet", "business", "memory"])
+def test_delta_read_compare_requires_exact_promotion(case: Case, race: str) -> None:
+    from collections.abc import Iterator
+
+    case.memory("one")
+    w = MemoryConsolidator(
+        case.database, case.subject, clock=case.clock, incremental=True, delta_receipts=True
+    )
+    check = w._recheck_pages
+    compare = w._compare_snapshots
+
+    def interfere(*args: Any) -> Iterator[Any]:
+        yield from check(*args)
+        EventStore(case.database).append(case.subject, "experience", "other", {})
+
+    calls = 0
+
+    def compare_then_race(*args: Any) -> None:
+        nonlocal calls
+        compare(*args)
+        calls += 1
+        if calls == 1 and race == "business":
+            EventStore(case.database).append(case.subject, "experience", "again", {})
+        if calls == 1 and race == "memory":
+            case.memory("changed after comparison")
+
+    with (
+        patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1),
+        patch.object(w, "_recheck_pages", side_effect=interfere),
+        patch.object(w, "_compare_snapshots", side_effect=compare_then_race),
+    ):
+        try:
+            result = w.run_due()
+            timings = w.observation()["timings"]
+            assert isinstance(timings, dict) and "read_compare_ms" in timings
+            if race == "memory":
+                assert result is None and w.latest() is None
+                assert not snapshot(case)["memory_consolidation_members"]
+            else:
+                assert result == "memory_consolidation_no_change"
+                assert ("compare_ms" in timings) == (race == "business")
+                MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
+        finally:
+            w.discard_plan()
+
+
+@pytest.mark.parametrize("mode", ["strengthen", "archive", "summary", "prefix", "rollback"])
+def test_mixed_receipts_preserve_actions(case: Case, mode: str) -> None:
+    import sqlite3
+    import time
+
+    from noyra.core.memory_receipts import LOGICAL_MEMBERS, verify_deltas
+    from noyra.interaction.erasure import _review_memory_consolidation_lineage
+
+    base = case.memory("old", salience=0.7)
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        interval_seconds=0,
+        incremental=True,
+        delta_receipts=True,
+        minimum_active_memories=0,
+    )
+    store = MemoryStore(case.database, clock=case.clock)
+    with patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            case.now += timedelta(seconds=60)
+            if mode == "strengthen":
+                item = case.memory("uniquestrengthtoken", salience=0.8)
+                for index in range(3):
+                    store.recall(
+                        case.subject,
+                        "uniquestrengthtoken",
+                        context_type="test",
+                        context_id=str(index),
+                        limit=1,
+                    )
+            elif mode == "summary":
+                e = EventStore(case.database).append(case.subject, "experience", "fixture", {})
+                for text in ("weak a", "weak b"):
+                    item = store.create(
+                        case.subject,
+                        "episodic",
+                        text,
+                        salience=0.1,
+                        confidence=0.2,
+                        source_event_ids=(e.event_id,),
+                    )
+                case.now += timedelta(days=181)
+            else:
+                item = case.memory("OLD", salience=0.9 if mode == "prefix" else 0.1)
+            if mode == "rollback":
+                before = snapshot(case)
+                with case.database.transaction() as c:
+                    c.execute(
+                        "CREATE TRIGGER fail_tail BEFORE INSERT ON memory_receipt_deltas "
+                        "BEGIN SELECT RAISE(ABORT,'reject'); END"
+                    )
+                with pytest.raises(sqlite3.IntegrityError, match="reject"):
+                    w.run_due()
+                assert snapshot(case) == before
+                return
+            assert w.run_due() == "memory_consolidation_committed"
+            last = w.latest()
+            assert last
+            with case.database.read_transaction() as c:
+                inherited = verify_deltas(c, case.subject)
+                assert bool(inherited) == (mode != "prefix")
+                rows = dict(
+                    c.execute(
+                        LOGICAL_MEMBERS
+                        + "SELECT source_memory_id,disposition FROM logical_members "
+                        "WHERE consolidation_id=?",
+                        (last.consolidation_id,),
+                    )
+                )
+                assert len(rows) == last.reviewed_count
+                if mode == "prefix":
+                    assert rows[base.memory_id] == "archived_duplicate"
+                else:
+                    assert rows[base.memory_id] == "retained"
+                    assert (
+                        rows[item.memory_id]
+                        == {
+                            "summary": "summarized",
+                            "archive": "archived_duplicate",
+                            "strengthen": "strengthened",
+                        }[mode]
+                    )
+                    _review_memory_consolidation_lineage(
+                        c, case.subject, {base.memory_id, item.memory_id}, time.monotonic() + 10
+                    )
+            store.verify_lifecycle_integrity(case.subject)
+        finally:
+            w.discard_plan()
