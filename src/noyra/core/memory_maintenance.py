@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -129,3 +130,48 @@ def writer_fence(c: sqlite3.Connection, subject: str) -> tuple[int, int, PlanBou
     if boundary.rebuild_required or boundary.frozen:
         return None
     return c.execute("PRAGMA main.schema_version").fetchone()[0], row[0], boundary
+
+
+def memory_pressure(proc: Path = Path("/proc"), groups: Path = Path("/sys/fs/cgroup")) -> str:
+    """Advisory Linux working-set headroom. Unknown must never block maintenance."""
+    if sys.platform != "linux":
+        return "unknown"
+    available = []
+    try:
+        for line in (proc / "meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                available.append(int(line.split()[1]) * 1024)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        rel = next(
+            line[3:]
+            for line in (proc / "self/cgroup").read_text().splitlines()
+            if line.startswith("0::/")
+        )
+        if ".." not in Path(rel).parts:
+            folder = groups / rel.lstrip("/")
+            for _ in range(16):
+                if (folder / "memory.max").is_file():
+                    raw = (folder / "memory.max").read_text().strip()
+                    if raw != "max":
+                        current = int((folder / "memory.current").read_text())
+                        stats = dict(
+                            line.split()
+                            for line in (folder / "memory.stat").read_text().splitlines()
+                        )
+                        inactive = int(stats["inactive_file"])
+                        if 0 <= inactive <= current and int(raw) > 0:
+                            available.append(int(raw) - current + inactive)
+                if folder == groups:
+                    break
+                folder = folder.parent
+    except (OSError, ValueError, KeyError, StopIteration):
+        pass
+    if not available:
+        return "unknown"
+    headroom = min(available)
+    if headroom < 96 << 20:
+        return "critical"
+    return "low" if headroom < 256 << 20 else "normal"

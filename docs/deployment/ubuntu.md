@@ -510,6 +510,8 @@ NOYRA_COOPERATIVE_MEMORY_MAINTENANCE=false
 NOYRA_DELTA_MEMORY_RECEIPTS=false
 # Experimental WAL contention optimization; requires incremental planning.
 NOYRA_FENCED_MEMORY_WRITES=false
+# Opt-in resource limits. Read-only slicing also requires cooperative + fenced.
+NOYRA_BUDGETED_MEMORY_MAINTENANCE=false
 NOYRA_MEMORY_CONSOLIDATION_INTERVAL_SECONDS=86400
 NOYRA_MEMORY_STALE_AFTER_DAYS=30
 NOYRA_MEMORY_ARCHIVE_AFTER_DAYS=180
@@ -1046,6 +1048,21 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   comparison/retry behavior. Privacy and predecessor checks remain mandatory.
   Requires exclusive application ownership of the database and ordinary SQLite
   DML with triggers enabled; do not use with external writers or live file swaps.
+  Budgeted maintenance requires incremental planning. Linux headroom is the
+  minimum of host MemAvailable and readable cgroup v2 limits less current usage
+  plus inactive file cache. This is an estimate, not an OS reservation. Missing
+  telemetry alone never pauses work. Below 256 MiB the planning batch is capped
+  at 256 rows and SQLite cache targets drop to 4 MiB (plan) and 8 MiB (large
+  writer). Below 96 MiB the worker waits 60 seconds up to three times before
+  allowing a reduced-budget attempt. Continued pressure does not restart that
+  delay on every batch. This does not guarantee a process RSS limit.
+  With cooperative and fenced operation enabled, eligible read-only idle checks
+  release the reader between dispatches. Each slice targets 250 ms / 8192 rows
+  (75 ms / 2048 rows under pressure), checked after each 64-row page. This is
+  not a hard deadline. The cursor only tracks scheduling progress: a stale
+  fence or changed input requires fresh validation. Actual writes always use
+  the normal full validation and atomic commit path. `validated_rows` and
+  `slice_ms` describe progress and timing, not a successful consolidation.
   The runtime export contains physical rows plus `memory_receipt_deltas`
   and `memory_receipt_exclusions`. For runs without exclusions:
   For a delta, concatenate the referenced full run and its own suffix, each

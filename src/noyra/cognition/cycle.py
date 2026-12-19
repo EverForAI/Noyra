@@ -257,6 +257,7 @@ class CognitionCycle:
             cooperative=self.settings.cooperative_memory_maintenance,
             delta_receipts=self.settings.delta_memory_receipts,
             fenced_writes=self.settings.fenced_memory_writes,
+            budgeted=self.settings.budgeted_memory_maintenance,
         )
         self.memory_integrator = SemanticMemoryIntegrator(
             kernel.database,

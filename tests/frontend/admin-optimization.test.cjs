@@ -1596,3 +1596,14 @@ test("cooperative scheduling distinguishes read-only checks and writer delays", 
   assert.match(summary.innerHTML,/最早 17 秒后重试/);
   assert.doesNotMatch(summary.innerHTML,/只读复核/);
 });
+
+test("budgeted maintenance shows memory retry separately from validation progress",()=>{
+  const {sandbox,nodes}=observationContext();
+  const data={format:"noyra-runtime-observation/v1",database_observation:"ok",cognition:{enabled:true},lifecycle:"active",autonomy:{status:"running",blockers:[]}};
+  sandbox.renderRuntimeObservation({...data,memory_maintenance:{status:"pressure_wait",pressure:"critical",pressure_waits:2,retry_after_seconds:54}},{});
+  const summary=nodes.get("#cognition-summary");
+  assert.match(summary.innerHTML,/2 \/ 3 次 · 最早 54 秒后复查/);
+  sandbox.renderRuntimeObservation({...data,memory_maintenance:{status:"validating",validated_rows:640}},{});
+  assert.match(summary.innerHTML,/640 条/);
+  assert.doesNotMatch(summary.innerHTML,/内存压力延期/);
+});

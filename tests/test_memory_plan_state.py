@@ -334,3 +334,24 @@ def test_memory_fence_is_monotone_independent_and_transactional(tmp_path: Path) 
         c.execute("ROLLBACK TO test")
         assert revision() == before
         c.execute("RELEASE test")
+
+
+def test_memory_pressure_handles_parent_limits_and_reclaimable_cache(tmp_path: Path) -> None:
+    from noyra.core.memory_maintenance import memory_pressure
+
+    proc = tmp_path / "proc"
+    group = tmp_path / "groups"
+    (proc / "self").mkdir(parents=True)
+    (group / "service").mkdir(parents=True)
+    with patch("noyra.core.memory_maintenance.sys.platform", "linux"):
+        assert memory_pressure(proc, group) == "unknown"
+        (proc / "self/cgroup").write_text("0::/service")
+        (proc / "meminfo").write_text("MemAvailable: 500000 kB")
+        (group / "service/memory.max").write_text("max")
+        (group / "memory.max").write_text(str(2048 << 20))
+        (group / "memory.current").write_text(str(2040 << 20))
+        for reclaim, expected in [(512, "normal"), (128, "low"), (0, "critical")]:
+            (group / "memory.stat").write_text(f"inactive_file {reclaim << 20}")
+            assert memory_pressure(proc, group) == expected
+        (group / "memory.stat").write_text("bad")
+        assert memory_pressure(proc, group) == "normal"

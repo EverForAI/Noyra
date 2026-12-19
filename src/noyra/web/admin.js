@@ -1064,13 +1064,16 @@ function renderRuntimeObservation(observation,state) {
   const watchdog = observation.integrity_watchdog;
   const integrity = observation.integrity;
   const maintenance=observation.memory_maintenance;
-  const maintenanceStatus={verified_idle:"只读复核无变化，未新增整理轮次",yielded:"优先让行业务写入",idle:"未到期",running:"执行中",planning:"分批规划中",retry:"快照变化，等待重试",deferred:"缓存不可用，维护延期",failed:"本次维护失败",completed:"已完成",suspended:"规划状态不可用或已冻结"};
+  const maintenanceStatus={validating:"分批只读核验中",pressure_wait:"内存紧张，等待复查",verified_idle:"只读复核无变化，未新增整理轮次",yielded:"优先让行业务写入",idle:"未到期",running:"执行中",planning:"分批规划中",retry:"快照变化，等待重试",deferred:"缓存不可用，维护延期",failed:"本次维护失败",completed:"已完成",suspended:"规划状态不可用或已冻结"};
   const pageMode={pending:"尚未选择",memory:"内存",protected:"加密卷分页",memory_fallback:"受限内存回退"};
   const fallback={pool_budget:"共享预算不足",unverified_mount:"未确认专用加密卷",storage_unavailable:"分页存储不可用"};
   const maintenanceRows=maintenance ? [
     ["记忆维护",maintenanceStatus[maintenance.status] || "状态未知"],
     ...(maintenance.status==="verified_idle" ? [["连续只读复核",`${maintenance.idle_checks} 次`]] : []),
     ...(maintenance.status==="yielded" ? [["写入让行",`最早 ${maintenance.writer_retry_seconds} 秒后重试`]] : []),
+    ...(maintenance.status==="validating" ? [["本轮已核验",`${maintenance.validated_rows} 条`]] : []),
+    ...(maintenance.status==="pressure_wait" ? [["内存压力延期",`${maintenance.pressure_waits} / 3 次 · 最早 ${maintenance.retry_after_seconds} 秒后复查`]] : []),
+    ...(maintenance.pressure==="low" || maintenance.pressure==="critical" ? [["维护内存余量",maintenance.pressure==="critical" ? "严重不足" : "偏低，已降速"]] : []),
     ["最近规划模式",`${pageMode[maintenance.last_mode] || "未知"}${maintenance.fallback_reason ? " · "+(fallback[maintenance.fallback_reason] || "原因未知") : ""}`],
     ["本进程最近维护成功",maintenance.last_success_at ? formatTimestamp(maintenance.last_success_at) : "尚无记录"],
     ["连续资源延期",`${maintenance.consecutive_deferrals ?? "未知"} 次${maintenance.status==="deferred" ? (maintenance.retry_after_seconds>0 ? ` · 最早 ${maintenance.retry_after_seconds} 秒后重试` : " · 等待调度") : ""}`],

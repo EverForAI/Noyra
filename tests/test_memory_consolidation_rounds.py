@@ -2067,3 +2067,111 @@ def test_fenced_promotion_only_reuses_unchanged_projection(case: Case, change: s
                 )
         finally:
             w.discard_plan()
+
+
+@pytest.mark.parametrize("change", ["none", "append", "freeze", "other", "deadline", "event"])
+def test_budgeted_readonly_check_never_authorizes_a_write(case: Case, change: str) -> None:
+    from noyra.mind import consolidation as mod
+
+    for name in ("first", "second", "third"):
+        case.memory(name)
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        interval_seconds=60,
+        incremental=True,
+        cooperative=True,
+        fenced_writes=True,
+        budgeted=True,
+    )
+    with (
+        patch.object(mod, "_OPTIMISTIC_MIN_ROWS", 1),
+        patch.object(mod, "_PAGE_SIZE", 1),
+        patch.object(mod, "_SLICE_PAGES", 1),
+        patch.object(mod, "memory_pressure", return_value="normal"),
+    ):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            before = snapshot(case)
+            case.now += timedelta(seconds=60)
+            assert w.run_due() is None
+            assert w.observation()["validated_rows"] == 1
+            with case.database.transaction() as c:
+                if change == "freeze":
+                    c.execute("UPDATE memory_plan_state SET frozen=1")
+            if change == "append":
+                case.memory("new")
+            if change == "event":
+                EventStore(case.database).append(case.subject, "experience", "fixture", {})
+            if change == "other":
+                IdentityStore(case.database).ensure("other", content_hash("other"))
+                Case(case.database, case.now, "other").memory("foreign")
+            if change == "deadline":
+                case.now += timedelta(days=8)
+            with patch.object(w, "_recheck_pages", wraps=w._recheck_pages) as checks:
+                result = w.run_due()
+                if change in {"none", "event"}:
+                    assert result is None and w.observation()["validated_rows"] == 2
+                    assert w.run_due() is None and w.observation()["status"] == "verified_idle"
+                    assert not checks.called
+                    assert (
+                        snapshot(case)["memory_consolidation_members"]
+                        == before["memory_consolidation_members"]
+                    )
+                elif change == "freeze":
+                    assert result is None and w._baseline is None
+                else:
+                    assert checks.called
+                    if change != "other":
+                        assert result == "memory_consolidation_no_change"
+            assert w.observation()["validated_rows"] == 0
+        finally:
+            w.discard_plan()
+
+
+def test_memory_pressure_retry_is_bounded(case: Case) -> None:
+    case.memory("one")
+    w = MemoryConsolidator(
+        case.database, case.subject, clock=case.clock, incremental=True, budgeted=True
+    )
+    with (
+        patch("noyra.mind.consolidation.memory_pressure", return_value="critical") as probe,
+        patch("noyra.mind.consolidation.time.monotonic", return_value=1000) as timer,
+    ):
+        try:
+            for i in range(3):
+                assert w.run_due() is None and w.latest() is None
+                assert w.observation()["pressure_waits"] == i + 1
+                assert w.run_due() is None and probe.call_count == i + 1
+                timer.return_value += 60
+            assert w.run_due() == "memory_consolidation_no_change"
+            assert w.observation()["pressure_waits"] == 0
+        finally:
+            w.discard_plan()
+
+
+def test_critical_pressure_does_not_restart_cooldown_per_batch(case: Case) -> None:
+    for text in ("first", "second", "third"):
+        case.memory(text)
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        incremental=True,
+        budgeted=True,
+        planning_batch=1,
+    )
+    with (
+        patch("noyra.mind.consolidation.memory_pressure", return_value="critical"),
+        patch("noyra.mind.consolidation.time.monotonic", return_value=1000) as timer,
+    ):
+        try:
+            for _ in range(3):
+                assert w.run_due() is None and w.observation()["status"] == "pressure_wait"
+                timer.return_value += 60
+            for _ in range(2):
+                assert w.run_due() is None and w.observation()["status"] == "planning"
+            assert w.run_due() == "memory_consolidation_no_change"
+        finally:
+            w.discard_plan()

@@ -22,6 +22,7 @@ from noyra.core.events import EventStore
 from noyra.core.memory_maintenance import (
     PlanBoundary,
     acknowledge_in_transaction,
+    memory_pressure,
     plan_boundary,
     writer_fence,
 )
@@ -36,6 +37,7 @@ from .types import MemoryConsolidationRecord, MemoryRecord
 
 _ROW_ENCODER = json.JSONEncoder(allow_nan=False, ensure_ascii=False, separators=(",", ":"))
 _PAGE_SIZE = 64
+_SLICE_PAGES = 128
 _OPTIMISTIC_MIN_ROWS = 1024
 _MAX_RESIDENT_BYTES = 64 * 1024 * 1024
 
@@ -95,6 +97,9 @@ class _Plan:
         self.full_receipts: tuple[str, int, str, int] | None = None
         self.anchor: str | None = None
         self.idle_checks = 0
+        self.scan_after: str | None = None
+        self.scan_count = 0
+        self.scan_fence: tuple[int, int, PlanBoundary] | None = None
         self.checked_at: float | None = None
         self.seal = -1
         self.refresh_input: PlanBoundary | None = None
@@ -191,6 +196,7 @@ class MemoryConsolidator:
         cooperative: bool = False,
         delta_receipts: bool = False,
         fenced_writes: bool = False,
+        budgeted: bool = False,
     ):
         self.database = database
         self.subject_id = subject_id
@@ -207,6 +213,11 @@ class MemoryConsolidator:
         self.cooperative = cooperative and incremental
         self.delta_receipts = delta_receipts and incremental
         self.fenced_writes = fenced_writes and incremental
+        self.budgeted = budgeted and incremental
+        self._pressure = "unknown"
+        self._scan_progress = 0
+        self._pressure_waits = 0
+        self._reduced_round: str | None = None
         self._yielded_key: str | None = None
         self._yield_until = 0.0
         self._idle_checks = 0
@@ -242,6 +253,8 @@ class MemoryConsolidator:
             self._mode = "protected" if pages.directory is not None else "memory_fallback"
             self._fallback = pages.fallback_reason
         try:
+            if self._pressure in {"critical", "low"}:
+                pages.db.execute("PRAGMA cache_size=-4096")
             return _Plan(key, pages)
         except BaseException:
             pages.close()
@@ -253,13 +266,20 @@ class MemoryConsolidator:
             return {
                 "status": self._status,
                 "idle_checks": self._idle_checks,
+                "pressure": self._pressure,
+                "pressure_waits": self._pressure_waits,
+                "validated_rows": self._scan_progress if self._status == "validating" else 0,
                 "writer_retry_seconds": max(0, math.ceil(self._yield_until - time.monotonic()))
                 if self._status == "yielded"
                 else 0,
                 "last_mode": self._mode,
                 "fallback_reason": self._fallback,
                 "consecutive_deferrals": self._deferrals,
-                "reason": "cache_unavailable" if self._deferrals else None,
+                "reason": "memory_pressure"
+                if self._status == "pressure_wait"
+                else "cache_unavailable"
+                if self._deferrals
+                else None,
                 "retry_after_seconds": max(0, math.ceil(self._deferred_until - time.monotonic())),
                 "last_success_at": self._success_at,
                 "timings": self._times.copy(),
@@ -292,6 +312,7 @@ class MemoryConsolidator:
             with self._metrics_lock:
                 if result in {"memory_consolidation_committed", "memory_consolidation_no_change"}:
                     self._success_at = utc_now()
+                    self._reduced_round = None
                     self._idle_checks = 0
                     self._yielded_key = None
                     self._yield_until = 0.0
@@ -361,6 +382,24 @@ class MemoryConsolidator:
         with self._metrics_lock:
             self._status = "running"
             self._times = {}
+        if self.budgeted:
+            pressure = memory_pressure()
+            with self._metrics_lock:
+                self._pressure = pressure
+                if pressure != "critical":
+                    self._reduced_round = None
+                if (
+                    pressure == "critical"
+                    and self._reduced_round != key
+                    and self._pressure_waits < 3
+                ):
+                    self._pressure_waits += 1
+                    self._deferred_until = time.monotonic() + 60
+                    self._status = "pressure_wait"
+                    return None
+                self._pressure_waits = 0
+                if pressure == "critical":
+                    self._reduced_round = key
         plan = self._take_baseline() if self.incremental else None
         if plan is None:
             if self.planning_batch is None or self._retry_whole:
@@ -370,7 +409,10 @@ class MemoryConsolidator:
                 self._plan = None
                 plan.generation = generation
                 try:
-                    if not self._extend(plan, max(1, self.planning_batch)):
+                    batch = max(1, self.planning_batch)
+                    if self._pressure in {"critical", "low"}:
+                        batch = min(batch, 256)
+                    if not self._extend(plan, batch):
                         self._plan = plan
                         self._elapsed("planning_ms", self._started)
                         return None
@@ -389,6 +431,31 @@ class MemoryConsolidator:
             plan.check_storage()
             retain = self.incremental and plan.retain()
             self._elapsed("planning_ms", self._started)
+            if self.budgeted and plan.storage is not None:
+                plan.db.execute(
+                    "PRAGMA cache_size=-4096"
+                    if self._pressure in {"critical", "low"}
+                    else "PRAGMA cache_size=-16384"
+                )
+            if (
+                retain
+                and self.budgeted
+                and self.cooperative
+                and self.fenced_writes
+                and plan.anchor
+                and plan.refresh_input is not None
+                and not plan.refresh_input.pending
+                and not self._deferrals
+                and plan.idle_checks < 6
+                and self.interval_seconds > 0
+                and len(plan) >= _OPTIMISTIC_MIN_ROWS
+                and self._idle_slice(plan)
+            ):
+                self._baseline = plan
+                return None
+            plan.scan_after = None
+            plan.scan_count = 0
+            plan.scan_fence = None
             result = self._commit(key, plan)
             self._retry_whole = False
             if retain and result in {
@@ -398,17 +465,26 @@ class MemoryConsolidator:
                 self._baseline = plan
             return result
         except _IdleCheck:
+            completed_fence = plan.scan_fence
+            plan.scan_after = None
+            plan.scan_count = 0
+            plan.scan_fence = None
             # A writer may have advanced during the read. Never suppress a new
             # generation, a privacy freeze or a competing completed round.
             with self.database.read_transaction() as fresh:
                 assert_private_inputs_available(fresh)
                 if (
-                    plan_boundary(fresh, self.subject_id) != plan.refresh_input
+                    (
+                        completed_fence is not None
+                        and writer_fence(fresh, self.subject_id) != completed_fence
+                    )
+                    or plan_boundary(fresh, self.subject_id) != plan.refresh_input
                     or self._round_key(self._latest_connection(fresh)) != key
                 ):
                     with self._metrics_lock:
                         self._status = "retry"
                     return None
+            self._reduced_round = None
             plan.idle_checks += 1
             plan.checked_at = time.monotonic()
             self._baseline = plan
@@ -672,6 +748,98 @@ class MemoryConsolidator:
             before.close()
             after.close()
 
+    @staticmethod
+    def _always_retained(item: _Entry, row: sqlite3.Row) -> bool:
+        return (
+            item.keeper == item.memory_id
+            and (item.access_count < 3 or row["salience"] >= 0.95)
+            and (
+                row["memory_type"] not in {"episodic", "reflection", "prediction"}
+                or item.access_count > 0
+                or row["salience"] >= 0.3
+                or row["confidence"] >= 0.55
+            )
+        )
+
+    def _idle_slice(self, plan: _Plan) -> bool:
+        # No transaction, row data or prepared action survives a yield. Progress
+        # is ONLY for a scheduling check, never accepted as proof for a write.
+        start = time.perf_counter()
+        low = self._pressure in {"critical", "low"}
+        budget = 0.075 if low else 0.25
+        with self.database.read_transaction() as db:
+            assert_private_inputs_available(db)
+            fence = writer_fence(db, self.subject_id)
+            if (
+                fence is None
+                or fence[2] != plan.refresh_input
+                or (plan.scan_fence is not None and fence != plan.scan_fence)
+            ):
+                return False
+            latest = self._latest_connection(db)
+            if (
+                latest is None
+                or latest.consolidation_id != plan.anchor
+                or latest.status != "no_change"
+                or latest.reviewed_count != len(plan)
+            ):
+                return False
+            elapsed = (
+                self._parse_time(self.clock()) - self._parse_time(latest.created_at)
+            ).total_seconds()
+            if not self.interval_seconds <= elapsed < min(7 * self.interval_seconds, 7 * 86400):
+                return False
+            plan.scan_fence = fence
+            for _ in range(min(32, _SLICE_PAGES) if low else _SLICE_PAGES):
+                where = "" if plan.scan_after is None else "WHERE p.id>?"
+                args = () if plan.scan_after is None else (plan.scan_after,)
+                page = [
+                    _Entry(*r)
+                    for r in plan.db.execute(
+                        "SELECT p.id,p.fingerprint,p.uses,coalesce(d.keeper,p.id),p.position "
+                        "FROM plan p LEFT JOIN duplicates d ON d.id=p.id "
+                        + where
+                        + " ORDER BY p.id LIMIT ?",
+                        (*args, _PAGE_SIZE),
+                    )
+                ]
+                if not page:
+                    break
+                rows = {
+                    r["memory_id"]: r
+                    for r in self._rows(db, positions=[item.position for item in page])
+                }
+                for item in page:
+                    row = rows.get(item.memory_id)
+                    if row is None or self._fingerprint(row) != item.fingerprint:
+                        raise _SnapshotChanged
+                    if not self._always_retained(item, row):
+                        return False
+                    self._parse_time(row["updated_at"])
+                plan.scan_after = page[-1].memory_id
+                plan.scan_count += len(page)
+                if plan.scan_count >= latest.reviewed_count:
+                    break
+                if time.perf_counter() - start >= budget:
+                    break
+            self._elapsed("slice_ms", start)
+            if plan.scan_count == latest.reviewed_count:
+                if (
+                    db.execute(
+                        "SELECT count(*) FROM memories WHERE subject_id=? AND status='active'",
+                        (self.subject_id,),
+                    ).fetchone()[0]
+                    != plan.scan_count
+                ):
+                    raise _SnapshotChanged
+                raise _IdleCheck
+            if not page or plan.scan_count > latest.reviewed_count:
+                raise _SnapshotChanged
+            with self._metrics_lock:
+                self._status = "validating"
+                self._scan_progress = plan.scan_count
+            return True
+
     def _can_wait(self, db: sqlite3.Connection, plan: _Plan, prepared: _Prepared) -> bool:
         # Only the unchanged plan retained after our own completed no-op can
         # qualify. A notification is never proof: every fingerprint and action
@@ -774,16 +942,7 @@ class MemoryConsolidator:
                     for item, row in self._recheck_pages(db, candidates):
                         # Even if the clock advances, these rows cannot be
                         # archived or strengthened. Defer all other decisions.
-                        retained = (
-                            item.keeper == item.memory_id
-                            and (item.access_count < 3 or row["salience"] >= 0.95)
-                            and (
-                                row["memory_type"] not in {"episodic", "reflection", "prediction"}
-                                or item.access_count > 0
-                                or row["salience"] >= 0.3
-                                or row["confidence"] >= 0.55
-                            )
-                        )
+                        retained = self._always_retained(item, row)
                         if retained:
                             self._parse_time(row["updated_at"])
                         prepared.append(item, retained)
@@ -1021,7 +1180,11 @@ class MemoryConsolidator:
                 # Random source keys touch many index leaves. Keep the hot set
                 # local to this short-lived writer, without disabling spill or
                 # changing the database durability/checkpoint policy.
-                connection.execute("PRAGMA main.cache_size=-32768")
+                connection.execute(
+                    "PRAGMA main.cache_size=-8192"
+                    if self._pressure in {"low", "critical"}
+                    else "PRAGMA main.cache_size=-32768"
+                )
             if (
                 connection.execute(
                     "SELECT 1 FROM memory_consolidation_runs WHERE subject_id = ? "
