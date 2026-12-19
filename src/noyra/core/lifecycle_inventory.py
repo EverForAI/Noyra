@@ -70,7 +70,7 @@ _GROUPS: dict[str, str] = {
     memories memory_accesses memory_block_revision_event_coverage
     memory_block_revision_event_sources memory_block_revision_lineage
     memory_block_revision_sources memory_block_revisions memory_blocks
-    memory_receipt_deltas
+    memory_receipt_deltas memory_receipt_exclusions
     memory_consolidation_members memory_consolidation_runs memory_embedding_inputs
     memory_embeddings memory_fts memory_fts_config memory_fts_content memory_fts_data
     memory_fts_docsize memory_fts_idx memory_fts_locator memory_integration_revisions

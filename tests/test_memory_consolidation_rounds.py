@@ -1794,3 +1794,179 @@ def test_yield_keeps_only_current_delta_baseline(case: Case, change: str) -> Non
             MemoryStore(case.database).verify_lifecycle_integrity(case.subject)
         finally:
             w.discard_plan()
+
+
+@pytest.mark.parametrize("mode", ["replace", "removed", "tamper", "rollback", "strengthen"])
+def test_sparse_receipt_differences(case: Case, mode: str) -> None:
+    import sqlite3
+    import time
+
+    from noyra.core.memory_receipts import LOGICAL_MEMBERS, verify_deltas
+    from noyra.core.runtime_export import RuntimeLogExporter
+    from noyra.interaction.erasure import _review_memory_consolidation_lineage
+    from noyra.interaction.reflection_lineage import _memory_counts
+
+    stable = case.memory("stable")
+    old = case.memory("uniquechanged", salience=0.4)
+    store = MemoryStore(case.database, clock=case.clock)
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        incremental=True,
+        delta_receipts=True,
+        interval_seconds=0,
+    )
+    with patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            case.now += timedelta(seconds=60)
+            if mode == "removed":
+                store.revise(
+                    old.memory_id,
+                    content=old.content,
+                    status="archived",
+                    salience=0.4,
+                    confidence=0.8,
+                    source_event_ids=store.source_event_ids(old.memory_id),
+                    reason="fixture",
+                )
+            elif mode == "strengthen":
+                for i in range(3):
+                    store.recall(
+                        case.subject,
+                        "uniquechanged",
+                        limit=1,
+                        context_type="test",
+                        context_id=str(i),
+                    )
+            else:
+                case.memory("UNIQUECHANGED", salience=0.9)
+            if mode == "rollback":
+                with case.database.transaction() as c:
+                    c.execute(
+                        "CREATE TRIGGER reject BEFORE INSERT ON memory_receipt_exclusions "
+                        "BEGIN SELECT RAISE(ABORT,'reject'); END"
+                    )
+                before = snapshot(case)
+                with pytest.raises(sqlite3.IntegrityError, match="reject"):
+                    w.run_due()
+                assert snapshot(case) == before
+                with case.database.connection() as c:
+                    assert not verify_deltas(c, case.subject)
+                return
+            assert w.run_due() == (
+                "memory_consolidation_no_change"
+                if mode == "removed"
+                else "memory_consolidation_committed"
+            )
+            last = w.latest()
+            assert last
+            with case.database.read_transaction() as c:
+                assert verify_deltas(c, case.subject) == {last.consolidation_id: 1}
+                assert (
+                    c.execute("SELECT source_memory_id FROM memory_receipt_exclusions").fetchone()[
+                        0
+                    ]
+                    == old.memory_id
+                )
+                rows = dict(
+                    c.execute(
+                        LOGICAL_MEMBERS
+                        + "SELECT source_memory_id,disposition FROM logical_members "
+                        "WHERE consolidation_id=?",
+                        (last.consolidation_id,),
+                    )
+                )
+                assert len(rows) == last.reviewed_count and rows[stable.memory_id] == "retained"
+                assert rows.get(old.memory_id) == (
+                    {"removed": None, "strengthen": "strengthened"}.get(mode, "archived_duplicate")
+                )
+                assert _memory_counts(c, case.subject, {old.memory_id}, 100, time.monotonic() + 10)[
+                    "memory_consolidations_using_lineage"
+                ] == (1 if mode == "removed" else 2)
+                _review_memory_consolidation_lineage(
+                    c, case.subject, {old.memory_id}, time.monotonic() + 10
+                )
+            store.verify_lifecycle_integrity(case.subject)
+            if mode == "replace":
+                assert (
+                    RuntimeLogExporter(case.database).export(case.subject, actor="test").row_count
+                    > 0
+                )
+            if mode == "tamper":
+                with case.database.transaction() as c:
+                    c.execute("DROP TRIGGER memory_exclusion_delete")
+                    c.execute("DELETE FROM memory_receipt_exclusions")
+                with pytest.raises(IntegrityError, match="exclusions"):
+                    store.verify_lifecycle_integrity(case.subject)
+        finally:
+            w.discard_plan()
+
+
+def test_sparse_summary_restore_and_subject_isolation(case: Case, tmp_path: Path) -> None:
+    import io
+    import sqlite3
+    import zipfile
+
+    from noyra.core.at_rest import BackupKeyring, EncryptedBackupManager
+    from noyra.core.memory_receipts import LOGICAL_MEMBERS, verify_deltas
+    from noyra.core.runtime_export import RuntimeLogExporter
+
+    store = MemoryStore(case.database, clock=case.clock)
+    case.memory("stable")
+    event = EventStore(case.database).append(case.subject, "experience", "fixture", {})
+    for text in ("episodic one", "episodic two"):
+        store.create(
+            case.subject,
+            "episodic",
+            text,
+            salience=0.1,
+            confidence=0.2,
+            source_event_ids=(event.event_id,),
+        )
+    IdentityStore(case.database).ensure("other", content_hash("other"))
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        interval_seconds=0,
+        incremental=True,
+        delta_receipts=True,
+        minimum_active_memories=0,
+    )
+    with patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            case.now += timedelta(days=181)
+            assert w.run_due() == "memory_consolidation_committed"
+            last = w.latest()
+            assert last and len(last.summary_memory_ids) == 1
+            with case.database.transaction() as c:
+                assert verify_deltas(c, case.subject) == {last.consolidation_id: 1}
+                assert not verify_deltas(c, "other")
+                assert (
+                    c.execute(
+                        LOGICAL_MEMBERS
+                        + "SELECT count(*) FROM logical_members WHERE disposition='summarized'"
+                    ).fetchone()[0]
+                    == 2
+                )
+                with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                    c.execute("DELETE FROM memory_receipt_exclusions")
+            for subject, n in ((case.subject, 2), ("other", 0)):
+                archive = RuntimeLogExporter(case.database).export(subject, actor="test")
+                with zipfile.ZipFile(io.BytesIO(archive.content)) as z:
+                    assert len(z.read("tables/memory_receipt_exclusions.jsonl").splitlines()) == n
+        finally:
+            w.discard_plan()
+    key = tmp_path.parent / (tmp_path.name + ".key")
+    BackupKeyring.initialize(key)
+    manager = EncryptedBackupManager(tmp_path, key)
+    backup = tmp_path.parent / (tmp_path.name + ".noyra-backup")
+    manager.create(backup)
+    restored = manager.restore(backup, tmp_path.parent / (tmp_path.name + "-restored"))
+    restored_db = Database(restored / "noyra.sqlite3", strict_schema_contract=True)
+    MemoryStore(restored_db).verify_lifecycle_integrity(case.subject)
+    with restored_db.read_transaction() as c:
+        assert verify_deltas(c, case.subject) == {last.consolidation_id: 1}

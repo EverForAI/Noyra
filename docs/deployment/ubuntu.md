@@ -1016,15 +1016,25 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   a fully retained large round can refer to the exact ordered prefix from an
   earlier fully retained round in the same process. Up to 4096 additional rows
   are written in full (including previous additions); after six uses the next
-  round establishes a fresh baseline. Actions in the inherited prefix, missing baselines, reordering,
-  removals or larger changes fall back to full receipts. No prior rows are deleted.
+  round establishes a fresh baseline. Missing baselines or changes beyond the budget fall back to full receipts. No prior rows are deleted.
   Since schema 129 the physical tail may also contain strengthening, duplicate
   archival or summary actions. Committed rounds additionally bind the ordered
   tail member hashes with `mixed-tail-v1`. Retained-only seals remain unchanged.
   On WAL contention the delta writer tries one full comparison on a second read
   snapshot before acquiring the writer (`read_compare_ms`). A second race still
   requires serialized comparison; this does not guarantee a maximum lock time.
-  The runtime export contains physical rows plus `memory_receipt_deltas`.
+  Schema 130 also supports sparse differences, under the same opt-in flag.
+  For a run with `memory_receipt_exclusions`, start from the referenced full
+  retained baseline and omit exactly those source IDs. Add the run's physical
+  members in action order. An excluded ID with a new receipt is replaced;
+  without one it is absent from this round, not deleted from history. Each set
+  is capped at 4096 entries, at least one member must be inherited and the
+  six-use limit still applies. The `sparse-v1` seal binds the subject, run,
+  baseline, inherited count, timestamp, full baseline membership digest,
+  sorted exclusions and ordered physical member hashes. Do not interpret
+  physical rows alone as a complete round. Old readers require rollback.
+  The runtime export contains physical rows plus `memory_receipt_deltas`
+  and `memory_receipt_exclusions`. For runs without exclusions:
   For a delta, concatenate the referenced full run and its own suffix, each
   ordered by member ID. Inherited members preserve their source receipt hash and
   timestamp; the new seal binds subject, both runs, prefix count, child time and

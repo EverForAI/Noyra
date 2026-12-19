@@ -20,7 +20,7 @@ from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
 from noyra.core.memory_maintenance import PlanBoundary, acknowledge_in_transaction, plan_boundary
-from noyra.core.memory_receipts import membership, mixed_seal, seal
+from noyra.core.memory_receipts import membership, mixed_seal, seal, sparse_seal
 from noyra.core.private_sources import assert_private_inputs_available
 from noyra.core.source_provenance import MAX_SOURCE_EVENT_IDS
 from noyra.core.types import canonical_json, content_hash, new_id, utc_now
@@ -63,6 +63,8 @@ class _Prepared:
         self.rows: list[str | _Entry] = []
         self.root: str | None = None
         self.inherit = 0
+        self.excluded: set[str] = set()
+        self.explicit: list[int] = []
         # One random namespace per round keeps inserts on adjacent PK leaves.
         # Retain the 32-hex wire shape; these are opaque internal IDs, not secrets.
         self.prefix = "mconmember_" + uuid.uuid4().hex[:24]
@@ -696,6 +698,59 @@ class MemoryConsolidator:
         ).total_seconds()
         return self.interval_seconds <= elapsed < min(7 * self.interval_seconds, 7 * 86400)
 
+    @staticmethod
+    def _sparse_receipts(
+        db: sqlite3.Connection, plan: _Plan, prepared: _Prepared, base: str, count: int
+    ) -> None:
+        # Both indexes are sorted by binary memory ID. Merge in the verified read
+        # snapshot, retaining only the bounded differences, never the whole set.
+        actions: set[str] = set()
+        for item in prepared.rows:
+            if isinstance(item, _Entry):
+                actions.add(item.memory_id)
+                if len(actions) > 4096:
+                    return
+        if abs(len(prepared.rows) - count) > 4096:
+            return
+        previous = iter(
+            db.execute(
+                "SELECT source_memory_id FROM memory_consolidation_members "
+                "WHERE consolidation_id=? ORDER BY source_memory_id",
+                (base,),
+            )
+        )
+        current = iter(plan.db.execute("SELECT id FROM plan ORDER BY id"))
+        old, new = next(previous, None), next(current, None)
+        excluded: set[str] = set()
+        explicit = set(actions)
+        while old is not None or new is not None:
+            if new is None or (old is not None and old[0] < new[0]):
+                assert old is not None
+                excluded.add(old[0])
+                old = next(previous, None)
+            elif old is None or new[0] < old[0]:
+                explicit.add(new[0])
+                new = next(current, None)
+            else:
+                if old[0] in actions:
+                    excluded.add(old[0])
+                old, new = next(previous, None), next(current, None)
+            if max(len(excluded), len(explicit)) > 4096:
+                return
+        inherited = count - len(excluded)
+        if not excluded or inherited <= 0 or inherited + len(explicit) != len(prepared.rows):
+            return
+        positions = [
+            i
+            for i, item in enumerate(prepared.rows)
+            if (item if isinstance(item, str) else item.memory_id) in explicit
+        ]
+        if len(positions) != len(explicit):
+            raise _SnapshotChanged
+        prepared.excluded = excluded
+        prepared.explicit = positions
+        prepared.inherit = inherited
+
     @contextmanager
     def _apply_snapshot(
         self, candidates: _Plan
@@ -728,7 +783,7 @@ class MemoryConsolidator:
                     if self.delta_receipts and prepared.rows:
                         baseline = candidates.full_receipts
                         if baseline is not None and candidates.refresh_input is not None:
-                            _, count, digest, uses = baseline
+                            base_id, count, digest, uses = baseline
                             if (
                                 uses < 6
                                 and count < len(prepared.rows) <= count + 4096
@@ -737,7 +792,11 @@ class MemoryConsolidator:
                                 == digest
                             ):
                                 prepared.inherit = count
-                        if prepared.inherit or all(isinstance(item, str) for item in prepared.rows):
+                            elif uses < 6:
+                                self._sparse_receipts(db, candidates, prepared, base_id, count)
+                        # Age-sensitive entries can still be retained at commit.
+                        # A baseline is published only after all decisions are known.
+                        if not prepared.excluded:
                             prepared.root = membership(
                                 item if isinstance(item, str) else item.memory_id
                                 for item in prepared.rows
@@ -1154,13 +1213,63 @@ class MemoryConsolidator:
             receipts = time.perf_counter()
             base = candidates.full_receipts
             next_base = None
-            if (
+            if prepared is not None and prepared.excluded and base is not None:
+                base_id, _, root, uses = base
+                if len(dispositions) != len(prepared.rows):
+                    raise IntegrityError("incomplete sparse receipts")
+                for item, decision in zip(prepared.rows, dispositions, strict=True):
+                    if isinstance(item, str) and item != decision:
+                        raise IntegrityError("unexpected retained receipt change")
+                selected = _Prepared()
+                selected.rows = [prepared.rows[i] for i in prepared.explicit]
+                self._write_members(
+                    connection,
+                    consolidation_id,
+                    now,
+                    [dispositions[i] for i in prepared.explicit],
+                    selected,
+                )
+                hashes = [
+                    r[0]
+                    for r in connection.execute(
+                        "SELECT state_hash FROM memory_consolidation_members "
+                        "WHERE consolidation_id=? "
+                        "ORDER BY member_id",
+                        (consolidation_id,),
+                    )
+                ]
+                if len(hashes) + prepared.inherit != reviewed_count:
+                    raise IntegrityError("incomplete sparse receipt actions")
+                proof = sparse_seal(
+                    self.subject_id,
+                    consolidation_id,
+                    base_id,
+                    prepared.inherit,
+                    now,
+                    root,
+                    prepared.excluded,
+                    hashes,
+                )
+                connection.execute(
+                    "INSERT INTO memory_receipt_deltas VALUES (?,?,?,?)",
+                    (consolidation_id, base_id, prepared.inherit, proof),
+                )
+                connection.executemany(
+                    "INSERT INTO memory_receipt_exclusions VALUES (?,?)",
+                    ((consolidation_id, mid) for mid in sorted(prepared.excluded)),
+                )
+                next_base = (base_id, base[1], root, uses + 1)
+            elif (
                 prepared is not None
                 and prepared.root is not None
                 and len(dispositions) == len(prepared.rows)
                 and (prepared.inherit or status == "no_change")
                 and all(
-                    a == b
+                    (
+                        a == b
+                        if isinstance(b, str)
+                        else a == (b.memory_id, b.memory_id, "retained", "retained")
+                    )
                     for i, (a, b) in enumerate(zip(dispositions, prepared.rows, strict=True))
                     if not prepared.inherit or i < prepared.inherit
                 )

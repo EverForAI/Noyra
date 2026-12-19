@@ -814,6 +814,10 @@ _OWNERSHIP_GRAPHS[128] = {
 
 
 _OWNERSHIP_GRAPHS[129] = _OWNERSHIP_GRAPHS[128]
+_OWNERSHIP_GRAPHS[130] = {
+    **_OWNERSHIP_GRAPHS[129],
+    "memory_receipt_exclusions": _parent_rule("memories", "memory_id", "source_memory_id"),
+}
 
 
 @dataclass(frozen=True)

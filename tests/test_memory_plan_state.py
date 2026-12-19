@@ -264,3 +264,25 @@ def test_receipt_upgrade_preserves_v128_after_interruption(tmp_path: Path) -> No
         Database(path)
     old.assert_schema_contract()
     assert boundary(Database(path, strict_schema_contract=True)) == before
+
+
+def test_receipt_upgrade_preserves_v129_after_interruption(tmp_path: Path) -> None:
+    path = tmp_path / "db"
+    with patch.object(database, "CURRENT_SCHEMA_VERSION", 129):
+        old = Database(path, strict_schema_contract=True)
+        add(old)
+        before = boundary(old)
+    execute = Database._execute_sql_script
+
+    def interrupt(c: sqlite3.Connection, script: str) -> None:
+        execute(c, script)
+        if script == database.MIGRATIONS[130]:
+            raise RuntimeError("interrupt 130")
+
+    with (
+        patch.object(Database, "_execute_sql_script", side_effect=interrupt),
+        pytest.raises(RuntimeError, match="interrupt 130"),
+    ):
+        Database(path)
+    old.assert_schema_contract()
+    assert boundary(Database(path, strict_schema_contract=True)) == before
