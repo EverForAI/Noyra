@@ -286,3 +286,51 @@ def test_receipt_upgrade_preserves_v129_after_interruption(tmp_path: Path) -> No
         Database(path)
     old.assert_schema_contract()
     assert boundary(Database(path, strict_schema_contract=True)) == before
+
+
+def test_receipt_upgrade_preserves_v130_after_interruption(tmp_path: Path) -> None:
+    path = tmp_path / "db"
+    with patch.object(database, "CURRENT_SCHEMA_VERSION", 130):
+        old = Database(path, strict_schema_contract=True)
+        add(old)
+        before = boundary(old)
+    execute = Database._execute_sql_script
+
+    def interrupt(c: sqlite3.Connection, script: str) -> None:
+        execute(c, script)
+        if script == database.MIGRATIONS[131]:
+            raise RuntimeError("interrupt 131")
+
+    with (
+        patch.object(Database, "_execute_sql_script", side_effect=interrupt),
+        pytest.raises(RuntimeError, match="interrupt 131"),
+    ):
+        Database(path)
+    old.assert_schema_contract()
+    assert boundary(Database(path, strict_schema_contract=True)) == before
+
+
+def test_memory_fence_is_monotone_independent_and_transactional(tmp_path: Path) -> None:
+    db = Database(tmp_path / "db")
+    add(db)
+    with db.transaction() as c:
+
+        def revision() -> int:
+            return int(c.execute("SELECT revision FROM memory_write_fence").fetchone()[0])
+
+        before = revision()
+        assert before >= 2
+        for sql in (
+            "DELETE FROM memory_write_fence",
+            "UPDATE memory_write_fence SET revision=0",
+            "INSERT OR REPLACE INTO memory_write_fence VALUES(1,0)",
+        ):
+            with pytest.raises(sqlite3.IntegrityError):
+                c.execute(sql)
+        c.execute("UPDATE memory_plan_state SET frozen=1")
+        c.execute("SAVEPOINT test")
+        c.execute("UPDATE memories SET salience=salience")
+        assert revision() == before + 1
+        c.execute("ROLLBACK TO test")
+        assert revision() == before
+        c.execute("RELEASE test")

@@ -508,6 +508,8 @@ NOYRA_PROTECTED_MEMORY_PAGES=false
 NOYRA_COOPERATIVE_MEMORY_MAINTENANCE=false
 # Experimental; requires incremental planning and schema 128.
 NOYRA_DELTA_MEMORY_RECEIPTS=false
+# Experimental WAL contention optimization; requires incremental planning.
+NOYRA_FENCED_MEMORY_WRITES=false
 NOYRA_MEMORY_CONSOLIDATION_INTERVAL_SECONDS=86400
 NOYRA_MEMORY_STALE_AFTER_DAYS=30
 NOYRA_MEMORY_ARCHIVE_AFTER_DAYS=180
@@ -1033,6 +1035,17 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   baseline, inherited count, timestamp, full baseline membership digest,
   sorted exclusions and ordered physical member hashes. Do not interpret
   physical rows alone as a complete round. Old readers require rollback.
+  Schema 131 records a database-wide revision for inserts, updates and deletes
+  on memories, revisions and accesses. These triggers run even when the fast
+  path is disabled. The revision is local, not exported, and never reused across
+  transactions or restarts. After full fingerprint validation on a pinned WAL
+  reader, a failed promotion may compare the trigger definitions, schema cookie,
+  revision and complete planning boundary under the writer lock (`fence_ms`).
+  Only an exact match skips a second scan. Other subjects' memory writes also
+  invalidate this shortcut. Missing guards or uncertain state retain the existing
+  comparison/retry behavior. Privacy and predecessor checks remain mandatory.
+  Requires exclusive application ownership of the database and ordinary SQLite
+  DML with triggers enabled; do not use with external writers or live file swaps.
   The runtime export contains physical rows plus `memory_receipt_deltas`
   and `memory_receipt_exclusions`. For runs without exclusions:
   For a delta, concatenate the referenced full run and its own suffix, each

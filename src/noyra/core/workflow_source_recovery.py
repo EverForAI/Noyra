@@ -109,6 +109,15 @@ _REVIEWED_SCHEMA_PAIRS: tuple[RecoverySchemaPair, ...] = (
         "831e5e2019db93adbd8f48f3d21c0c0d4fed98d185a2158c478f0020f89eca5e",
         "712899cb5719568a995418cd14be9e497769cd0d7d8807dae815e6f1f6a1e333",
     ),
+    # v131 tracks memory writes only; workflow evidence is unchanged.
+    RecoverySchemaPair(
+        130,
+        "52dc8a2d157c8c9a0e397fddb1985bc5c7925bc25f93a3b9695f6c770ed35d21",
+        131,
+        "9d9799aae54be50379b0ee69efad013de15fb37f5daaa75f585066f1b66b5b70",
+        "90f8660b3e9799afae2b5ca2e8618ea8ff6a193273e40f4d2959844be708375b",
+        "3f44c49789c55adcc8d1e669858b58baaafb6829c4036e7c1309bd1613ff71e1",
+    ),
     # v130 adds empty receipt exclusions; workflow evidence is unchanged.
     RecoverySchemaPair(
         129,

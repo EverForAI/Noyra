@@ -1970,3 +1970,100 @@ def test_sparse_summary_restore_and_subject_isolation(case: Case, tmp_path: Path
     MemoryStore(restored_db).verify_lifecycle_integrity(case.subject)
     with restored_db.read_transaction() as c:
         assert verify_deltas(c, case.subject) == {last.consolidation_id: 1}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "event",
+        "append",
+        "recall",
+        "revision",
+        "other",
+        "freeze",
+        "ddl",
+        "missing",
+        "rollback",
+        "aba",
+    ],
+)
+def test_fenced_promotion_only_reuses_unchanged_projection(case: Case, change: str) -> None:
+    from collections.abc import Iterator
+
+    w = MemoryConsolidator(
+        case.database,
+        case.subject,
+        clock=case.clock,
+        interval_seconds=0,
+        incremental=True,
+        delta_receipts=True,
+        fenced_writes=True,
+    )
+    memory = case.memory("original")
+    store = MemoryStore(case.database, clock=case.clock)
+    check = w._recheck_pages
+
+    def intervene(*args: Any) -> Iterator[Any]:
+        yield from check(*args)
+        if change == "append":
+            case.memory("second")
+        elif change == "recall":
+            store.recall(case.subject, "original", context_type="test", context_id="read")
+        elif change == "revision":
+            store.revise(
+                memory.memory_id,
+                content="new",
+                status="active",
+                salience=0.6,
+                confidence=0.7,
+                source_event_ids=store.source_event_ids(memory.memory_id),
+                reason="new",
+            )
+        elif change == "other":
+            IdentityStore(case.database).ensure("other", content_hash("other"))
+            Case(case.database, case.now, "other").memory("other")
+        elif change == "freeze":
+            with case.database.transaction() as c:
+                c.execute("UPDATE memory_plan_state SET frozen=1")
+        elif change == "ddl":
+            with case.database.transaction() as c:
+                c.execute("CREATE TABLE unrelated_test (x INTEGER)")
+        elif change == "aba":
+            with case.database.transaction() as c:
+                c.execute("UPDATE memories SET salience=salience")
+                c.execute("DELETE FROM memory_plan_dirty")
+                c.execute("UPDATE memory_plan_state SET sequence=acknowledged,pending_count=0")
+        else:
+            EventStore(case.database).append(case.subject, "experience", "other", {})
+
+    with patch("noyra.mind.consolidation._OPTIMISTIC_MIN_ROWS", 1):
+        try:
+            assert w.run_due() == "memory_consolidation_no_change"
+            previous = w.latest()
+            if change == "missing":
+                with case.database.transaction() as c:
+                    c.execute("DROP TRIGGER fence_memory_accesses_insert")
+            with (
+                patch.object(w, "_recheck_pages", side_effect=intervene),
+                patch.object(w, "_compare_snapshots", wraps=w._compare_snapshots) as compare,
+            ):
+                if change == "rollback":
+                    with (
+                        patch.object(w, "_write_members", side_effect=RuntimeError("stop")),
+                        pytest.raises(RuntimeError, match="stop"),
+                    ):
+                        w.run_due()
+                    assert w.latest() == previous
+                else:
+                    result = w.run_due()
+                    if change in {"append", "revision", "recall", "freeze"}:
+                        assert result is None and w.latest() == previous
+                    else:
+                        assert result == "memory_consolidation_no_change"
+                assert compare.called == (change not in {"event", "rollback"})
+                timings = w.observation()["timings"]
+                assert isinstance(timings, dict) and ("fence_ms" in timings) == (
+                    change in {"event", "rollback"}
+                )
+        finally:
+            w.discard_plan()

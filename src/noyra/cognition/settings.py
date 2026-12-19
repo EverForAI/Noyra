@@ -79,6 +79,7 @@ class CognitionSettings(BaseModel):
     protected_memory_pages: bool = False
     cooperative_memory_maintenance: bool = False
     delta_memory_receipts: bool = False
+    fenced_memory_writes: bool = False
     memory_consolidation_interval_seconds: float = Field(default=86_400, ge=60, le=2_592_000)
     memory_stale_after_days: float = Field(default=30, ge=1, le=3_650)
     memory_archive_after_days: float = Field(default=180, ge=7, le=7_300)
@@ -233,6 +234,7 @@ class CognitionSettings(BaseModel):
                     "max_belief_confidence_delta": os.getenv(
                         "NOYRA_MAX_BELIEF_CONFIDENCE_DELTA", "0.15"
                     ),
+                    "fenced_memory_writes": os.getenv("NOYRA_FENCED_MEMORY_WRITES", "false"),
                     "delta_memory_receipts": os.getenv("NOYRA_DELTA_MEMORY_RECEIPTS", "false"),
                     "cooperative_memory_maintenance": os.getenv(
                         "NOYRA_COOPERATIVE_MEMORY_MAINTENANCE", "false"

@@ -8,7 +8,7 @@ version or matching schema numbers alone.
 
 ## Runtime and database boundary
 
-The current source tree has package version `0.1.0` and schema ceiling `130`.
+The current source tree has package version `0.1.0` and schema ceiling `131`.
 The schema ceiling and migration list are defined in
 [`src/noyra/core/schema/base.py`](../../src/noyra/core/schema/base.py) and
 [`src/noyra/core/schema/migrations.py`](../../src/noyra/core/schema/migrations.py).
@@ -22,6 +22,7 @@ The schema ceiling and migration list are defined in
 | A build whose schema ceiling is `128` | Migration `127 → 128` adds append-only receipt references without rewriting prior evidence. | Save an encrypted pre-upgrade backup even if delta writing is disabled. Restore that image for a 127 runtime. Disabling new writes does not remove historical references. |
 | A build whose schema ceiling is `129` | Migration `128 → 129` changes the receipt insert guard for mixed tails. Existing retained seals are unchanged. | Back up before migration. Older readers cannot verify mixed receipts. Roll back with the pre-upgrade image, not a flag change. |
 | A build whose schema ceiling is `130` | Migration `129 → 130` adds immutable exclusions for sparse receipt sets. Prior references and hashes stay intact. | Verify an encrypted backup before upgrading. Restore the pre-upgrade image to roll back; a flag change does not downgrade storage. |
+| A build whose schema ceiling is `131` | Migration `130 → 131` installs the database-wide memory mutation fence. Tracking runs even when the optimization is off. | Verify an encrypted backup before migration. Restore the matching pre-upgrade image to roll back. |
 
 These runtime classes may report package version `0.1.0`; the table therefore uses
 the schema ceiling, not the package version, to distinguish them. The `124 → 125`

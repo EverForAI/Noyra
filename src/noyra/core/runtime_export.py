@@ -820,6 +820,14 @@ _OWNERSHIP_GRAPHS[130] = {
 }
 
 
+_OWNERSHIP_GRAPHS[131] = {
+    **_OWNERSHIP_GRAPHS[130],
+    "memory_write_fence": _ExportOwnershipRule(
+        "skipped", "derived:memory maintenance", reason="database-local write revision"
+    ),
+}
+
+
 @dataclass(frozen=True)
 class RuntimeExportArtifact:
     filename: str

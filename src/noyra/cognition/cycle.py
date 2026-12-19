@@ -256,6 +256,7 @@ class CognitionCycle:
             protected_pages=self.settings.protected_memory_pages,
             cooperative=self.settings.cooperative_memory_maintenance,
             delta_receipts=self.settings.delta_memory_receipts,
+            fenced_writes=self.settings.fenced_memory_writes,
         )
         self.memory_integrator = SemanticMemoryIntegrator(
             kernel.database,

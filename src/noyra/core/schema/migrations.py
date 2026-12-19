@@ -7,7 +7,7 @@ from .common_knowledge_trusted_publishers import COMMON_KNOWLEDGE_TRUSTED_PUBLIS
 from .email_identity import EMAIL_IDENTITY_SCHEMA
 from .memory_block_event_lineage import MEMORY_BLOCK_EVENT_LINEAGE_SCHEMA
 from .memory_block_lineage import MEMORY_BLOCK_LINEAGE_SCHEMA
-from .memory_plan import MIGRATION_127
+from .memory_plan import MIGRATION_127, MIGRATION_131
 from .migrations_v002_v005 import MIGRATIONS_V002_V005
 from .migrations_v006_v017 import MIGRATIONS_V006_V017
 from .migrations_v018_v021 import MIGRATIONS_V018_V021
@@ -109,6 +109,7 @@ CREATE INDEX IF NOT EXISTS idx_waiting_cognitive_subject_status_first_waited
     125: MIGRATION_V125,
     # FTS rowids are independent of memories.rowid (including after VACUUM).
     # Build the locator from existing postings, not from insertion order.
+    131: MIGRATION_131,
     130: """
 CREATE TABLE IF NOT EXISTS memory_receipt_exclusions (
     consolidation_id TEXT NOT NULL REFERENCES memory_receipt_deltas(consolidation_id),

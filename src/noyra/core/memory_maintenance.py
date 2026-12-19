@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .database import Database
-from .schema.memory_plan import MAX_PENDING
+from .schema.memory_plan import FENCE_DEFINITIONS, MAX_PENDING
 
 
 @dataclass(frozen=True)
@@ -103,3 +103,29 @@ def invalidate_restored_plans(path: Path) -> None:
                 SELECT 1 FROM private_conversations p
                 WHERE p.subject_id=s.subject_id AND p.status='deleting'
             ) FROM subject_identity s""")
+
+
+def writer_fence(c: sqlite3.Connection, subject: str) -> tuple[int, int, PlanBoundary] | None:
+    """Only compare within one pinned WAL reader and its immediate writer.
+
+    Never trust the disposable planning queue as a write detector. A schema
+    change, missing guard or incomplete tracking requires exact comparison.
+    """
+    if not c.in_transaction:
+        raise RuntimeError("memory fence requires a transaction")
+    definitions = frozenset(
+        r[0]
+        for r in c.execute(
+            "SELECT sql FROM main.sqlite_master WHERE tbl_name='memory_write_fence' "
+            "OR name GLOB 'fence_*'"
+        )
+    )
+    if definitions != FENCE_DEFINITIONS:
+        return None
+    row = c.execute("SELECT revision FROM main.memory_write_fence WHERE singleton=1").fetchone()
+    if row is None or type(row[0]) is not int or row[0] < 0:
+        return None
+    boundary = plan_boundary(c, subject)
+    if boundary.rebuild_required or boundary.frozen:
+        return None
+    return c.execute("PRAGMA main.schema_version").fetchone()[0], row[0], boundary

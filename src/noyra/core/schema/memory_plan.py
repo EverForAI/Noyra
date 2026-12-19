@@ -78,3 +78,45 @@ END;
     for table in ("memories", "memory_accesses", "memory_revisions")
     for operation in ("INSERT", "UPDATE", "DELETE")
 )
+
+
+# Independent of the coalescing, bounded hint queue. Global by design: a
+# cross-subject move, orphan revision or implicit REPLACE must invalidate too.
+_FENCE_TABLE = """CREATE TABLE IF NOT EXISTS memory_write_fence (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0)
+) WITHOUT ROWID"""
+_FENCE_TRIGGERS = (
+    """CREATE TRIGGER IF NOT EXISTS fence_no_insert BEFORE INSERT ON memory_write_fence
+WHEN EXISTS(SELECT 1 FROM memory_write_fence) BEGIN
+    SELECT RAISE(ABORT,'memory fence already initialized');
+END""",
+    """CREATE TRIGGER IF NOT EXISTS fence_no_delete BEFORE DELETE ON memory_write_fence BEGIN
+    SELECT RAISE(ABORT,'memory fence cannot be deleted');
+END""",
+    """CREATE TRIGGER IF NOT EXISTS fence_step BEFORE UPDATE ON memory_write_fence
+WHEN NEW.revision IS NOT OLD.revision+1 OR NEW.singleton IS NOT OLD.singleton BEGIN
+    SELECT RAISE(ABORT,'invalid memory fence transition');
+END""",
+    *(
+        f"""CREATE TRIGGER IF NOT EXISTS fence_{table}_{op.lower()} AFTER {op} ON {table} BEGIN
+    UPDATE memory_write_fence SET revision=revision+1 WHERE singleton=1;
+END"""
+        for table in ("memories", "memory_accesses", "memory_revisions")
+        for op in ("INSERT", "UPDATE", "DELETE")
+    ),
+)
+MIGRATION_131 = (
+    ";\n".join(
+        (
+            _FENCE_TABLE,
+            "INSERT INTO memory_write_fence SELECT 1,0 "
+            "WHERE NOT EXISTS(SELECT 1 FROM memory_write_fence)",
+            *_FENCE_TRIGGERS,
+        )
+    )
+    + ";\n"
+)
+FENCE_DEFINITIONS = frozenset(
+    sql.replace(" IF NOT EXISTS", "", 1) for sql in (_FENCE_TABLE, *_FENCE_TRIGGERS)
+)

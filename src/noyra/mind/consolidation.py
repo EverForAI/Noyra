@@ -19,7 +19,12 @@ from noyra.core.admission import current_commit_scope
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
-from noyra.core.memory_maintenance import PlanBoundary, acknowledge_in_transaction, plan_boundary
+from noyra.core.memory_maintenance import (
+    PlanBoundary,
+    acknowledge_in_transaction,
+    plan_boundary,
+    writer_fence,
+)
 from noyra.core.memory_receipts import membership, mixed_seal, seal, sparse_seal
 from noyra.core.private_sources import assert_private_inputs_available
 from noyra.core.source_provenance import MAX_SOURCE_EVENT_IDS
@@ -185,6 +190,7 @@ class MemoryConsolidator:
         protected_pages: bool = False,
         cooperative: bool = False,
         delta_receipts: bool = False,
+        fenced_writes: bool = False,
     ):
         self.database = database
         self.subject_id = subject_id
@@ -200,6 +206,7 @@ class MemoryConsolidator:
         self.protected_pages = protected_pages and incremental
         self.cooperative = cooperative and incremental
         self.delta_receipts = delta_receipts and incremental
+        self.fenced_writes = fenced_writes and incremental
         self._yielded_key: str | None = None
         self._yield_until = 0.0
         self._idle_checks = 0
@@ -830,6 +837,23 @@ class MemoryConsolidator:
                         db.in_transaction
                         and db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
                     ):
+                        # The pinned reader already verified the entire plan. Take
+                        # the independent fence from that same snapshot, never
+                        # from an earlier tick. Check again under BEGIN IMMEDIATE.
+                        fence = writer_fence(db, self.subject_id) if self.fenced_writes else None
+                        if fence is not None:
+                            with self.database.transaction() as writer:
+                                acquired = time.perf_counter()
+                                assert_private_inputs_available(writer)
+                                if writer_fence(writer, self.subject_id) == fence:
+                                    self._elapsed("fence_ms", acquired)
+                                else:
+                                    self._compare_snapshots(db, writer)
+                                    self._elapsed("compare_ms", acquired)
+                                db.rollback()
+                                yield writer, prepared
+                            self._elapsed("writer_window_ms", acquired)
+                            return
                         # With a sporadic competing writer, do the expensive
                         # comparison read-only. Promotion must succeed on that exact
                         # second snapshot; a second race gets the serialized check.
