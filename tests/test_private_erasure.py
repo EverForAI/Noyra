@@ -1688,6 +1688,19 @@ def test_restore_rejects_unreceipted_evidence_link_on_erased_entity(
     assert not list(tmp_path.glob(".noyra-restore-*"))
 
 
+def _capture_restore_guards(connection: sqlite3.Connection) -> dict[str, str]:
+    # Corrupt only the intended business evidence, not the schema under test.
+    return dict(connection.execute("SELECT name,sql FROM sqlite_schema WHERE type='trigger'"))
+
+
+def _restore_fixture_guards(connection: sqlite3.Connection, guards: dict[str, str]) -> None:
+    remaining = _capture_restore_guards(connection)
+    for name, sql in guards.items():
+        if name not in remaining:
+            connection.execute(sql)
+    assert _capture_restore_guards(connection) == guards
+
+
 def test_restore_rejects_unreceipted_relation_incident_to_erased_entities(
     tmp_path: Path,
 ) -> None:
@@ -1732,11 +1745,8 @@ def test_restore_rejects_unreceipted_relation_incident_to_erased_entities(
     assert job["status"] == "completed"
 
     with db.transaction() as connection:
-        trigger_name = "prevent_entity_relation_update"
-        trigger_sql = connection.execute(
-            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?", (trigger_name,)
-        ).fetchone()[0]
-        connection.execute(f'DROP TRIGGER "{trigger_name}"')
+        guards = _capture_restore_guards(connection)
+        connection.execute("DROP TRIGGER prevent_entity_relation_update")
         connection.execute("DROP TRIGGER prevent_private_erasure_receipt_delete")
         connection.execute("DROP TRIGGER prevent_private_erasure_job_identity_update")
         connection.execute(
@@ -1765,13 +1775,8 @@ def test_restore_rejects_unreceipted_relation_incident_to_erased_entities(
             "UPDATE private_erasure_jobs SET counts_json=? WHERE job_id=?",
             (canonical_json(counts), job["job_id"]),
         )
-        connection.execute(trigger_sql)
-        for row in connection.execute(
-            "SELECT sql FROM sqlite_schema WHERE type='trigger' "
-            "AND name IN ('prevent_private_erasure_receipt_delete', "
-            "'prevent_private_erasure_job_identity_update')"
-        ).fetchall():
-            connection.execute(row[0])
+        _restore_fixture_guards(connection, guards)
+    db.assert_schema_contract()
     backup = tmp_path / "after-relation-receipt-removal.noyra-backup"
     manager.create(backup)
 
@@ -2330,12 +2335,15 @@ def test_restore_rejects_completed_erasure_with_unreceipted_block_revision_drift
 
     leaked = "Unreceipted private revision restored after completion."
     with db.transaction() as connection:
+        guards = _capture_restore_guards(connection)
         connection.execute("DROP TRIGGER prevent_memory_block_revision_update")
         connection.execute(
             "UPDATE memory_block_revisions SET content=?,content_hash=? "
             "WHERE block_id=? AND version=2",
             (leaked, content_hash(leaked), block.block_id),
         )
+        _restore_fixture_guards(connection, guards)
+    db.assert_schema_contract()
     backup = tmp_path / "after-corruption.noyra-backup"
     manager.create(backup)
 
@@ -2414,6 +2422,7 @@ def test_restore_rejects_completed_erasure_without_current_revision_receipt(
     assert job["status"] == "completed"
 
     with db.transaction() as connection:
+        guards = _capture_restore_guards(connection)
         connection.execute("DROP TRIGGER prevent_private_erasure_receipt_delete")
         connection.execute("DROP TRIGGER prevent_private_erasure_job_identity_update")
         connection.execute(
@@ -2427,6 +2436,8 @@ def test_restore_rejects_completed_erasure_without_current_revision_receipt(
             "UPDATE private_erasure_jobs SET counts_json=? WHERE job_id=?",
             (canonical_json(counts), job["job_id"]),
         )
+        _restore_fixture_guards(connection, guards)
+    db.assert_schema_contract()
     backup = tmp_path / "after-receipt-removal.noyra-backup"
     manager.create(backup)
 

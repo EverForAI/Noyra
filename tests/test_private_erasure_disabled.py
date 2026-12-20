@@ -102,7 +102,23 @@ def test_service_boot_and_restore_without_intents_keep_chat_and_memory(tmp_path:
     manager.create(backup)
     restored_path = manager.restore(backup, tmp_path / "restored") / "noyra.sqlite3"
     with database.read_transaction() as original, closing(sqlite3.connect(restored_path)) as copy:
-        assert list(copy.iterdump()) == list(original.iterdump())
+        # Restore must rotate only disposable planning state. Validate its exact
+        # replacement, then compare the entire SQL dump against a normalized clone.
+        generation = copy.execute("SELECT generation FROM memory_plan_state").fetchone()[0]
+        assert len(bytes.fromhex(generation)) == 16
+        assert (
+            generation != original.execute("SELECT generation FROM memory_plan_state").fetchone()[0]
+        )
+        with closing(sqlite3.connect(":memory:")) as expected:
+            original.backup(expected)
+            expected.execute("DELETE FROM memory_plan_dirty")
+            expected.execute("DELETE FROM memory_plan_state")
+            expected.execute(
+                "INSERT INTO memory_plan_state(subject_id,generation) VALUES (?,?)",
+                (subject, generation),
+            )
+            expected.commit()
+            assert list(copy.iterdump()) == list(expected.iterdump())
     restored = Database(restored_path)
     assert InteractionStore(restored).get(message.interaction_id).content == "keep this text"
     assert MemoryStore(restored).revisions(memory.memory_id) == revisions
