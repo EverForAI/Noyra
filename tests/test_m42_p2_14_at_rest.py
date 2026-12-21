@@ -63,6 +63,20 @@ from noyra.service import NoyraService, ServiceSettings
 ROOT = Path(__file__).resolve().parents[1]
 
 
+pytestmark = pytest.mark.usefixtures("isolated_storage_identities")
+
+
+@pytest.fixture(autouse=True)
+def _local_service_channel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Use the actual missing-file policy, not the host deployment's channel.
+    from noyra import service
+    from noyra.core.release_assurance import upgrade_channel
+
+    monkeypatch.setattr(
+        service, "upgrade_channel", lambda: upgrade_channel(tmp_path / "absent-channel")
+    )
+
+
 def _posix_root_available() -> bool:
     geteuid = getattr(os, "geteuid", None)
     return os.name == "posix" and callable(geteuid) and int(geteuid()) == 0
@@ -116,6 +130,7 @@ def _runtime(data_root: Path) -> None:
 
 def _keyring(tmp_path: Path) -> Path:
     path = tmp_path / "offline" / "backup-keyring.json"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
     BackupKeyring.initialize(path)
     return path
 

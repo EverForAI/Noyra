@@ -735,6 +735,9 @@ class MemoryStore:
             run_rows = connection.execute(
                 "SELECT * FROM memory_consolidation_runs WHERE subject_id = ?", (subject_id,)
             ).fetchall()
+            from noyra.core.memory_receipts import verify_deltas
+
+            inherited = verify_deltas(connection, subject_id)
             member_rows = connection.execute(
                 "SELECT cm.*, cr.subject_id AS run_subject_id, "
                 "source.subject_id AS source_subject_id, result.subject_id AS result_subject_id "
@@ -806,7 +809,10 @@ class MemoryStore:
             for row in run_rows:
                 record = self._consolidation_from_row(row)
                 members = members_by_run.get(record.consolidation_id, [])
-                if len(members) != record.reviewed_count:
+                if (
+                    len(members) + inherited.get(record.consolidation_id, 0)
+                    != record.reviewed_count
+                ):
                     raise IntegrityError(
                         f"memory consolidation member count mismatch: {record.consolidation_id}"
                     )

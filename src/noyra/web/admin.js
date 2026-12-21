@@ -1063,7 +1063,24 @@ function renderRuntimeObservation(observation,state) {
   const recoveryExit = !recovery?.exit_conditions?.length ? "尚无有效退出条件记录" : recovery.exit_conditions.map(item => `${recoveryConditionLabels[item.code] || "未识别条件"}：${item.satisfied ? "满足" : "未满足"}${item.unmet_since ? "，自 " + formatTimestamp(item.unmet_since) : ""}（核验于 ${formatTimestamp(item.observed_at)}）`).join("；");
   const watchdog = observation.integrity_watchdog;
   const integrity = observation.integrity;
+  const maintenance=observation.memory_maintenance;
+  const maintenanceStatus={validating:"分批只读核验中",pressure_wait:"内存紧张，等待复查",verified_idle:"只读复核无变化，未新增整理轮次",yielded:"优先让行业务写入",idle:"未到期",running:"执行中",planning:"分批规划中",retry:"快照变化，等待重试",deferred:"缓存不可用，维护延期",failed:"本次维护失败",completed:"已完成",suspended:"规划状态不可用或已冻结"};
+  const pageMode={pending:"尚未选择",memory:"内存",protected:"加密卷分页",memory_fallback:"受限内存回退"};
+  const fallback={pool_budget:"共享预算不足",unverified_mount:"未确认专用加密卷",storage_unavailable:"分页存储不可用"};
+  const maintenanceRows=maintenance ? [
+    ["记忆维护",maintenanceStatus[maintenance.status] || "状态未知"],
+    ...(maintenance.status==="verified_idle" ? [["连续只读复核",`${maintenance.idle_checks} 次`]] : []),
+    ...(maintenance.status==="yielded" ? [["写入让行",`最早 ${maintenance.writer_retry_seconds} 秒后重试`]] : []),
+    ...(maintenance.status==="validating" ? [["本轮已核验",`${maintenance.validated_rows} 条`]] : []),
+    ...(maintenance.status==="pressure_wait" ? [["内存压力延期",`${maintenance.pressure_waits} / 3 次 · 最早 ${maintenance.retry_after_seconds} 秒后复查`]] : []),
+    ...(maintenance.pressure==="low" || maintenance.pressure==="critical" ? [["维护内存余量",maintenance.pressure==="critical" ? "严重不足" : "偏低，已降速"]] : []),
+    ["最近规划模式",`${pageMode[maintenance.last_mode] || "未知"}${maintenance.fallback_reason ? " · "+(fallback[maintenance.fallback_reason] || "原因未知") : ""}`],
+    ["本进程最近维护成功",maintenance.last_success_at ? formatTimestamp(maintenance.last_success_at) : "尚无记录"],
+    ["连续资源延期",`${maintenance.consecutive_deferrals ?? "未知"} 次${maintenance.status==="deferred" ? (maintenance.retry_after_seconds>0 ? ` · 最早 ${maintenance.retry_after_seconds} 秒后重试` : " · 等待调度") : ""}`],
+    ["本次应用及提交 / 其中回执写入",`${latency(maintenance.timings?.apply_commit_ms)} / ${latency(maintenance.timings?.receipts_ms)}`],
+  ] : [];
   $("#cognition-summary").innerHTML=summaryRows([
+    ...maintenanceRows,
     ["样本口径",sample ? `最近最多 ${sample.call_limit} 次逻辑调用；不是今日总量` : "本次未取得用量，不按零处理"],
     ["样本时间",sample?.calls ? `${formatTimestamp(sample.since)} 至 ${formatTimestamp(sample.until)}` : "暂无有效样本"],
     ["调用 / 尝试",sample ? `${sample.calls} / ${sample.attempts}${sample.calls_truncated || sample.attempts_truncated ? "（已截断）":""}` : "未读取"],

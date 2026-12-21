@@ -109,6 +109,51 @@ _REVIEWED_SCHEMA_PAIRS: tuple[RecoverySchemaPair, ...] = (
         "831e5e2019db93adbd8f48f3d21c0c0d4fed98d185a2158c478f0020f89eca5e",
         "712899cb5719568a995418cd14be9e497769cd0d7d8807dae815e6f1f6a1e333",
     ),
+    # v131 tracks memory writes only; workflow evidence is unchanged.
+    RecoverySchemaPair(
+        130,
+        "52dc8a2d157c8c9a0e397fddb1985bc5c7925bc25f93a3b9695f6c770ed35d21",
+        131,
+        "9d9799aae54be50379b0ee69efad013de15fb37f5daaa75f585066f1b66b5b70",
+        "90f8660b3e9799afae2b5ca2e8618ea8ff6a193273e40f4d2959844be708375b",
+        "3f44c49789c55adcc8d1e669858b58baaafb6829c4036e7c1309bd1613ff71e1",
+    ),
+    # v130 adds empty receipt exclusions; workflow evidence is unchanged.
+    RecoverySchemaPair(
+        129,
+        "c42e8d79bbbf0a38557ed756dc600c5934be1b0928ec2022384b999f340d9ca6",
+        130,
+        "52dc8a2d157c8c9a0e397fddb1985bc5c7925bc25f93a3b9695f6c770ed35d21",
+        "70622583bf36e0437541d9cb889be54f79df0aad20db1fd1a0f35476b72c2e71",
+        "90f8660b3e9799afae2b5ca2e8618ea8ff6a193273e40f4d2959844be708375b",
+    ),
+    # v129 only changes the receipt insert guard, not workflow evidence.
+    RecoverySchemaPair(
+        128,
+        "5316ece35ebc1cfd6ad302f7d951cc77ee065f7abe983050c5c312afbb8395ef",
+        129,
+        "c42e8d79bbbf0a38557ed756dc600c5934be1b0928ec2022384b999f340d9ca6",
+        "70622583bf36e0437541d9cb889be54f79df0aad20db1fd1a0f35476b72c2e71",
+        "70622583bf36e0437541d9cb889be54f79df0aad20db1fd1a0f35476b72c2e71",
+    ),
+    # v128 adds empty receipt metadata; existing workflow evidence is unchanged.
+    RecoverySchemaPair(
+        127,
+        "31a93bcd0dcc6ad390fe0a6532229b6277ae9cb87fbd7888e07cb0f6f6c2c69d",
+        128,
+        "5316ece35ebc1cfd6ad302f7d951cc77ee065f7abe983050c5c312afbb8395ef",
+        "52db1d0afc223a4bbaf6f1d65b506d46e7073159088134e3300c57420a3bafa8",
+        "70622583bf36e0437541d9cb889be54f79df0aad20db1fd1a0f35476b72c2e71",
+    ),
+    # v127 adds disposable maintenance hints, not workflow evidence.
+    RecoverySchemaPair(
+        126,
+        "24f8d4d11561a80c93883d7d66f19c0d493f21f55fdbd91cede32ba12f181bf1",
+        127,
+        "31a93bcd0dcc6ad390fe0a6532229b6277ae9cb87fbd7888e07cb0f6f6c2c69d",
+        "316358abc7056f95e1ceebe9801f306bc978452f01328943208643eca6ec7d01",
+        "52db1d0afc223a4bbaf6f1d65b506d46e7073159088134e3300c57420a3bafa8",
+    ),
     # v126 adds only rebuildable search metadata and maintenance triggers.
     RecoverySchemaPair(
         125,

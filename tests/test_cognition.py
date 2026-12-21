@@ -225,6 +225,30 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         )
         return cycle
 
+    async def test_incremental_planning_dispatch_and_shutdown(self: Self) -> None:
+        settings = self.settings().model_copy(update={"incremental_memory_planning": True})
+        cycle = self.cycle(FakeProvider([]), settings=settings)
+        worker = cycle.memory_consolidator
+        try:
+            self.assertTrue(worker.incremental)
+            self.assertEqual(
+                await cycle._dispatch_workflow("memory_consolidation"),
+                "memory_consolidation_no_change",
+            )
+            self.assertIsNotNone(worker._baseline)
+            self.assertIsNone(await cycle._dispatch_workflow("memory_consolidation"))
+            worker.interval_seconds = 0
+            with patch.object(
+                worker, "_extend", side_effect=AssertionError("unexpected cold build")
+            ):
+                self.assertEqual(
+                    await cycle._dispatch_workflow("memory_consolidation"),
+                    "memory_consolidation_no_change",
+                )
+        finally:
+            await cycle.aclose()
+        self.assertIsNone(worker._baseline)
+
     def idle_thought_provider(self: Self) -> FakeProvider:
         event = EventStore(self.kernel.database).append(
             self.subject_id, "experience", "self", {"question": "Consider waiting"}

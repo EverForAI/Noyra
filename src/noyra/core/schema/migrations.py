@@ -7,6 +7,7 @@ from .common_knowledge_trusted_publishers import COMMON_KNOWLEDGE_TRUSTED_PUBLIS
 from .email_identity import EMAIL_IDENTITY_SCHEMA
 from .memory_block_event_lineage import MEMORY_BLOCK_EVENT_LINEAGE_SCHEMA
 from .memory_block_lineage import MEMORY_BLOCK_LINEAGE_SCHEMA
+from .memory_plan import MIGRATION_127, MIGRATION_131
 from .migrations_v002_v005 import MIGRATIONS_V002_V005
 from .migrations_v006_v017 import MIGRATIONS_V006_V017
 from .migrations_v018_v021 import MIGRATIONS_V018_V021
@@ -108,6 +109,98 @@ CREATE INDEX IF NOT EXISTS idx_waiting_cognitive_subject_status_first_waited
     125: MIGRATION_V125,
     # FTS rowids are independent of memories.rowid (including after VACUUM).
     # Build the locator from existing postings, not from insertion order.
+    131: MIGRATION_131,
+    130: """
+CREATE TABLE IF NOT EXISTS memory_receipt_exclusions (
+    consolidation_id TEXT NOT NULL REFERENCES memory_receipt_deltas(consolidation_id),
+    source_memory_id TEXT NOT NULL REFERENCES memories(memory_id),
+    PRIMARY KEY(consolidation_id,source_memory_id)
+);
+CREATE TRIGGER IF NOT EXISTS memory_exclusion_guard BEFORE INSERT ON memory_receipt_exclusions
+BEGIN
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM memory_receipt_deltas d JOIN memory_consolidation_members m
+        ON m.consolidation_id=d.baseline_id AND m.source_memory_id=NEW.source_memory_id
+        WHERE d.consolidation_id=NEW.consolidation_id AND m.disposition='retained'
+    ) THEN RAISE(ABORT,'invalid receipt exclusion') END;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_exclusion_update BEFORE UPDATE ON memory_receipt_exclusions
+BEGIN
+    SELECT RAISE(ABORT,'immutable receipt exclusion');
+END;
+CREATE TRIGGER IF NOT EXISTS memory_exclusion_delete BEFORE DELETE ON memory_receipt_exclusions
+BEGIN
+    SELECT RAISE(ABORT,'immutable receipt exclusion');
+END;
+
+DROP TRIGGER IF EXISTS memory_receipt_delta_guard;
+CREATE TRIGGER IF NOT EXISTS memory_receipt_delta_guard BEFORE INSERT ON memory_receipt_deltas
+BEGIN
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM memory_consolidation_runs r JOIN memory_consolidation_runs b
+        ON b.subject_id=r.subject_id AND b.rowid<r.rowid
+        WHERE r.consolidation_id=NEW.consolidation_id AND b.consolidation_id=NEW.baseline_id
+        AND r.status IN ('committed','no_change') AND b.status='no_change'
+        AND r.reviewed_count<=b.reviewed_count+4096
+        AND b.reviewed_count-NEW.inherited_count BETWEEN 0 AND 4096
+        AND r.reviewed_count-NEW.inherited_count BETWEEN 0 AND 4096
+        AND (r.reviewed_count>NEW.inherited_count OR b.reviewed_count>NEW.inherited_count)
+        AND NOT EXISTS(SELECT 1 FROM memory_receipt_deltas
+                       WHERE consolidation_id=b.consolidation_id)
+        AND NOT EXISTS(SELECT 1 FROM memory_receipt_deltas WHERE baseline_id=r.consolidation_id)
+    ) THEN RAISE(ABORT,'invalid memory receipt baseline') END;
+END;
+""",
+    129: """
+DROP TRIGGER IF EXISTS memory_receipt_delta_guard;
+CREATE TRIGGER IF NOT EXISTS memory_receipt_delta_guard BEFORE INSERT ON memory_receipt_deltas
+BEGIN
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM memory_consolidation_runs r JOIN memory_consolidation_runs b
+        ON b.subject_id=r.subject_id AND b.rowid<r.rowid
+        WHERE r.consolidation_id=NEW.consolidation_id AND b.consolidation_id=NEW.baseline_id
+        AND r.status IN ('committed','no_change') AND b.status='no_change'
+        AND r.reviewed_count<=b.reviewed_count+4096
+        AND b.reviewed_count=NEW.inherited_count AND r.reviewed_count>b.reviewed_count
+        AND NOT EXISTS(SELECT 1 FROM memory_receipt_deltas
+                       WHERE consolidation_id=b.consolidation_id)
+        AND NOT EXISTS(SELECT 1 FROM memory_receipt_deltas WHERE baseline_id=r.consolidation_id)
+    ) THEN RAISE(ABORT,'invalid memory receipt baseline') END;
+END;
+""",
+    128: """
+CREATE TABLE IF NOT EXISTS memory_receipt_deltas (
+    consolidation_id TEXT PRIMARY KEY NOT NULL
+        REFERENCES memory_consolidation_runs(consolidation_id),
+    baseline_id TEXT NOT NULL REFERENCES memory_consolidation_runs(consolidation_id),
+    inherited_count INTEGER NOT NULL CHECK(inherited_count > 0),
+    evidence_hash TEXT NOT NULL CHECK(length(evidence_hash)=64),
+    CHECK(consolidation_id <> baseline_id)
+);
+CREATE INDEX IF NOT EXISTS memory_receipt_baselines ON memory_receipt_deltas(baseline_id);
+CREATE TRIGGER IF NOT EXISTS memory_receipt_delta_guard BEFORE INSERT ON memory_receipt_deltas
+BEGIN
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM memory_consolidation_runs r JOIN memory_consolidation_runs b
+        ON b.subject_id=r.subject_id AND b.rowid<r.rowid
+        WHERE r.consolidation_id=NEW.consolidation_id AND b.consolidation_id=NEW.baseline_id
+        AND r.status='no_change' AND b.status='no_change'
+        AND b.reviewed_count=NEW.inherited_count AND r.reviewed_count>b.reviewed_count
+        AND NOT EXISTS(SELECT 1 FROM memory_receipt_deltas
+                       WHERE consolidation_id=b.consolidation_id)
+        AND NOT EXISTS(SELECT 1 FROM memory_receipt_deltas WHERE baseline_id=r.consolidation_id)
+    ) THEN RAISE(ABORT,'invalid memory receipt baseline') END;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_receipt_delta_update BEFORE UPDATE ON memory_receipt_deltas
+BEGIN
+    SELECT RAISE(ABORT,'immutable memory receipt delta');
+END;
+CREATE TRIGGER IF NOT EXISTS memory_receipt_delta_delete BEFORE DELETE ON memory_receipt_deltas
+BEGIN
+    SELECT RAISE(ABORT,'immutable memory receipt delta');
+END;
+""",
+    127: MIGRATION_127,
     126: """
 DROP TRIGGER IF EXISTS memory_fts_insert;
 DROP TRIGGER IF EXISTS memory_fts_update;

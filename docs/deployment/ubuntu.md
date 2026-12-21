@@ -497,6 +497,21 @@ NOYRA_MAX_GOAL_PROGRESS_DELTA_PER_OUTCOME=0.05
 NOYRA_MAX_EPISTEMIC_REVIEW_MODEL_CALLS_PER_DAY=4
 NOYRA_MAX_BELIEF_CONFIDENCE_DELTA=0.15
 NOYRA_DEVELOPER_LOG_EXPORT_ENABLED=true
+# Opt-in only: reuse in-process planning metadata across rounds. Full validation
+# and all receipts remain mandatory. Restarting discards the cached plan.
+NOYRA_INCREMENTAL_MEMORY_PLANNING=false
+# Requires incremental planning. Only a dedicated LUKS data mount with private
+# directories is eligible. Otherwise use bounded RAM, never system temp files.
+NOYRA_PROTECTED_MEMORY_PAGES=false
+# Opt in only if read-only scheduling checks between full rounds are acceptable.
+# Requires incremental planning. Off preserves the original receipt cadence.
+NOYRA_COOPERATIVE_MEMORY_MAINTENANCE=false
+# Experimental; requires incremental planning and schema 128.
+NOYRA_DELTA_MEMORY_RECEIPTS=false
+# Experimental WAL contention optimization; requires incremental planning.
+NOYRA_FENCED_MEMORY_WRITES=false
+# Opt-in resource limits. Read-only slicing also requires cooperative + fenced.
+NOYRA_BUDGETED_MEMORY_MAINTENANCE=false
 NOYRA_MEMORY_CONSOLIDATION_INTERVAL_SECONDS=86400
 NOYRA_MEMORY_STALE_AFTER_DAYS=30
 NOYRA_MEMORY_ARCHIVE_AFTER_DAYS=180
@@ -970,6 +985,95 @@ and separates service soak, deterministic synthetic soak, fault injection, and r
   consolidation decisions are included in the developer export. Consolidation archives weak
   inactive memories instead of deleting them; tune its interval, age thresholds and minimum active
   set with the `NOYRA_MEMORY_*` settings.
+  With both planning switches enabled, each dedicated mount admits up to two live
+  protected plans (800 MiB shared admission budget, 400 MiB per plan including
+  rollback journal allowance, plus 64 MiB free reserve). This is not an OS quota.
+  A busy pool, unsafe layout, or insufficient space selects a 64 MiB SQLite RAM
+  page limit per fallback plan, not a process RSS limit. No system temp spill.
+  Admission scans at most 256 subject folders plus one overflow check. If full,
+  new subjects use RAM. Only validated, exclusively locked stale plan files are removed.
+  The operator runtime summary `memory_maintenance` reports process-local status,
+  last selected mode, consecutive cache deferrals and earliest retry (300 seconds
+  after a cache failure; the scheduler may run later). Restart clears these metrics.
+  Timings in ms describe the latest due tick, not an entire multi-tick round:
+  `planning_ms` includes eligibility checks, `prepare_ms` covers optimistic revalidation,
+  `compare_ms` is optional snapshot comparison, and `apply_commit_ms` includes
+  `receipts_ms` but excludes acquiring the writer and any prior comparison. This is
+  not an exact lock duration. `writer_window_ms` measures from successful writer
+  admission through commit (including any snapshot comparison and context cleanup),
+  not SQLite's exact lock lifetime. Missing phases are not measured zeros.
+  Cooperative scheduling is opt-in and applies to optimistic large plans only.
+  After a full no-change round, the same process may recheck an unchanged snapshot
+  without starting a new round. This is **not** receipt deduplication: no synthetic
+  success, event, acknowledgement or durable evidence is produced by a scheduling
+  check. Every actual round still requires complete logical member evidence.
+  The operator summary distinguishes `verified_idle` from `completed`. Only rows
+  proven retained independently of age qualify. Pending work, a lost baseline,
+  restart, freeze or generation change prevents reuse. At most six consecutive
+  checks are allowed, with a full round due by the seventh interval or seven days
+  (whichever comes first, without shortening longer configured intervals).
+  On writer promotion contention, `yielded` allows business writes a 30-second
+  head start once per predecessor before normal serialized fallback. This does
+  not bound the duration of the subsequent write transaction. Switch off for
+  strict per-interval evidence; restart to apply. No schema change is needed.
+  Schema 128 adds optional one-hop receipt storage. With delta writes enabled,
+  a fully retained large round can refer to the exact ordered prefix from an
+  earlier fully retained round in the same process. Up to 4096 additional rows
+  are written in full (including previous additions); after six uses the next
+  round establishes a fresh baseline. Missing baselines or changes beyond the budget fall back to full receipts. No prior rows are deleted.
+  Since schema 129 the physical tail may also contain strengthening, duplicate
+  archival or summary actions. Committed rounds additionally bind the ordered
+  tail member hashes with `mixed-tail-v1`. Retained-only seals remain unchanged.
+  On WAL contention the delta writer tries one full comparison on a second read
+  snapshot before acquiring the writer (`read_compare_ms`). A second race still
+  requires serialized comparison; this does not guarantee a maximum lock time.
+  Schema 130 also supports sparse differences, under the same opt-in flag.
+  For a run with `memory_receipt_exclusions`, start from the referenced full
+  retained baseline and omit exactly those source IDs. Add the run's physical
+  members in action order. An excluded ID with a new receipt is replaced;
+  without one it is absent from this round, not deleted from history. Each set
+  is capped at 4096 entries, at least one member must be inherited and the
+  six-use limit still applies. The `sparse-v1` seal binds the subject, run,
+  baseline, inherited count, timestamp, full baseline membership digest,
+  sorted exclusions and ordered physical member hashes. Do not interpret
+  physical rows alone as a complete round. Old readers require rollback.
+  Schema 131 records a database-wide revision for inserts, updates and deletes
+  on memories, revisions and accesses. These triggers run even when the fast
+  path is disabled. The revision is local, not exported, and never reused across
+  transactions or restarts. After full fingerprint validation on a pinned WAL
+  reader, a failed promotion may compare the trigger definitions, schema cookie,
+  revision and complete planning boundary under the writer lock (`fence_ms`).
+  Only an exact match skips a second scan. Other subjects' memory writes also
+  invalidate this shortcut. Missing guards or uncertain state retain the existing
+  comparison/retry behavior. Privacy and predecessor checks remain mandatory.
+  Requires exclusive application ownership of the database and ordinary SQLite
+  DML with triggers enabled; do not use with external writers or live file swaps.
+  Budgeted maintenance requires incremental planning. Linux headroom is the
+  minimum of host MemAvailable and readable cgroup v2 limits less current usage
+  plus inactive file cache. This is an estimate, not an OS reservation. Missing
+  telemetry alone never pauses work. Below 256 MiB the planning batch is capped
+  at 256 rows and SQLite cache targets drop to 4 MiB (plan) and 8 MiB (large
+  writer). Below 96 MiB the worker waits 60 seconds up to three times before
+  allowing a reduced-budget attempt. Continued pressure does not restart that
+  delay on every batch. This does not guarantee a process RSS limit.
+  With cooperative and fenced operation enabled, eligible read-only idle checks
+  release the reader between dispatches. Each slice targets 250 ms / 8192 rows
+  (75 ms / 2048 rows under pressure), checked after each 64-row page. This is
+  not a hard deadline. The cursor only tracks scheduling progress: a stale
+  fence or changed input requires fresh validation. Actual writes always use
+  the normal full validation and atomic commit path. `validated_rows` and
+  `slice_ms` describe progress and timing, not a successful consolidation.
+  The runtime export contains physical rows plus `memory_receipt_deltas`
+  and `memory_receipt_exclusions`. For runs without exclusions:
+  For a delta, concatenate the referenced full run and its own suffix, each
+  ordered by member ID. Inherited members preserve their source receipt hash and
+  timestamp; the new seal binds subject, both runs, prefix count, child time and
+  SHA-256 of the ordered length-prefixed UTF-8 source IDs (retained-v1).
+  `reviewed_count` counts logical members, not only newly inserted rows. Only
+  enable with compatible consumers. Privacy review limits still apply to the
+  expanded history. Turning off writes leaves validation and expansion enabled.
+  Prepared receipt IDs use a random round prefix and a traversal ordinal. Treat
+  member IDs as opaque identifiers, not authorization tokens or timestamps.
 - Proactive social cognition considers one known human relationship at a time, only after a channel
   has already been established by an interaction. It may record a contact or help-request delivery
   intent in the durable mailbox, or choose to wait. The built-in web mailbox is a local transport

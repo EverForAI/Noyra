@@ -252,6 +252,12 @@ class CognitionCycle:
             archive_after_days=self.settings.memory_archive_after_days,
             minimum_active_memories=self.settings.minimum_active_memories,
             planning_batch=1024,
+            incremental=self.settings.incremental_memory_planning,
+            protected_pages=self.settings.protected_memory_pages,
+            cooperative=self.settings.cooperative_memory_maintenance,
+            delta_receipts=self.settings.delta_memory_receipts,
+            fenced_writes=self.settings.fenced_memory_writes,
+            budgeted=self.settings.budgeted_memory_maintenance,
         )
         self.memory_integrator = SemanticMemoryIntegrator(
             kernel.database,

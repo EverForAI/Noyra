@@ -59,12 +59,20 @@ def _memory_counts(
         raise IntegrityError("sleep memory receipt target history is unavailable")
     counts["later_revisions_of_sleep_memories"] = sum(row["revisions"] - 1 for row in seed_rows)
 
+    from noyra.core.memory_receipts import LOGICAL_MEMBERS, verify_deltas
+
+    inherited = verify_deltas(connection, subject, limit=limit, deadline=deadline)
     uses: list[_MemoryUse] = []
     summary_runs: dict[str, set[str]] = defaultdict(set)
     references = 0
     reference_bytes = 0
     rows = connection.execute(
-        "SELECT 'integration' AS kind,i.integration_id AS operation_id,"
+        (
+            LOGICAL_MEMBERS
+            if inherited
+            else "WITH logical_members AS (SELECT * FROM memory_consolidation_members) "
+        )
+        + "SELECT 'integration'  AS kind,i.integration_id AS operation_id,"
         "CASE WHEN length(CAST(i.source_memory_ids_json AS BLOB))<=? "
         "THEN i.source_memory_ids_json END AS parents,i.output_memory_id AS output,"
         "o.subject_id AS output_subject FROM memory_integrations i "
@@ -72,7 +80,7 @@ def _memory_counts(
         "UNION ALL "
         "SELECT 'consolidation',c.consolidation_id,json_array(c.source_memory_id),"
         "CASE WHEN c.disposition='summarized' THEN c.result_memory_id END,o.subject_id "
-        "FROM memory_consolidation_members c "
+        "FROM logical_members c "
         "JOIN memory_consolidation_runs r ON r.consolidation_id=c.consolidation_id "
         "LEFT JOIN memories o ON o.memory_id=c.result_memory_id WHERE r.subject_id=? LIMIT ?",
         (_MAX_MEMORY_REFERENCES_BYTES, subject, subject, limit + 1),

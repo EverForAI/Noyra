@@ -796,6 +796,37 @@ _OWNERSHIP_GRAPHS[126] = {
     "memory_fts_locator": _OWNERSHIP_GRAPHS[125]["memory_fts"],
 }
 
+_OWNERSHIP_GRAPHS[127] = {
+    **_OWNERSHIP_GRAPHS[126],
+    **{
+        name: _ExportOwnershipRule(
+            "skipped", "derived:memory planning", reason="disposable memory maintenance hints"
+        )
+        for name in ("memory_plan_state", "memory_plan_dirty")
+    },
+}
+
+
+_OWNERSHIP_GRAPHS[128] = {
+    **_OWNERSHIP_GRAPHS[127],
+    "memory_receipt_deltas": _OWNERSHIP_GRAPHS[127]["memory_consolidation_members"],
+}
+
+
+_OWNERSHIP_GRAPHS[129] = _OWNERSHIP_GRAPHS[128]
+_OWNERSHIP_GRAPHS[130] = {
+    **_OWNERSHIP_GRAPHS[129],
+    "memory_receipt_exclusions": _parent_rule("memories", "memory_id", "source_memory_id"),
+}
+
+
+_OWNERSHIP_GRAPHS[131] = {
+    **_OWNERSHIP_GRAPHS[130],
+    "memory_write_fence": _ExportOwnershipRule(
+        "skipped", "derived:memory maintenance", reason="database-local write revision"
+    ),
+}
+
 
 @dataclass(frozen=True)
 class RuntimeExportArtifact:
@@ -901,6 +932,14 @@ class RuntimeLogExporter:
                                 }
                             )
                             continue
+                        if table == "memory_receipt_deltas":
+                            from .memory_receipts import verify_deltas
+
+                            verify_deltas(
+                                connection,
+                                subject_id,
+                                checkpoint=control.checkpoint if control is not None else None,
+                            )
                         expected_rows = self._expected_rows(connection, table, subject_id, rule)
                         referential_gaps = self._referential_gap_count(
                             connection,
