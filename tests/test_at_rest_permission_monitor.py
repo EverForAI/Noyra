@@ -179,3 +179,73 @@ def test_permission_root_change_invalidates_the_snapshot(
         assert health["reason"] == "private storage root changed during audit"
     finally:
         guard.close()
+
+
+@pytest.mark.parametrize("sidecar", ["noyra.sqlite3-shm", "noyra.sqlite3-wal"])
+@pytest.mark.parametrize("replacement", ["absent", "unsafe", "directory", "symlink", "fifo"])
+@pytest.mark.skipif(at_rest.os.name != "posix", reason="POSIX sidecar metadata")
+def test_sidecar_unlink_restarts_audit_and_rechecks_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar: str, replacement: str
+) -> None:
+    tmp_path.chmod(0o700)
+    path = tmp_path / sidecar
+    path.touch(mode=0o600)
+    original = Path.lstat
+    removed = False
+
+    def disappear(entry: Path) -> Any:
+        nonlocal removed
+        if entry == path and not removed:
+            removed = True
+            path.unlink()
+            if replacement == "unsafe":
+                path.touch()
+                path.chmod(0o644)
+            elif replacement == "directory":
+                path.mkdir(mode=0o700)
+            elif replacement == "symlink":
+                path.symlink_to(tmp_path / "absent")
+            elif replacement == "fifo":
+                at_rest.os.mkfifo(path, 0o600)
+            raise FileNotFoundError
+        return original(entry)
+
+    monkeypatch.setattr(Path, "lstat", disappear)
+    if replacement == "absent":
+        assert at_rest._private_permission_error(tmp_path) is None
+    elif replacement == "unsafe":
+        assert "group/other" in str(at_rest._private_permission_error(tmp_path))
+    else:
+        with pytest.raises(at_rest.AtRestError, match="not a regular file"):
+            at_rest._private_permission_error(tmp_path)
+    assert removed
+
+
+def test_sidecar_churn_cannot_renew_permission_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guard, signature = _ready_guard(tmp_path, monkeypatch)
+    snapshot = (signature, time.monotonic() - 6.0, None)
+    guard._permission_snapshot = snapshot
+    deadlines: list[float | None] = []
+
+    def churn(_root: Path, deadline: float | None) -> None:
+        deadlines.append(deadline)
+        raise at_rest._SQLiteSidecarChanged("vanished")
+
+    monkeypatch.setattr(at_rest, "_posix_permission_scan", churn)
+    try:
+        monkeypatch.setattr(at_rest, "os", type("Posix", (), {"name": "posix"}))
+        assert guard._audit_private_permissions(work_budget_seconds=4) == (
+            "private permission audit is busy"
+        )
+        assert len(deadlines) == 2 and deadlines[0] == deadlines[1]
+        assert guard._permission_snapshot == snapshot
+        assert not guard.request_health()["ready"]
+        deadlines.clear()
+        assert at_rest._private_permission_error(tmp_path, deadline=0) == (
+            "private permission audit exceeds its work budget"
+        )
+        assert deadlines == [0]
+    finally:
+        guard.close()
