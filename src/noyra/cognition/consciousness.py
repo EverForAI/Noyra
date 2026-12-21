@@ -253,19 +253,22 @@ class ConsciousnessFrameStore:
 
     def verify_integrity(self) -> dict[str, int]:
         with self.database.connection() as connection:
+            # Keep one ordered snapshot, but never materialize the entire history.
+            # Iteration also checkpoints the integrity budget between frame decodes.
             rows = connection.execute(
                 "SELECT * FROM consciousness_frames WHERE subject_id = ? ORDER BY sequence_number",
                 (self.subject_id,),
-            ).fetchall()
-        previous_hash: str | None = None
-        for expected_sequence, row in enumerate(rows, 1):
-            frame = self._from_row(row)
-            if frame.sequence_number != expected_sequence:
-                raise IntegrityError("consciousness frame sequence is discontinuous")
-            if frame.previous_frame_hash != previous_hash:
-                raise IntegrityError("consciousness frame hash chain is discontinuous")
-            previous_hash = frame.state_hash
-        return {"consciousness_frames": len(rows)}
+            )
+            previous_hash: str | None = None
+            count = 0
+            for count, row in enumerate(rows, 1):
+                frame = self._from_row(row)
+                if frame.sequence_number != count:
+                    raise IntegrityError("consciousness frame sequence is discontinuous")
+                if frame.previous_frame_hash != previous_hash:
+                    raise IntegrityError("consciousness frame hash chain is discontinuous")
+                previous_hash = frame.state_hash
+        return {"consciousness_frames": count}
 
     def _latest_route(self, cutoff: str) -> Any | None:
         with self.database.connection() as connection:

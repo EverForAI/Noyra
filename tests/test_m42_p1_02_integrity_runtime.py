@@ -4855,3 +4855,77 @@ def test_active_tick_stops_before_work_after_shutdown_request(tmp_path: Path) ->
     finally:
         service.http.close()
         service.kernel.close()
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_timeout_recheck_is_bounded_and_preserves_cursor_after_restart(
+    tmp_path: Path, recover: bool
+) -> None:
+    kernel = _active_kernel(tmp_path, "Noyra-timeout-recheck")
+    calls: list[str] = []
+
+    def slow(_context: Any) -> IntegrityCheckOutcome:
+        calls.append("slow")
+        if recover and calls.count("slow") == 3:
+            return IntegrityCheckOutcome()
+        return IntegrityCheckOutcome("incomplete", "p1", "hard_timeout")
+
+    def ok(_context: Any) -> IntegrityCheckOutcome:
+        calls.append("ok")
+        return IntegrityCheckOutcome()
+
+    registry = IntegrityRegistry(
+        tuple(
+            IntegrityCheckSpec(name, 1, "test", frozenset({"periodic_deep", "manual"}), runner)
+            for name, runner in (("test.slow", slow), ("test.second", ok), ("test.third", ok))
+        )
+    )
+    try:
+        controller = _controller(kernel, tmp_path, registry=registry)
+        for _ in range(3):
+            controller.run_periodic_if_due(force=True)
+        assert calls == ["slow", "slow", "ok"]
+        assert controller.summary()["p1"] == 1
+        controller = _controller(kernel, tmp_path, registry=registry)
+        check = controller.run_periodic_if_due(force=True)
+        assert check is not None and check.checks[0].id == "test.slow"
+        assert controller.summary()["p1"] == (0 if recover else 1)
+        normal = controller.run_periodic_if_due(force=True)
+        assert normal is not None and normal.checks[0].id == "test.third"
+        assert calls == ["slow", "slow", "ok", "slow", "ok"]
+    finally:
+        kernel.close()
+
+
+def test_consciousness_stream_checks_tail_beyond_materialization_limit(tmp_path: Path) -> None:
+    subject = "Noyra-stream-frames"
+    kernel = _active_kernel(tmp_path, subject)
+    store = ConsciousnessFrameStore(kernel.database, subject)
+    try:
+        store.ensure_initial()
+        for i in range(12):
+            store.observe_result(f"result_{i}")
+
+        def run() -> Any:
+            return IntegrityRegistry().run(
+                kernel.database,
+                subject,
+                tmp_path,
+                profile="manual",
+                policy_mode="alert",
+                deadline_seconds=10,
+                check_ids=("cognition.consciousness",),
+                limits=IntegrityAuditLimits(max_rows_per_check=3),
+            )
+
+        report = run()
+        assert report.status == "ok"
+        assert report.checks[0].rows_examined == 13
+        with kernel.database.transaction() as connection:
+            connection.execute("DROP TRIGGER prevent_consciousness_frame_update")
+            connection.execute(
+                "UPDATE consciousness_frames SET reason_code='changed' WHERE sequence_number=13"
+            )
+        assert run().p0 == ("cognition.consciousness:integrity_error",)
+    finally:
+        kernel.close()
