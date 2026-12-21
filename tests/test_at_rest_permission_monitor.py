@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import errno
+import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -183,7 +185,7 @@ def test_permission_root_change_invalidates_the_snapshot(
 
 @pytest.mark.parametrize("sidecar", ["noyra.sqlite3-shm", "noyra.sqlite3-wal"])
 @pytest.mark.parametrize("replacement", ["absent", "unsafe", "directory", "symlink", "fifo"])
-@pytest.mark.skipif(at_rest.os.name != "posix", reason="POSIX sidecar metadata")
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sidecar metadata")
 def test_sidecar_unlink_restarts_audit_and_rechecks_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar: str, replacement: str
 ) -> None:
@@ -205,8 +207,8 @@ def test_sidecar_unlink_restarts_audit_and_rechecks_replacement(
                 path.mkdir(mode=0o700)
             elif replacement == "symlink":
                 path.symlink_to(tmp_path / "absent")
-            elif replacement == "fifo":
-                at_rest.os.mkfifo(path, 0o600)
+            elif replacement == "fifo" and sys.platform != "win32":
+                os.mkfifo(path, 0o600)
             raise FileNotFoundError
         return original(entry)
 
