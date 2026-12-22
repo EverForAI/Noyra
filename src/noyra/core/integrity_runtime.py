@@ -221,6 +221,24 @@ class IntegrityRuntimeController:
                     ),
                     cursor,
                 )
+            # Give a timed-out shard one more chance after a different shard
+            # succeeds. Never interrupt registry revalidation or a retry pair.
+            resume_cursor = cursor
+            recovery = False
+            pending = self._state.get("timeout_recheck")
+            if pending and not rechecking and not self._state.get("incomplete_retries"):
+                index = next((i for i, spec in enumerate(checks) if spec.check_id == pending), None)
+                entry = self._active_entries().get(str(pending), {}).get("result", {})
+                if (
+                    index is None
+                    or index == cursor
+                    or entry.get("status") != "incomplete"
+                    or entry.get("reason_code") not in ("timeout", "hard_timeout")
+                ):
+                    self._state.pop("timeout_recheck", None)
+                elif self._state.get("timeout_recheck_ready") is True:
+                    cursor = index
+                    recovery = True
             selected = checks[cursor]
             profile = (
                 "manual"
@@ -229,7 +247,7 @@ class IntegrityRuntimeController:
                 if "periodic_deep" in selected.profiles
                 else "startup_light"
             )
-            next_cursor = (cursor + 1) % len(checks)
+            next_cursor = resume_cursor if recovery else (cursor + 1) % len(checks)
             deadline_seconds = self.periodic_deadline_seconds
             if selected.check_id == "core.sqlite_quick_check":
                 # quick_check scans the whole SQLite database. Keep the check
@@ -254,9 +272,29 @@ class IntegrityRuntimeController:
                 checkpoint=self._checkpoint,
                 monotonic=self._monotonic,
             )
-            if any(result.status == "incomplete" for result in report.checks):
+            if recovery:
+                # A second timeout must not enqueue itself or displace normal work.
+                self._state.pop("timeout_recheck", None)
+                self._state.pop("timeout_recheck_ready", None)
+                self._state["next_cursor"] = resume_cursor
+                delay = self.retry_seconds
+            elif any(result.status == "incomplete" for result in report.checks):
                 retries = int(self._state.get("incomplete_retries", 0)) + 1
                 advance = retries >= INTEGRITY_SHARD_RETRY_LIMIT
+                if (
+                    advance
+                    and not rechecking
+                    and len(checks) > 2
+                    and not self._state.get("timeout_recheck")
+                    and any(
+                        result.id == selected.check_id
+                        and result.status == "incomplete"
+                        and result.reason_code in ("timeout", "hard_timeout")
+                        for result in report.checks
+                    )
+                ):
+                    self._state["timeout_recheck"] = selected.check_id
+                    self._state["timeout_recheck_ready"] = False
                 self._state["incomplete_retries"] = 0 if advance else retries
                 self._state["next_cursor"] = next_cursor if advance else cursor
                 delay = self.retry_seconds
@@ -272,6 +310,15 @@ class IntegrityRuntimeController:
                 self._state["next_cursor"] = next_cursor
                 self._state["incomplete_retries"] = 0
                 delay = self.interval_seconds
+                if (
+                    not rechecking
+                    and self._state.get("timeout_recheck")
+                    and any(
+                        result.id == selected.check_id and result.status == "ok"
+                        for result in report.checks
+                    )
+                ):
+                    self._state["timeout_recheck_ready"] = True
             self._state["next_due_at"] = self._format_time(self._now() + timedelta(seconds=delay))
             return self._commit_report(report)
 
@@ -795,6 +842,8 @@ class IntegrityRuntimeController:
             payload["registry_version"] = self.registry.version
             payload["coverage"] = {}
             payload["recheck_started"] = False
+            payload.pop("timeout_recheck", None)
+            payload.pop("timeout_recheck_ready", None)
             payload["registry_upgrade_pending"] = True
             payload["next_cursor"] = 0
             payload["incomplete_retries"] = 0

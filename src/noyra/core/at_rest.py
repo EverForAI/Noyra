@@ -1645,6 +1645,13 @@ def _keyring_permission_error(path: Path) -> str | None:
     return "backup keyring owner is not the service account or root"
 
 
+class _SQLiteSidecarChanged(AtRestError):
+    """An enumerated SQLite sidecar vanished before its metadata was read."""
+
+
+_SQLITE_SIDECARS = frozenset({"noyra.sqlite3-wal", "noyra.sqlite3-shm"})
+
+
 def _private_permission_error(data_root: Path, *, deadline: float | None = None) -> str | None:
     if os.name == "nt":
         ready, detail = (
@@ -1653,6 +1660,21 @@ def _private_permission_error(data_root: Path, *, deadline: float | None = None)
             else _windows_permission_audit(data_root, max_entries=100_000)
         )
         return None if ready else f"Windows private-storage ACL check failed: {detail}"
+    # A closing SQLite connection may unlink WAL/SHM after enumeration.
+    # Restart the entire scan once, never skip a replacement or reset the deadline.
+    try:
+        return _posix_permission_scan(data_root, deadline)
+    except _SQLiteSidecarChanged:
+        pass
+    if deadline is not None and time.monotonic() >= deadline:
+        return "private permission audit exceeds its work budget"
+    try:
+        return _posix_permission_scan(data_root, deadline)
+    except _SQLiteSidecarChanged:
+        return "private permission audit is busy"
+
+
+def _posix_permission_scan(data_root: Path, deadline: float | None) -> str | None:
     effective_uid = _effective_uid()
     try:
         root_device = data_root.stat().st_dev
@@ -1665,27 +1687,38 @@ def _private_permission_error(data_root: Path, *, deadline: float | None = None)
     for count, path in enumerate(_private_paths(data_root), 1):
         if deadline is not None and (time.monotonic() >= deadline or count > 100_000):
             return "private permission audit exceeds its work budget"
-        if _is_reparse_entry(path):
-            return f"private storage contains a symlink: {path.name}"
         try:
-            stat = path.stat()
+            metadata = path.lstat()
         except OSError as error:
-            if error.errno in {errno.EBUSY, errno.EAGAIN}:
-                return "private storage metadata is busy"
-            if error.errno == errno.ETIMEDOUT:
-                return "private storage metadata timed out"
+            if (
+                isinstance(error, FileNotFoundError)
+                and path.parent == data_root
+                and path.name in _SQLITE_SIDECARS
+            ):
+                raise _SQLiteSidecarChanged("SQLite sidecar changed during audit") from error
+            if not isinstance(error, FileNotFoundError):
+                return "private storage metadata cannot be verified"
             return f"private storage metadata is unavailable: {type(error).__name__}"
         # A nested mount/junction is a separate trust boundary.  It must be
         # attested independently; accepting it would let a private root span
         # an unencrypted or operator-controlled device.
-        if stat.st_dev != root_device:
+        if stat.S_ISLNK(metadata.st_mode):
+            return f"private storage contains a symlink: {path.name}"
+        is_directory = stat.S_ISDIR(metadata.st_mode)
+        if not (is_directory or stat.S_ISREG(metadata.st_mode)):
+            return "private storage contains a non-regular entry"
+        if path.parent == data_root and path.name in _SQLITE_SIDECARS and is_directory:
+            return "SQLite sidecar is not a regular file"
+        if metadata.st_dev != root_device:
             return f"private storage crosses a device boundary: {path.name}"
         permission_error = _posix_metadata_error(
-            [(path.name, path.is_dir(), stat.st_uid, stat.st_mode & 0o777)],
+            [(path.name, is_directory, metadata.st_uid, metadata.st_mode & 0o777)],
             effective_uid,
         )
         if permission_error is not None:
             return permission_error
+    if deadline is not None and time.monotonic() >= deadline:
+        return "private permission audit exceeds its work budget"
     return None
 
 
@@ -1960,6 +1993,19 @@ def _private_root_entries(data_root: Path) -> Iterator[Path]:
             reserved_error = _posix_lost_found_error(data_root, path)
             if reserved_error is not None:
                 raise AtRestError(reserved_error)
+            continue
+        if os.name == "posix" and path.name in _SQLITE_SIDECARS:
+            # Path.is_file() folds ENOENT into False, indistinguishable from a
+            # FIFO. Use one no-follow observation and reject every non-file.
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError as error:
+                raise _SQLiteSidecarChanged("SQLite sidecar changed during audit") from error
+            except OSError as error:
+                raise AtRestError("SQLite sidecar metadata cannot be verified") from error
+            if not stat.S_ISREG(mode):
+                raise AtRestError("SQLite sidecar is not a regular file")
+            yield path
             continue
         if _is_reparse_entry(path):
             raise AtRestError("private storage contains a symlink or reparse point")
