@@ -294,6 +294,11 @@ class AutonomousResearch:
         except AutonomousResearchValidationError as error:
             self._record_rejection(planner_call_id, type(error).__name__)
             return ResearchAttempt("research_rejected")
+        # Planning may outlive a pause, withdrawal or revision. Do not start
+        # external work on the authority of the old in-memory context.
+        if goal is not None and self.goals.get(goal.goal_id) != goal:
+            self._record_rejection(planner_call_id, "research_goal_changed")
+            return ResearchAttempt("research_rejected")
         if binding is not None and goal is not None and goal.goal_id != binding[2]:
             self._record_rejection(planner_call_id, "project_goal_mismatch")
             return ResearchAttempt("research_rejected")

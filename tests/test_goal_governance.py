@@ -352,6 +352,60 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(provider.requests), 1)
         self.assertEqual(recovered.verify_integrity(), 1)
 
+    async def test_isolated_rounds_stop_on_second_unknown(self: Self) -> None:
+        def unknown() -> ProviderCallError:
+            return ProviderCallError(
+                "provider_outcome_unknown", retryable=False, outcome_unknown=True
+            )
+
+        self.assertEqual(
+            await self.governance(FakeProvider([unknown()])).run_due(),
+            "goal_governance_model_failed",
+        )
+        db = self.kernel.database
+        store = GoalStore(db)
+        for index in range(3):
+            await asyncio.sleep(0.01)
+            event = EventStore(db).append(
+                self.subject_id, "world_evidence", "world", {"index": index}
+            )
+            goal = store.create_candidate(
+                self.subject_id,
+                GoalCandidate(
+                    title=f"Topic {index}",
+                    description=f"Separate evidence {index}",
+                    origin="self",
+                    priority=0.7,
+                    commitment=0.6,
+                    motive_emotion="curiosity",
+                ),
+                causal_source_ids=(event.event_id,),
+                reason="new evidence",
+            )
+            answer = json.loads(self.proposal(goal_id=goal.goal_id, focus=False))
+            answer["decisions"][0].update(
+                disposition="abandon", evidence_event_ids=[event.event_id]
+            )
+            provider = FakeProvider(
+                [
+                    unknown()
+                    if index == 2
+                    else ProviderResponse(json.dumps(answer), ModelUsage(10, 10))
+                ]
+            )
+            worker = self.governance(provider)
+            self.assertEqual(
+                await worker.run_due(),
+                "goal_governance_model_failed" if index == 2 else "goal_governance_committed",
+            )
+            self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(
+            await self.governance(provider).run_due(), "goal_governance_waiting_reconciliation"
+        )
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(len(ModelLedger(db).unknown_calls(self.subject_id)), 2)
+        self.assertEqual(worker.verify_integrity(), 2)
+
     async def test_isolated_candidate_after_unknown_preserves_original(self: Self) -> None:
         provider = FakeProvider(
             [ProviderCallError("provider_outcome_unknown", retryable=False, outcome_unknown=True)]
