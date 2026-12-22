@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import tempfile
@@ -350,6 +351,101 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await recovered.run_due(), "goal_governance_committed")
         self.assertEqual(len(provider.requests), 1)
         self.assertEqual(recovered.verify_integrity(), 1)
+
+    async def test_isolated_candidate_after_unknown_preserves_original(self: Self) -> None:
+        provider = FakeProvider(
+            [ProviderCallError("provider_outcome_unknown", retryable=False, outcome_unknown=True)]
+        )
+        self.assertEqual(await self.governance(provider).run_due(), "goal_governance_model_failed")
+        db = self.kernel.database
+        with db.connection() as c:
+            original = tuple(c.execute("SELECT * FROM model_calls").fetchone())
+        await asyncio.sleep(0.01)
+        event = EventStore(db).append(self.subject_id, "world_evidence", "world", {"new": True})
+        store = GoalStore(db)
+        goal = store.create_candidate(
+            self.subject_id,
+            GoalCandidate(
+                title="Study tides",
+                description="Compare gauges",
+                origin="self",
+                priority=0.7,
+                commitment=0.6,
+                motive_emotion="curiosity",
+            ),
+            causal_source_ids=(event.event_id,),
+            reason="new evidence",
+        )
+        answer = json.loads(self.proposal(goal_id=goal.goal_id))
+        answer["decisions"][0]["evidence_event_ids"] = [event.event_id]
+        provider = FakeProvider(
+            [ProviderResponse(content=json.dumps(answer), usage=ModelUsage(10, 20))]
+        )
+        worker = self.governance(provider)
+        with (
+            patch.object(worker, "_commit", side_effect=RuntimeError("interrupted")),
+            self.assertRaises(RuntimeError),
+        ):
+            await worker.run_due()
+        self.assertEqual(await self.governance(provider).run_due(), "goal_governance_committed")
+        self.assertEqual(store.get(goal.goal_id).status, "active")
+        self.assertEqual(store.get(self.goal.goal_id).status, "candidate")
+        self.assertEqual(len(provider.requests), 1)
+        with db.connection() as c:
+            self.assertEqual(
+                tuple(c.execute("SELECT * FROM model_calls WHERE status='unknown'").fetchone()),
+                original,
+            )
+        self.assertEqual(worker.verify_integrity(), 1)
+
+    async def test_isolated_review_cannot_change_existing_active_goal(self: Self) -> None:
+        db = self.kernel.database
+        store = GoalStore(db)
+        active = store.activate(
+            self.goal.goal_id, rationale="prior focus", causal_source_ids=(self.evidence.event_id,)
+        )
+        provider = FakeProvider(
+            [ProviderCallError("provider_outcome_unknown", retryable=False, outcome_unknown=True)]
+        )
+        self.assertEqual(await self.governance(provider).run_due(), "goal_governance_model_failed")
+        await asyncio.sleep(0.01)
+
+        def create(label: str, event_id: str) -> str:
+            return store.create_candidate(
+                self.subject_id,
+                GoalCandidate(
+                    title=label,
+                    description="Explore " + label,
+                    origin="self",
+                    priority=0.7,
+                    commitment=0.6,
+                    motive_emotion="curiosity",
+                ),
+                causal_source_ids=(event_id,),
+                reason="new",
+            ).goal_id
+
+        create("stale evidence", self.evidence.event_id)
+        self.assertEqual(
+            await self.governance(provider).run_due(), "goal_governance_waiting_reconciliation"
+        )
+        event = EventStore(db).append(self.subject_id, "world_evidence", "world", {"topic": "new"})
+        fresh = create("new evidence", event.event_id)
+        answer = json.loads(self.proposal(goal_id=fresh))
+        answer["decisions"][0]["evidence_event_ids"] = [event.event_id]
+        answer["decisions"].append(
+            {**answer["decisions"][0], "goal_id": active.goal_id, "disposition": "pause"}
+        )
+        provider = FakeProvider(
+            [ProviderResponse(content=json.dumps(answer), usage=ModelUsage(10, 20))]
+        )
+        self.assertEqual(await self.governance(provider).run_due(), "goal_governance_rejected")
+        self.assertEqual(store.get(active.goal_id), active)
+        self.assertEqual(store.get(fresh).status, "candidate")
+        self.assertEqual(
+            await self.governance(provider).run_due(), "goal_governance_waiting_reconciliation"
+        )
+        self.assertEqual(len(provider.requests), 1)
 
     async def test_unknown_call_waits_without_building_context_and_reuses_settled_response(
         self: Self,

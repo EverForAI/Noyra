@@ -47,6 +47,15 @@ def is_business_round(purpose: str) -> bool:
         )
         or (
             len(parts) == 4
+            and parts[0] == "goal_governance"
+            and parts[1].isdigit()
+            and parts[2] == "candidate"
+            and parts[3].startswith("goal_")
+            and len(parts[3]) == 37
+            and all(ch in "0123456789abcdef" for ch in parts[3][5:])
+        )
+        or (
+            len(parts) == 4
             and parts[0] == "relationship_social"
             and bool(parts[1])
             and parts[2] == "route"
