@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
+from noyra.core.cognitive_waits import TERMINAL_WAIT, WAIT_JOINS
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.types import (
@@ -260,9 +261,12 @@ class ConsciousnessFrameStore:
                 (self.subject_id,),
             )
             previous_hash: str | None = None
+            # Only reuse immutable, strictly decoded lists within this snapshot.
+            # Every row still gets its own payload hash and chain checks.
+            lists: dict[str, tuple[str, ...]] = {}
             count = 0
             for count, row in enumerate(rows, 1):
-                frame = self._from_row(row)
+                frame = self._from_row(row, lists=lists)
                 if frame.sequence_number != count:
                     raise IntegrityError("consciousness frame sequence is discontinuous")
                 if frame.previous_frame_hash != previous_hash:
@@ -308,8 +312,11 @@ class ConsciousnessFrameStore:
     def _current_tensions(self) -> tuple[str, ...]:
         with self.database.connection() as connection:
             waiting = connection.execute(
-                "SELECT DISTINCT pool FROM waiting_cognitive_tasks "
-                "WHERE subject_id = ? AND status = 'waiting' ORDER BY pool",
+                "SELECT DISTINCT w.pool, "
+                "w.reason_code='model_outcome_unknown_quarantined' AS quarantined "
+                f"FROM waiting_cognitive_tasks w {WAIT_JOINS} "
+                "WHERE w.subject_id = ? AND w.status = 'waiting' "
+                f"AND NOT COALESCE({TERMINAL_WAIT},0) ORDER BY w.pool, quarantined",
                 (self.subject_id,),
             ).fetchall()
             failed = connection.execute(
@@ -317,7 +324,12 @@ class ConsciousnessFrameStore:
                 "AND outcome = 'failure'",
                 (self.subject_id,),
             ).fetchone()[0]
-        tensions = [f"resource_pool_unavailable:{row['pool']}" for row in waiting]
+        tensions = [
+            f"model_outcome_unknown_quarantined:{row['pool']}"
+            if row["quarantined"]
+            else f"resource_pool_unavailable:{row['pool']}"
+            for row in waiting
+        ]
         if int(failed) > 0:
             tensions.append("unresolved_verified_failure")
         return tuple(tensions)
@@ -350,17 +362,24 @@ class ConsciousnessFrameStore:
         return {"kind": "workflow_completion"}
 
     @classmethod
-    def _from_row(cls, row: Any) -> ConsciousnessFrameRecord:
+    def _from_row(
+        cls, row: Any, *, lists: dict[str, tuple[str, ...]] | None = None
+    ) -> ConsciousnessFrameRecord:
         def strings(raw: object) -> tuple[str, ...]:
             if not isinstance(raw, str):
                 raise IntegrityError("consciousness frame JSON is invalid")
             try:
+                if lists is not None and raw in lists:
+                    return lists[raw]
                 value = strict_json_loads(raw)
             except (TypeError, ValueError) as error:
                 raise IntegrityError("consciousness frame JSON is invalid") from error
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                 raise IntegrityError("consciousness frame string list is invalid")
-            return tuple(value)
+            decoded = tuple(value)
+            if lists is not None and len(raw) <= 512 and len(lists) < 64:
+                lists[raw] = decoded
+            return decoded
 
         raw_wake_condition = row["wake_condition_json"]
         if not isinstance(raw_wake_condition, str):

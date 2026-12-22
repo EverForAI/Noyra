@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any
 from noyra.core.cognitive_waits import (
     cancel_terminal_waits,
     terminal_wait_reason,
+    validate_self_model_parent,
     validate_wait,
 )
 from noyra.core.database import Database
@@ -62,7 +64,9 @@ def preview_connection(path: Path) -> Iterator[sqlite3.Connection]:
 def _validate_parent(connection: sqlite3.Connection, subject_id: str, purpose: str) -> None:
     """Check terminal status evidence, rather than trusting a bare status edit."""
     kind, _, parent_id = purpose.partition(":")
-    if kind == "sleep_reflection":
+    if kind == "self_model":
+        validate_self_model_parent(connection, subject_id, purpose)
+    elif kind == "sleep_reflection":
         from noyra.sleep.engine import SLEEP_TRANSITIONS
         from noyra.sleep.integrity import SleepIntegrity
 
@@ -211,6 +215,145 @@ def inspect_waits(
     }
 
 
+def _wait_hint(connection: sqlite3.Connection, subject: str, purpose: str) -> str:
+    """Progress hints are never proof of completion or permission to replay."""
+    kind, _, suffix = purpose.partition(":")
+    if kind == "expression_review" and suffix:
+        row = connection.execute(
+            "SELECT status FROM actions WHERE subject_id=? AND action_id=? "
+            "AND tool='autonomous_expression'",
+            (subject, suffix),
+        ).fetchone()
+        if row and row[0] in {"cancelled", "failed", "succeeded"}:
+            return "terminal_action_review"
+    if kind == "expression_plan" and re.fullmatch(r"0|[1-9][0-9]{0,8}", suffix):
+        completed = connection.execute(
+            "SELECT COUNT(*) FROM events WHERE subject_id=? "
+            "AND event_type='expression_round_terminal'",
+            (subject,),
+        ).fetchone()[0]
+        if int(suffix) < completed:
+            return "older_expression_round"
+    if kind == "motivation_development" and re.fullmatch(
+        r"(?:0|[1-9][0-9]{0,8}):[a-f0-9]{16}", suffix
+    ):
+        completed = connection.execute(
+            "SELECT COUNT(*) FROM motivation_reviews WHERE subject_id=?", (subject,)
+        ).fetchone()[0]
+        if int(suffix.partition(":")[0]) < completed:
+            return "older_motivation_round"
+    return "needs_review"
+
+
+def governance_summary(connection: sqlite3.Connection, subject_id: str) -> dict[str, Any]:
+    """Report aggregate review capacity, not goal text or provider responses."""
+    from noyra.cognition.governance import governance_blocked
+
+    runs, latest = connection.execute(
+        "SELECT COUNT(*),MAX(created_at) FROM goal_governance_runs WHERE subject_id=?",
+        (subject_id,),
+    ).fetchone()
+    purpose = f"goal_governance:{runs}"
+    unknown = connection.execute(
+        "SELECT COUNT(*) FROM model_calls WHERE subject_id=? "
+        "AND purpose GLOB 'goal_governance:*' AND status='unknown'",
+        (subject_id,),
+    ).fetchone()[0]
+    rows = connection.execute(
+        "SELECT status,origin,COUNT(*) AS total,COUNT(*) FILTER (WHERE ? IS NULL "
+        "OR julianday(created_at)>julianday(?)) AS created_since_commit "
+        "FROM goals WHERE subject_id=? AND origin!='human_proposal' AND status IN "
+        "('candidate','active','paused','reconsidering') GROUP BY status,origin ORDER BY 1,2",
+        (latest, latest, subject_id),
+    )
+    return {
+        "committed_rounds": runs,
+        "unknown_calls": unknown,
+        "blocked_direct": governance_blocked(connection, subject_id, purpose, routed=False),
+        "blocked_routed": governance_blocked(connection, subject_id, purpose, routed=True),
+        "autonomous_goals": [dict(row) for row in rows],
+    }
+
+
+def exploration_summary(connection: sqlite3.Connection, subject_id: str) -> dict[str, Any]:
+    """Separate scheduled sources, trial evidence and independent planner holds."""
+    candidates = connection.execute(
+        "SELECT CASE WHEN r.reason GLOB 'autonomous reading hold;*' THEN 'hold' "
+        "WHEN r.reason GLOB 'autonomous reading abandon;*' THEN 'abandon' "
+        "WHEN r.reason GLOB 'autonomous * discovery; not yet read' THEN 'discovery' "
+        "ELSE 'other' END AS disposition, "
+        "CASE WHEN p.source_id IS NULL THEN 'no_poll_record' "
+        "WHEN p.outcome='failed' THEN 'last_failed' ELSE 'last_success' END AS poll, "
+        "COUNT(*) AS total FROM world_sources w LEFT JOIN world_source_revisions r "
+        "ON r.source_id=w.source_id AND r.revision_number=w.current_revision "
+        "LEFT JOIN world_poll_state p ON p.source_id=w.source_id AND p.subject_id=w.subject_id "
+        "WHERE w.subject_id=? AND w.status='candidate' GROUP BY 1,2 ORDER BY 1,2",
+        (subject_id,),
+    ).fetchall()
+    unknown = connection.execute(
+        "SELECT COUNT(*) FROM model_calls WHERE subject_id=? AND status='unknown' "
+        "AND purpose GLOB 'research_plan:*' AND purpose NOT GLOB 'research_plan:*:*'",
+        (subject_id,),
+    ).fetchone()[0]
+    return {
+        "candidate_lifecycle": [dict(row) for row in candidates],
+        "independent_planner_unknown_calls": unknown,
+    }
+
+
+def diagnose_waits(
+    connection: sqlite3.Connection,
+    path: Path,
+    subject_id: str,
+    *,
+    limit: int = MAX_BATCH,
+    after_task_id: str = "",
+) -> dict[str, Any]:
+    """Summarize one preview page without exposing purposes, URLs or model data."""
+    plan = inspect_waits(connection, path, subject_id, limit=limit, after_task_id=after_task_id)
+    eligible = {entry["task_id"] for entry in plan["candidates"]}
+    categories: Counter[str] = Counter()
+    quarantined = 0
+    for row in connection.execute(
+        "SELECT * FROM waiting_cognitive_tasks WHERE subject_id=? AND status='waiting' "
+        "AND task_id>? ORDER BY task_id LIMIT ?",
+        (subject_id, after_task_id, limit),
+    ):
+        validate_wait(connection, row)
+        unknown = row["reason_code"] == "model_outcome_unknown_quarantined" or bool(
+            connection.execute(
+                "SELECT 1 FROM model_calls WHERE subject_id=? AND purpose=? "
+                "AND status='unknown' LIMIT 1",
+                (subject_id, row["purpose"]),
+            ).fetchone()
+        )
+        quarantined += int(unknown)
+        if row["task_id"] in eligible:
+            categories["terminal_parent"] += 1
+        elif unknown:
+            categories["unknown_outcome"] += 1
+        else:
+            categories[_wait_hint(connection, subject_id, row["purpose"])] += 1
+
+    sources = connection.execute(
+        "SELECT w.status, COUNT(*) AS total, COUNT(p.last_attempt_at) AS polled, "
+        "COUNT(p.last_success_at) AS successful FROM world_sources w "
+        "LEFT JOIN world_poll_state p ON p.source_id=w.source_id AND p.subject_id=w.subject_id "
+        "WHERE w.subject_id=? GROUP BY w.status",
+        (subject_id,),
+    )
+    return {
+        "mode": "diagnose",
+        "scanned": plan["scanned"],
+        "next_cursor": plan["next_cursor"],
+        "wait_categories": dict(categories),
+        "unknown_including_terminal": quarantined,
+        "world_sources_subject_totals": [dict(row) for row in sources],
+        "exploration_subject_totals": exploration_summary(connection, subject_id),
+        "governance_subject_totals": governance_summary(connection, subject_id),
+    }
+
+
 def repair_waits(
     path: Path,
     subject_id: str,
@@ -281,7 +424,11 @@ def main() -> None:
     parser.add_argument("--subject-id", required=True)
     parser.add_argument("--limit", type=int, default=MAX_BATCH)
     parser.add_argument("--after-task-id", default="")
-    parser.add_argument("--apply", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument(
+        "--diagnose", action="store_true", help="Read-only summary, not a repair plan"
+    )
     parser.add_argument("--expect-plan", default="")
     parser.add_argument("--reason", default="")
     options = parser.parse_args()
@@ -297,7 +444,8 @@ def main() -> None:
             )
         else:
             with preview_connection(options.database) as connection:
-                result = inspect_waits(
+                inspect = diagnose_waits if options.diagnose else inspect_waits
+                result = inspect(
                     connection,
                     options.database,
                     options.subject_id,

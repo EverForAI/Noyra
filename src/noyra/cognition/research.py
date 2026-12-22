@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -157,6 +158,24 @@ class AutonomousResearch:
             return ResearchAttempt(None)
         binding_suffix = "" if binding is None else f":{binding[0]}:{binding[1]}"
         pending, uncertain = self._pending_planner(binding_suffix)
+        if binding is None and pending is None:
+            # Recover a scoped request even after the original hold is reconciled.
+            scoped, blocked = self._pending_planner("", scoped=True)
+            if blocked:
+                return ResearchAttempt("research_waiting_reconciliation", uncertain=True)
+            if scoped is not None:
+                owner = scoped.rpartition(":")[2]
+                goals = [goal for goal in goals if goal.goal_id == owner]
+                if not goals:
+                    return ResearchAttempt("research_planner_context_wait", uncertain=True)
+                binding_suffix = ":independent:" + owner
+                pending, uncertain = scoped, False
+            elif uncertain:
+                independent = self._independent_goal(goals)
+                if independent is not None:
+                    goals = [independent]
+                    binding_suffix = ":independent:" + independent.goal_id
+                    uncertain = False
         if uncertain:
             return ResearchAttempt("research_waiting_reconciliation", uncertain=True)
         providers = self.providers.active(self.subject_id)
@@ -274,6 +293,11 @@ class AutonomousResearch:
             goal = self._validate_plan(plan, context)
         except AutonomousResearchValidationError as error:
             self._record_rejection(planner_call_id, type(error).__name__)
+            return ResearchAttempt("research_rejected")
+        # Planning may outlive a pause, withdrawal or revision. Do not start
+        # external work on the authority of the old in-memory context.
+        if goal is not None and self.goals.get(goal.goal_id) != goal:
+            self._record_rejection(planner_call_id, "research_goal_changed")
             return ResearchAttempt("research_rejected")
         if binding is not None and goal is not None and goal.goal_id != binding[2]:
             self._record_rejection(planner_call_id, "project_goal_mismatch")
@@ -1010,7 +1034,71 @@ class AutonomousResearch:
             raise IntegrityError("research record is missing")
         return record
 
-    def _pending_planner(self, binding_suffix: str) -> tuple[str | None, bool]:
+    def _independent_goal(self, goals: list[GoalRecord]) -> GoalRecord | None:
+        """Never retry a held intent. Require a later goal with new causal evidence."""
+        with self.database.read_transaction() as db:
+            held = db.execute(
+                "SELECT c.status,c.completed_at FROM model_calls c WHERE c.subject_id=:subject "
+                "AND c.purpose GLOB 'research_plan:*' AND c.purpose NOT GLOB 'research_plan:*:*' "
+                "AND (c.status='prepared' OR "
+                + UNRUNNABLE_BUSINESS_CALL_SQL
+                + " OR (c.status='succeeded' AND NOT EXISTS (SELECT 1 FROM research_search_runs r "
+                "WHERE r.subject_id=c.subject_id AND r.planner_call_id=c.call_id) AND NOT EXISTS "
+                "(SELECT 1 FROM events e WHERE e.subject_id=c.subject_id "
+                "AND e.event_type='research_rejected' "
+                "AND e.event_id='evt_research_rejected_'||c.call_id))) "
+                "LIMIT 2",
+                {
+                    "subject": self.subject_id,
+                    "require_prepared_authorization": self.gateway.requires_explicit_prepared_retry,
+                },
+            ).fetchall()
+            if len(held) != 1 or held[0][0] != "unknown" or not held[0][1]:
+                return None
+            boundary = self._parse_time(held[0][1])
+            now = self._parse_time(self.clock())
+            for goal in goals:
+                if (
+                    goal.origin_evidence != "created"
+                    or goal.origin != "self"
+                    or not re.fullmatch(r"goal_[a-f0-9]{32}", goal.goal_id)
+                    or not boundary < self._parse_time(goal.created_at) <= now
+                ):
+                    continue
+                # Reject re-labelled copies of an existing goal even when the new ID is fresh.
+                if db.execute(
+                    "SELECT 1 FROM goals WHERE subject_id=? AND goal_id!=? AND "
+                    "(lower(trim(title))=lower(trim(?)) OR "
+                    "lower(trim(description))=lower(trim(?))) LIMIT 1",
+                    (self.subject_id, goal.goal_id, goal.title, goal.description),
+                ).fetchone():
+                    continue
+                initial = db.execute(
+                    "SELECT causal_source_ids_json FROM goal_revisions WHERE goal_id=? "
+                    "AND revision_number=1 AND created_at=? AND title=? AND description=?",
+                    (goal.goal_id, goal.created_at, goal.title, goal.description),
+                ).fetchone()
+                if initial is None:
+                    continue
+                ids = durable_string_list(initial[0], "research goal sources", goal.goal_id)
+                if not ids or len(ids) > 64:
+                    continue
+                markers = ",".join("?" for _ in ids)
+                evidence = db.execute(
+                    "SELECT observed_at FROM events WHERE subject_id=? "
+                    f"AND event_id IN ({markers})",
+                    (self.subject_id, *ids),
+                ).fetchall()
+                if len(evidence) == len(ids) and all(
+                    boundary < self._parse_time(row[0]) <= self._parse_time(goal.created_at)
+                    for row in evidence
+                ):
+                    return goal
+        return None
+
+    def _pending_planner(
+        self, binding_suffix: str, *, scoped: bool = False
+    ) -> tuple[str | None, bool]:
         # Scope is one independent planner or one exact project phase. A
         # different lane advancing the global committed counter cannot release
         # this lane's unfinished pre-upgrade dated request.
@@ -1019,6 +1107,8 @@ class AutonomousResearch:
             if not binding_suffix
             else "c.purpose LIKE 'research_plan:%' AND substr(c.purpose,-length(:suffix))=:suffix"
         )
+        if scoped:
+            scope = "c.purpose GLOB 'research_plan:*:independent:*'"
         params = {
             "subject": self.subject_id,
             "suffix": binding_suffix,

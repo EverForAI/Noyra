@@ -2011,6 +2011,7 @@ class NoyraService:
             retry_seconds=settings.integrity_retry_seconds,
             startup_deadline_seconds=settings.integrity_startup_deadline_seconds,
             periodic_deadline_seconds=settings.integrity_periodic_deadline_seconds,
+            consciousness_retry_seconds=settings.integrity_consciousness_retry_seconds,
             sqlite_quick_check_deadline_seconds=(
                 settings.integrity_sqlite_quick_check_deadline_seconds
             ),

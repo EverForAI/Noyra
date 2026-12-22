@@ -6,12 +6,13 @@ wait is retained evidence, not a successful model call or released reservation.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Collection
 from typing import Any
 
 from .errors import IntegrityError
-from .types import content_hash, new_id
+from .types import canonical_json, content_hash, new_id
 
 WAIT_FIELDS = (
     "task_id",
@@ -27,13 +28,119 @@ WAIT_FIELDS = (
 )
 
 
+def self_model_wait_version(purpose: str) -> int | None:
+    match = re.fullmatch(r"self_model:([1-9][0-9]{0,8}):[0-9a-f]{16}", purpose)
+    return int(match[1]) if match else None
+
+
+def _failed_expression_receipt(
+    connection: sqlite3.Connection, subject_id: str, purpose: str
+) -> str | None:
+    # Never infer completion from a later round number. Match one failed call
+    # to its deterministic terminal receipt, and refuse ambiguous histories.
+    action_id = None
+    if re.fullmatch(r"expression_plan:(?:0|[1-9][0-9]{0,8})", purpose):
+        expected = "model_failed"
+    elif purpose.startswith("expression_review:"):
+        action_id = purpose.partition(":")[2]
+        action = connection.execute(
+            "SELECT idempotency_key FROM actions WHERE subject_id=? AND action_id=? "
+            "AND tool='autonomous_expression' AND status='cancelled'",
+            (subject_id, action_id),
+        ).fetchone()
+        if not action or not action[0].startswith("expression:"):
+            return None
+        planner = action[0].removeprefix("expression:")
+        if not connection.execute(
+            "SELECT 1 FROM model_calls WHERE subject_id=? AND call_id=? "
+            "AND status='succeeded' AND purpose GLOB 'expression_plan:*'",
+            (subject_id, planner),
+        ).fetchone():
+            return None
+        expected = "review_failed"
+    else:
+        return None
+    calls = connection.execute(
+        "SELECT call_id,status FROM model_calls WHERE subject_id=? AND purpose=? LIMIT 2",
+        (subject_id, purpose),
+    ).fetchall()
+    if len(calls) != 1 or calls[0][1] != "failed":
+        return None
+    if action_id is None:
+        planner = calls[0][0]
+    event = connection.execute(
+        "SELECT payload_hash,payload_json,payload_archive_key FROM events WHERE subject_id=? "
+        "AND event_id=? AND event_type='expression_round_terminal' AND source='subject'",
+        (subject_id, "evt_expression_done_" + content_hash(planner)),
+    ).fetchone()
+    if not event or event[2] is not None:
+        return None
+    payload = {"planner_call_id": planner, "status": expected, "action_id": action_id}
+    if event[0] != content_hash(payload) or event[1] != canonical_json(payload):
+        return None
+    return "parent_expression_" + expected
+
+
+def _superseded_motivation(connection: sqlite3.Connection, subject: str, purpose: str) -> bool:
+    from noyra.cognition.motivation import MotivationDevelopment
+
+    match = re.fullmatch(r"motivation_development:(0|[1-9][0-9]{0,8}):[a-f0-9]{16}", purpose)
+    if not match:
+        return False
+    calls = connection.execute(
+        "SELECT status FROM model_calls WHERE subject_id=? AND purpose=? LIMIT 2",
+        (subject, purpose),
+    ).fetchall()
+    if len(calls) != 1 or calls[0][0] != "failed":
+        return False
+    index = match[1]
+    reviews = connection.execute(
+        "SELECT r.*, c.purpose AS call_purpose FROM motivation_reviews r "
+        "LEFT JOIN model_calls c ON c.call_id=r.model_call_id "
+        "WHERE r.subject_id=? AND r.idempotency_key GLOB ? LIMIT 2",
+        (subject, f"motivation-development:{index}:*"),
+    ).fetchall()
+    if len(reviews) != 1:
+        return False
+    row = reviews[0]
+    suffix = f"{index}:{row['source_state_hash'][:16]}"
+    if (
+        row["idempotency_key"] != "motivation-development:" + suffix
+        or row["call_purpose"] != "motivation_development:" + suffix
+    ):
+        return False
+    MotivationDevelopment.verify_review_call(connection, subject, row)
+    return True
+
+
 def terminal_wait_reason(
     connection: sqlite3.Connection, subject_id: str, purpose: str
 ) -> str | None:
     kind, separator, parent_id = purpose.partition(":")
     if not separator or not parent_id:
         return None
-    if kind == "sleep_reflection":
+    if kind == "motivation_development":
+        return (
+            "motivation_round_committed"
+            if _superseded_motivation(connection, subject_id, purpose)
+            else None
+        )
+    if kind in {"expression_plan", "expression_review"}:
+        return _failed_expression_receipt(connection, subject_id, purpose)
+    if kind == "self_model":
+        # Context hashes can change while waiting. A committed version is unique
+        # per subject, so none of its earlier contexts can still be committed.
+        version = self_model_wait_version(purpose)
+        if (
+            version is not None
+            and connection.execute(
+                "SELECT 1 FROM self_models WHERE subject_id=? AND version=?",
+                (subject_id, version),
+            ).fetchone()
+            is not None
+        ):
+            return "self_model_version_committed"
+    elif kind == "sleep_reflection":
         row = connection.execute(
             "SELECT status,reflection_event_id FROM sleep_runs WHERE subject_id=? AND sleep_id=?",
             (subject_id, parent_id),
@@ -163,6 +270,8 @@ def cancel_terminal_waits(
         "AND status='waiting'",
         (subject_id, purpose),
     ).fetchall()
+    if rows and reason == "self_model_version_committed":
+        validate_self_model_parent(connection, subject_id, purpose)
     cancelled = 0
     for row in rows:
         if task_ids is not None and row["task_id"] not in task_ids:
@@ -188,16 +297,38 @@ def cancel_terminal_waits(
     return cancelled
 
 
+def validate_self_model_parent(
+    connection: sqlite3.Connection, subject_id: str, purpose: str
+) -> None:
+    from noyra.cognition.self_model import OperationalSelfModel
+
+    version = self_model_wait_version(purpose)
+    row = connection.execute(
+        "SELECT * FROM self_models WHERE subject_id=? AND version=?", (subject_id, version)
+    ).fetchone()
+    if row is None:
+        raise IntegrityError("self-model parent missing")
+    OperationalSelfModel._from_row(row)
+    OperationalSelfModel._verify_sources(connection, row)
+    if row["idempotency_key"] != f"self-model:{version}:{row['source_state_hash']}":
+        raise IntegrityError("self-model parent key mismatch")
+
+
 # Indexed parent primary-key lookups. Missing parents are not terminal evidence.
 WAIT_JOINS = """
  LEFT JOIN sleep_runs s ON substr(w.purpose,1,17)='sleep_reflection:'
    AND s.sleep_id=substr(w.purpose,18) AND s.subject_id=w.subject_id
  LEFT JOIN observations o ON substr(w.purpose,1,16)='world_cognition:'
    AND o.observation_id=substr(w.purpose,17) AND o.subject_id=w.subject_id
+ LEFT JOIN self_models m ON m.subject_id=w.subject_id
+   AND m.version=CAST(substr(w.purpose,12,length(w.purpose)-28) AS INTEGER)
+   AND m.version BETWEEN 1 AND 999999999
+   AND w.purpose='self_model:'||m.version||':'||substr(w.purpose,-16)
+   AND substr(w.purpose,-16) NOT GLOB '*[^0-9a-f]*'
 """
 TERMINAL_WAIT = """(
  s.status IN ('complete','failed') OR s.reflection_event_id IS NOT NULL
- OR o.status IN ('analyzed','rejected')
+ OR o.status IN ('analyzed','rejected') OR m.version IS NOT NULL
 )"""
 MISSING_WAIT_PARENT = """(
  (substr(w.purpose,1,17)='sleep_reflection:' AND s.sleep_id IS NULL)

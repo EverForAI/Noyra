@@ -344,12 +344,44 @@ class GoalStore:
         autonomous: bool = False,
         active_first: bool = False,
         goal_id: str | None = None,
+        review_round: int | None = None,
     ) -> list[GoalRecord]:
         """Keep only the winning records; still verify every matching state hash."""
         if not statuses or limit <= 0:
             return []
         markers = ",".join("?" for _ in statuses)
-        with self.database.connection() as connection:
+        snapshot = (
+            self.database.connection if review_round is None else self.database.read_transaction
+        )
+        with snapshot() as connection:
+            rotation: dict[str, int] = {}
+            if review_round is not None:
+                if not autonomous or not active_first or goal_id is not None or review_round < 0:
+                    raise ValueError("rotation requires autonomous active-first review")
+                # Rotate two slots by immutable creation order, not mutable score.
+                # Use the same snapshot for the count, window and integrity scan.
+                where = (
+                    f"FROM goals WHERE subject_id=? AND status IN ({markers}) "
+                    "AND origin!='human_proposal'"
+                )
+                args = (subject_id, *statuses)
+                total, active = connection.execute(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE status='active') " + where, args
+                ).fetchone()
+                slots = min(2, max(0, limit - active))
+                if total > limit and slots:
+                    count = total - active
+                    offset = (review_round * slots) % count
+                    for start in (offset, 0):
+                        window = connection.execute(
+                            "SELECT goal_id " + where + " AND status!='active' "
+                            "ORDER BY created_at,goal_id LIMIT ? OFFSET ?",
+                            (*args, slots - len(rotation), start),
+                        )
+                        for item in window:
+                            rotation[item[0]] = len(rotation)
+                        if len(rotation) == slots:
+                            break
             rows = connection.execute(
                 f"SELECT * FROM goals WHERE subject_id=? AND status IN ({markers})",
                 (subject_id, *statuses),
@@ -357,7 +389,9 @@ class GoalStore:
             # Verify even filtered and losing rows. The final tie-breaker is
             # the unique goal ID so heap comparisons never reach SQLite rows.
             winners: list[
-                tuple[tuple[bool, float, str, str], Any, tuple[float, float, float, float, int]]
+                tuple[
+                    tuple[bool, int, float, str, str], Any, tuple[float, float, float, float, int]
+                ]
             ] = []
             for row in rows:
                 values = self._verified_values(row)
@@ -367,6 +401,7 @@ class GoalStore:
                     continue
                 key = (
                     active_first and row["status"] == "active",
+                    2 - rotation.get(row["goal_id"], 2),
                     goal_selection_score(*values[:4]),
                     row["updated_at"],
                     row["goal_id"],

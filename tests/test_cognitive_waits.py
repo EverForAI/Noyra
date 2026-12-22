@@ -17,7 +17,13 @@ from unittest.mock import patch
 import pytest
 from pydantic import BaseModel
 
-from noyra.cognitive_wait_maintenance import inspect_waits, preview_connection, repair_waits
+from noyra.cognition.consciousness import ConsciousnessFrameStore
+from noyra.cognitive_wait_maintenance import (
+    diagnose_waits,
+    inspect_waits,
+    preview_connection,
+    repair_waits,
+)
 from noyra.core import SubjectKernel
 from noyra.core.cognitive_waits import (
     cancel_terminal_waits,
@@ -647,3 +653,51 @@ def test_long_valid_history_does_not_block_business_completion(env: Environment)
     env.store.mark(observation, "rejected", subject_id=env.subject)
     assert env.rows("waiting_cognitive_tasks")[0][4] == "cancelled"
     env.check_wait_integrity()
+
+
+def test_wait_diagnostics_keep_unknown_separate_and_never_grant_repair(env: Environment) -> None:
+    env.gateway._record_unavailable(
+        "deep", "expression_plan:0", "model_outcome_unknown_quarantined"
+    )
+    frames = ConsciousnessFrameStore(env.db, env.subject)
+    assert frames._current_tensions() == ("model_outcome_unknown_quarantined:deep",)
+    env.wait("expression_plan:1", "deep")
+    env.legacy_wait()
+    assert set(frames._current_tensions()) == {
+        "resource_pool_unavailable:deep",
+        "model_outcome_unknown_quarantined:deep",
+    }
+    before = env.rows("waiting_cognitive_tasks")
+    counts: dict[str, int] = {}
+    cursor = ""
+    with preview_connection(env.path) as connection:
+        for _ in range(3):
+            report = diagnose_waits(
+                connection, env.path, env.subject, limit=1, after_task_id=cursor
+            )
+            assert report["scanned"] == 1
+            assert "plan_hash" not in report and "candidates" not in report
+            assert "expression_plan" not in json.dumps(report)
+            assert any(row["status"] == "active" for row in report["world_sources_subject_totals"])
+            counts.update(report["wait_categories"])
+            cursor = report["next_cursor"]
+    assert cursor is None
+    assert counts == {"terminal_parent": 1, "unknown_outcome": 1, "needs_review": 1}
+    assert env.preview()["eligible"] == 1
+    assert env.rows("waiting_cognitive_tasks") == before
+    assert not env.rows("model_calls")
+
+
+def test_progress_hints_are_scoped_and_do_not_authorize_cancellation(env: Environment) -> None:
+    from noyra.core.events import EventStore
+
+    EventStore(env.db).append(
+        env.subject, "expression_round_terminal", "subject", {"status": "wait"}
+    )
+    for purpose in ("expression_plan:0", "expression_plan:00", "expression_plan:1"):
+        env.wait(purpose)
+    with preview_connection(env.path) as connection:
+        report = diagnose_waits(connection, env.path, env.subject)
+    assert report["wait_categories"] == {"older_expression_round": 1, "needs_review": 2}
+    assert env.preview()["eligible"] == 0
+    assert not env.rows("model_calls")

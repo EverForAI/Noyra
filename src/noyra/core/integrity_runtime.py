@@ -65,6 +65,7 @@ class IntegrityRuntimeController:
         startup_deadline_seconds: float = 10,
         periodic_deadline_seconds: float = 30,
         sqlite_quick_check_deadline_seconds: float = 180,
+        consciousness_retry_seconds: float = 60,
         limits: IntegrityAuditLimits | None = None,
         registry: IntegrityRegistry | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -85,6 +86,9 @@ class IntegrityRuntimeController:
             <= 0
         ):
             raise ValueError("integrity scheduler intervals must be positive")
+        if not 0.1 <= consciousness_retry_seconds <= 180:
+            raise ValueError("invalid consciousness retry deadline")
+        self.consciousness_retry_seconds = consciousness_retry_seconds
         if report_retention < 1:
             raise ValueError("integrity report retention must be positive")
         self.kernel = kernel
@@ -249,6 +253,15 @@ class IntegrityRuntimeController:
             )
             next_cursor = resume_cursor if recovery else (cursor + 1) % len(checks)
             deadline_seconds = self.periodic_deadline_seconds
+            if selected.check_id == "cognition.consciousness" and not rechecking:
+                # Only a previously timed-out full scan gets additional time.
+                # Keep normal ticks, startup and unrelated failures on their budgets.
+                prior = self._active_entries().get(selected.check_id, {}).get("result", {})
+                if prior.get("status") == "incomplete" and prior.get("reason_code") in (
+                    "timeout",
+                    "hard_timeout",
+                ):
+                    deadline_seconds = max(deadline_seconds, self.consciousness_retry_seconds)
             if selected.check_id == "core.sqlite_quick_check":
                 # quick_check scans the whole SQLite database. Keep the check
                 # terminable, but allow a bounded extra window for

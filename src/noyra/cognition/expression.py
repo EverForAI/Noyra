@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from noyra.capability.errors import CapabilityDeniedError
 from noyra.core.admission import assert_current_lease
+from noyra.core.cognitive_waits import cancel_terminal_waits
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.events import EventStore
@@ -219,15 +220,30 @@ class AutonomousExpression:
             raise ValueError("expression recipient is unavailable")
 
     def _terminal(self, planner_id: str, status: str, action_id: str | None = None) -> None:
-        self.events.append(
-            self.subject_id,
-            "expression_round_terminal",
-            "subject",
-            {"planner_call_id": planner_id, "status": status, "action_id": action_id},
-            privacy_level="private",
-            event_id="evt_expression_done_" + content_hash(planner_id),
-            occurred_at=self.clock(),
-        )
+        now = self.clock()
+        with self.database.transaction() as connection:
+            self.events._append_connection(
+                connection,
+                self.subject_id,
+                "expression_round_terminal",
+                "subject",
+                {"planner_call_id": planner_id, "status": status, "action_id": action_id},
+                privacy_level="private",
+                causal_parent_ids=(),
+                event_id="evt_expression_done_" + content_hash(planner_id),
+                occurred_at=now,
+            )
+            if status == "model_failed":
+                call = connection.execute(
+                    "SELECT purpose FROM model_calls WHERE subject_id=? AND call_id=?",
+                    (self.subject_id, planner_id),
+                ).fetchone()
+                if call and call[0].startswith("expression_plan:"):
+                    cancel_terminal_waits(connection, self.subject_id, call[0], now=now)
+            elif status == "review_failed" and action_id:
+                cancel_terminal_waits(
+                    connection, self.subject_id, "expression_review:" + action_id, now=now
+                )
 
     async def run_due(self) -> str | None:
         if not self.settings.autonomous_expression_enabled:

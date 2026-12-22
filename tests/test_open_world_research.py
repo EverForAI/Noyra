@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -15,7 +16,13 @@ import httpx
 
 from noyra.capability import CapabilityGrant, CapabilityStore, ToolRunner
 from noyra.capability.errors import CapabilityDeniedError
-from noyra.cognition import AutonomousResearch, CognitionSettings, MetacognitiveControl
+from noyra.cognition import (
+    AutonomousResearch,
+    CognitionSettings,
+    GoalGovernance,
+    MetacognitiveControl,
+)
+from noyra.cognitive_wait_maintenance import exploration_summary
 from noyra.core import Database, EventStore, RuntimeLogExporter, SubjectKernel
 from noyra.core.actions import ActionLedger
 from noyra.core.errors import IntegrityError
@@ -23,6 +30,7 @@ from noyra.core.types import content_hash
 from noyra.mind import GoalCandidate, GoalStore
 from noyra.model import (
     BudgetLimits,
+    FakeProvider,
     ModelGateway,
     ModelLedger,
     ModelPricing,
@@ -354,6 +362,147 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         assert row is not None
         value: list[dict[str, Any]] = json.loads(row[0])
         return value
+
+    async def test_goal_paused_during_planning_prevents_external_work(self) -> None:
+        self.grant()
+        research, provider = self.researcher()
+        original = provider.complete
+
+        async def pause(request: CompletionRequest) -> ProviderResponse:
+            response: ProviderResponse = await original(request)
+            GoalStore(self.db).revise(
+                self.goal.goal_id,
+                status="paused",
+                priority=self.goal.priority,
+                commitment=self.goal.commitment,
+                progress=self.goal.progress,
+                emotional_pressure=self.goal.emotional_pressure,
+                reason="pause during planning",
+                causal_source_ids=(self.event.event_id,),
+                expected_revision=self.goal.current_revision,
+            )
+            return response
+
+        with patch.object(provider, "complete", side_effect=pause):
+            self.assertEqual(await research.run_due(), "research_rejected")
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.search_requests, [])
+        self.assertEqual(len(provider.requests), 1)
+        self.assertIsNone(research.latest())
+
+    async def test_isolated_governance_to_research_with_late_settlement(self) -> None:
+        self.grant()
+
+        def unknown() -> ProviderCallError:
+            return ProviderCallError(
+                "provider_outcome_unknown", retryable=False, outcome_unknown=True
+            )
+
+        blocked, _ = self.researcher(provider=FakeProvider([unknown(), unknown()]))
+        governance = GoalGovernance(self.db, self.subject, blocked.gateway, blocked.settings)
+        self.assertEqual(await governance.run_due(), "goal_governance_model_failed")
+        self.assertEqual(await blocked.run_due(), "research_model_failed")
+        ledger = ModelLedger(self.db)
+        held = ledger.unknown_calls(self.subject)
+        self.assertEqual(len(held), 2)
+        before = {call.call_id: ledger.attempts(call.call_id) for call in held}
+        await asyncio.sleep(0.01)
+        evidence = EventStore(self.db).append(
+            self.subject, "world_evidence", "world", {"topic": "tides"}
+        )
+        store = GoalStore(self.db)
+        fresh = store.create_candidate(
+            self.subject,
+            GoalCandidate(
+                title="Study ocean tides",
+                description="Compare gauge measurements",
+                origin="self",
+                priority=0.7,
+                commitment=0.6,
+                motive_emotion="curiosity",
+            ),
+            causal_source_ids=(evidence.event_id,),
+            reason="new evidence",
+        )
+        proposal = {
+            "summary": "Review the new evidence",
+            "focus_goal_id": fresh.goal_id,
+            "intention_title": "Explore tides",
+            "intention_description": "Compare data",
+            "decisions": [
+                {
+                    "goal_id": g.goal_id,
+                    "priority": g.priority,
+                    "commitment": g.commitment,
+                    "disposition": decision,
+                    "reason": "evidence",
+                    "evidence_event_ids": [evidence.event_id],
+                }
+                for g, decision in [(self.goal, "maintain"), (fresh, "activate")]
+            ],
+        }
+        active_before = store.get(self.goal.goal_id)
+        decision_provider = FakeProvider(
+            [ProviderResponse(json.dumps(proposal), ModelUsage(20, 10))]
+        )
+        decision, _ = self.researcher(provider=decision_provider)
+        worker = GoalGovernance(self.db, self.subject, decision.gateway, decision.settings)
+        self.assertEqual(await worker.run_due(), "goal_governance_committed")
+        self.assertEqual(store.get(self.goal.goal_id), active_before)
+        self.assertEqual(store.get(fresh.goal_id).status, "active")
+
+        def choose(payload: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "sources": [
+                    {
+                        "source_id": r["source_id"],
+                        "disposition": "follow",
+                        "reason": "ongoing evidence",
+                    }
+                    for r in payload["readings"]
+                ],
+                "follow_links": [],
+            }
+
+        research, provider = self.researcher(choose=choose)
+        provider.plan.update(
+            goal_id=fresh.goal_id,
+            evidence_event_ids=[evidence.event_id],
+            query="independent tidal measurements",
+        )
+        with (
+            patch.object(research, "_commit", side_effect=RuntimeError("interrupt")),
+            self.assertRaises(RuntimeError),
+        ):
+            await research.run_due()
+        requests = (len(provider.requests), len(self.requests), len(self.search_requests))
+        reopened, _ = self.researcher(provider=provider)
+        self.assertEqual(await reopened.run_due(), "research_accepted")
+        self.assertEqual(
+            (len(provider.requests), len(self.requests), len(self.search_requests)), requests
+        )
+        self.assertEqual(requests[1:], (1, 1))
+        self.assertEqual(len(self.sources.active(self.subject)), 1)
+        self.assertEqual(reopened.verify_integrity(), 1)
+        self.assertEqual(worker.verify_integrity(), 1)
+        WorldIntegrity(self.db).verify(self.subject)
+        for call in held:
+            self.assertEqual(ledger.get_call(call.call_id).status, "unknown")
+            self.assertEqual(ledger.attempts(call.call_id), before[call.call_id])
+        old = next(item for item in held if item.purpose == "goal_governance:0")
+        ledger.reconcile_unknown(
+            old.call_id,
+            outcome="succeeded",
+            actor="operator",
+            reason="synthetic late response",
+            response={
+                "content": json.dumps(proposal),
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            },
+        )
+        self.assertIsNone(await worker.run_due())
+        self.assertEqual(worker.verify_integrity(), 1)
+        self.assertEqual(len(decision_provider.requests), 1)
 
     async def test_search_without_active_sources_reads_across_domains_and_follows_by_choice(
         self,
@@ -877,6 +1026,14 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await research.run_due(), "research_accepted")
         self.assertEqual(self.sources.active(self.subject), [])
         self.assertEqual(self.rounds()[-1]["attention"][0]["disposition"], "abandon")
+        with self.db.connection() as c:
+            summary = exploration_summary(c, self.subject)
+        self.assertIn(
+            {"disposition": "abandon", "poll": "last_success", "total": 1},
+            summary["candidate_lifecycle"],
+        )
+        self.assertEqual(summary["independent_planner_unknown_calls"], 0)
+        self.assertNotIn("https://", json.dumps(summary))
 
     async def test_operator_revision_during_attention_cannot_be_overridden(self) -> None:
         self.grant()

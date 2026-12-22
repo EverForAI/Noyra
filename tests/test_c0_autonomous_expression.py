@@ -10,12 +10,14 @@ from unittest.mock import patch
 
 from noyra.cognition import CognitionSettings
 from noyra.cognition.expression import AutonomousExpression
+from noyra.cognitive_wait_maintenance import inspect_waits, preview_connection
 from noyra.core import SubjectKernel
 from noyra.core.actions import ActionLedger
 from noyra.core.types import content_hash
 from noyra.interaction.public_archive import PublicArchive
 from noyra.model import (
     BudgetLimits,
+    CognitiveResourceStore,
     FakeProvider,
     ModelGateway,
     ModelLedger,
@@ -23,6 +25,7 @@ from noyra.model import (
     ModelUsage,
     ProviderResponse,
     RetryPolicy,
+    RoutedModelGateway,
 )
 from noyra.model.types import CompletionRequest
 
@@ -143,6 +146,31 @@ class AutonomousExpressionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(PublicArchive(self.db).admin(self.subject)), 1)
         self.assertEqual(len(self.provider.requests), 2)
 
+    async def test_failed_review_wait_closes_only_after_terminal_receipt(self) -> None:
+        self.worker.settings = self.settings.model_copy(
+            update={"max_expression_model_calls_per_day": 1}
+        )
+        await self.worker.run_due()
+        with self.db.connection() as c:
+            action_id = str(c.execute("SELECT action_id FROM actions").fetchone()[0])
+        purpose = "expression_review:" + action_id
+        ledger = ModelLedger(self.db)
+        call, _ = ledger.prepare_call(
+            self.subject, self.provider.name, "fixture", purpose, content_hash("review"), purpose
+        )
+        ledger.finish_call(call.call_id, "failed", error_code="failed")
+        routed = RoutedModelGateway(
+            self.db, self.subject, CognitiveResourceStore(self.db, self.root / "secrets")
+        )
+        routed._record_unavailable("deep", purpose, "all_pool_resources_unavailable")
+        with preview_connection(self.db.path) as c:
+            self.assertEqual(inspect_waits(c, self.db.path, self.subject)["eligible"], 0)
+        self.assertEqual(await self.worker.run_due(), "expression_review_failed")
+        with self.db.connection() as c:
+            row = c.execute("SELECT status,reason_code FROM waiting_cognitive_tasks").fetchone()
+            self.assertEqual(tuple(row), ("cancelled", "parent_expression_review_failed"))
+        self.assertEqual(len(self.provider.requests), 1)
+
     async def test_unknown_review_is_not_resent_on_next_day(self) -> None:
         self.worker.settings = self.settings.model_copy(
             update={"max_expression_model_calls_per_day": 1}
@@ -233,7 +261,20 @@ class AutonomousExpressionTestCase(unittest.IsolatedAsyncioTestCase):
             retry_policy=RetryPolicy(max_attempts=1),
         )
         self.assertEqual(await self.worker.run_due(), "expression_model_wait")
+        routed = RoutedModelGateway(
+            self.db, self.subject, CognitiveResourceStore(self.db, self.root / "secrets")
+        )
+        routed._record_unavailable("economy", "expression_plan:0", "all_pool_resources_unavailable")
+        with preview_connection(self.db.path) as connection:
+            self.assertEqual(inspect_waits(connection, self.db.path, self.subject)["eligible"], 0)
         self.assertEqual(await self.worker.run_due(), "expression_failed")
+        routed._record_unavailable("economy", "expression_plan:0", "all_pool_resources_unavailable")
+        with self.db.connection() as connection:
+            row = connection.execute(
+                "SELECT status,reason_code FROM waiting_cognitive_tasks "
+                "WHERE purpose='expression_plan:0'"
+            ).fetchone()
+            self.assertEqual(tuple(row), ("cancelled", "parent_expression_model_failed"))
         self.assertIsNone(await self.worker.run_due())
         self.assertEqual(len(provider.requests), 1)
         self.worker.gateway = self.gateway

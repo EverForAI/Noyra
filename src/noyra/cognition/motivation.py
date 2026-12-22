@@ -388,39 +388,37 @@ class MotivationDevelopment:
                             f"mission revision hash mismatch: {mission_record.mission_id}"
                         )
             for row in reviews:
-                self._review_from_row(row)
-                call = connection.execute(
-                    "SELECT subject_id, status, response_json, response_hash FROM model_calls "
-                    "WHERE call_id = ?",
-                    (row["model_call_id"],),
-                ).fetchone()
-                if (
-                    call is None
-                    or call["subject_id"] != self.subject_id
-                    or call["status"] != "succeeded"
-                ):
-                    raise IntegrityError(f"motivation review call mismatch: {row['review_id']}")
-                review_id = row["review_id"]
-                with durable_boundary("motivation review model response", review_id):
-                    response = durable_json(
-                        decompress_text(call["response_json"]) or "null",
-                        "motivation review model response",
-                        review_id,
-                    )
-                    if content_hash(response) != call["response_hash"]:
-                        raise IntegrityError(f"motivation response mismatch: {review_id}")
-                    content = response.get("content") if isinstance(response, dict) else None
-                    if not isinstance(content, str) or durable_json(
-                        content, "motivation review proposal", review_id
-                    ) != durable_json(
-                        row["proposal_json"], "motivation review proposal", review_id
-                    ):
-                        raise IntegrityError(f"motivation proposal mismatch: {review_id}")
+                self.verify_review_call(connection, self.subject_id, row)
             return {
                 "value_profiles": len(values),
                 "mission_candidates": len(missions),
                 "motivation_reviews": len(reviews),
             }
+
+    @classmethod
+    def verify_review_call(cls, connection: Any, subject_id: str, row: Any) -> None:
+        cls._review_from_row(row)
+        call = connection.execute(
+            "SELECT subject_id, status, response_json, response_hash FROM model_calls "
+            "WHERE call_id = ?",
+            (row["model_call_id"],),
+        ).fetchone()
+        if call is None or call["subject_id"] != subject_id or call["status"] != "succeeded":
+            raise IntegrityError(f"motivation review call mismatch: {row['review_id']}")
+        review_id = row["review_id"]
+        with durable_boundary("motivation review model response", review_id):
+            response = durable_json(
+                decompress_text(call["response_json"]) or "null",
+                "motivation review model response",
+                review_id,
+            )
+            if content_hash(response) != call["response_hash"]:
+                raise IntegrityError(f"motivation response mismatch: {review_id}")
+            content = response.get("content") if isinstance(response, dict) else None
+            if not isinstance(content, str) or durable_json(
+                content, "motivation review proposal", review_id
+            ) != durable_json(row["proposal_json"], "motivation review proposal", review_id):
+                raise IntegrityError(f"motivation proposal mismatch: {review_id}")
 
     def _context(self) -> _MotivationContext | None:
         with self.database.read_transaction() as connection:
