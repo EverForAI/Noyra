@@ -12,7 +12,7 @@ from collections.abc import Collection
 from typing import Any
 
 from .errors import IntegrityError
-from .types import content_hash, new_id
+from .types import canonical_json, content_hash, new_id
 
 WAIT_FIELDS = (
     "task_id",
@@ -33,12 +33,62 @@ def self_model_wait_version(purpose: str) -> int | None:
     return int(match[1]) if match else None
 
 
+def _failed_expression_receipt(
+    connection: sqlite3.Connection, subject_id: str, purpose: str
+) -> str | None:
+    # Never infer completion from a later round number. Match one failed call
+    # to its deterministic terminal receipt, and refuse ambiguous histories.
+    action_id = None
+    if re.fullmatch(r"expression_plan:(?:0|[1-9][0-9]{0,8})", purpose):
+        expected = "model_failed"
+    elif purpose.startswith("expression_review:"):
+        action_id = purpose.partition(":")[2]
+        action = connection.execute(
+            "SELECT idempotency_key FROM actions WHERE subject_id=? AND action_id=? "
+            "AND tool='autonomous_expression' AND status='cancelled'",
+            (subject_id, action_id),
+        ).fetchone()
+        if not action or not action[0].startswith("expression:"):
+            return None
+        planner = action[0].removeprefix("expression:")
+        if not connection.execute(
+            "SELECT 1 FROM model_calls WHERE subject_id=? AND call_id=? "
+            "AND status='succeeded' AND purpose GLOB 'expression_plan:*'",
+            (subject_id, planner),
+        ).fetchone():
+            return None
+        expected = "review_failed"
+    else:
+        return None
+    calls = connection.execute(
+        "SELECT call_id,status FROM model_calls WHERE subject_id=? AND purpose=? LIMIT 2",
+        (subject_id, purpose),
+    ).fetchall()
+    if len(calls) != 1 or calls[0][1] != "failed":
+        return None
+    if action_id is None:
+        planner = calls[0][0]
+    event = connection.execute(
+        "SELECT payload_hash,payload_json,payload_archive_key FROM events WHERE subject_id=? "
+        "AND event_id=? AND event_type='expression_round_terminal' AND source='subject'",
+        (subject_id, "evt_expression_done_" + content_hash(planner)),
+    ).fetchone()
+    if not event or event[2] is not None:
+        return None
+    payload = {"planner_call_id": planner, "status": expected, "action_id": action_id}
+    if event[0] != content_hash(payload) or event[1] != canonical_json(payload):
+        return None
+    return "parent_expression_" + expected
+
+
 def terminal_wait_reason(
     connection: sqlite3.Connection, subject_id: str, purpose: str
 ) -> str | None:
     kind, separator, parent_id = purpose.partition(":")
     if not separator or not parent_id:
         return None
+    if kind in {"expression_plan", "expression_review"}:
+        return _failed_expression_receipt(connection, subject_id, purpose)
     if kind == "self_model":
         # Context hashes can change while waiting. A committed version is unique
         # per subject, so none of its earlier contexts can still be committed.

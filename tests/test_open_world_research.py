@@ -16,6 +16,7 @@ import httpx
 from noyra.capability import CapabilityGrant, CapabilityStore, ToolRunner
 from noyra.capability.errors import CapabilityDeniedError
 from noyra.cognition import AutonomousResearch, CognitionSettings, MetacognitiveControl
+from noyra.cognitive_wait_maintenance import exploration_summary
 from noyra.core import Database, EventStore, RuntimeLogExporter, SubjectKernel
 from noyra.core.actions import ActionLedger
 from noyra.core.errors import IntegrityError
@@ -877,6 +878,14 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await research.run_due(), "research_accepted")
         self.assertEqual(self.sources.active(self.subject), [])
         self.assertEqual(self.rounds()[-1]["attention"][0]["disposition"], "abandon")
+        with self.db.connection() as c:
+            summary = exploration_summary(c, self.subject)
+        self.assertIn(
+            {"disposition": "abandon", "poll": "last_success", "total": 1},
+            summary["candidate_lifecycle"],
+        )
+        self.assertEqual(summary["independent_planner_unknown_calls"], 0)
+        self.assertNotIn("https://", json.dumps(summary))
 
     async def test_operator_revision_during_attention_cannot_be_overridden(self) -> None:
         self.grant()

@@ -245,6 +245,32 @@ def _wait_hint(connection: sqlite3.Connection, subject: str, purpose: str) -> st
     return "needs_review"
 
 
+def exploration_summary(connection: sqlite3.Connection, subject_id: str) -> dict[str, Any]:
+    """Separate scheduled sources, trial evidence and independent planner holds."""
+    candidates = connection.execute(
+        "SELECT CASE WHEN r.reason GLOB 'autonomous reading hold;*' THEN 'hold' "
+        "WHEN r.reason GLOB 'autonomous reading abandon;*' THEN 'abandon' "
+        "WHEN r.reason GLOB 'autonomous * discovery; not yet read' THEN 'discovery' "
+        "ELSE 'other' END AS disposition, "
+        "CASE WHEN p.source_id IS NULL THEN 'no_poll_record' "
+        "WHEN p.outcome='failed' THEN 'last_failed' ELSE 'last_success' END AS poll, "
+        "COUNT(*) AS total FROM world_sources w LEFT JOIN world_source_revisions r "
+        "ON r.source_id=w.source_id AND r.revision_number=w.current_revision "
+        "LEFT JOIN world_poll_state p ON p.source_id=w.source_id AND p.subject_id=w.subject_id "
+        "WHERE w.subject_id=? AND w.status='candidate' GROUP BY 1,2 ORDER BY 1,2",
+        (subject_id,),
+    ).fetchall()
+    unknown = connection.execute(
+        "SELECT COUNT(*) FROM model_calls WHERE subject_id=? AND status='unknown' "
+        "AND purpose GLOB 'research_plan:*' AND purpose NOT GLOB 'research_plan:*:*'",
+        (subject_id,),
+    ).fetchone()[0]
+    return {
+        "candidate_lifecycle": [dict(row) for row in candidates],
+        "independent_planner_unknown_calls": unknown,
+    }
+
+
 def diagnose_waits(
     connection: sqlite3.Connection,
     path: Path,
@@ -293,6 +319,7 @@ def diagnose_waits(
         "wait_categories": dict(categories),
         "unknown_including_terminal": quarantined,
         "world_sources_subject_totals": [dict(row) for row in sources],
+        "exploration_subject_totals": exploration_summary(connection, subject_id),
     }
 
 
