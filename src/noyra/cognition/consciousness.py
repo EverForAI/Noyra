@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
+from noyra.core.cognitive_waits import TERMINAL_WAIT, WAIT_JOINS
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.types import (
@@ -311,8 +312,9 @@ class ConsciousnessFrameStore:
     def _current_tensions(self) -> tuple[str, ...]:
         with self.database.connection() as connection:
             waiting = connection.execute(
-                "SELECT DISTINCT pool FROM waiting_cognitive_tasks "
-                "WHERE subject_id = ? AND status = 'waiting' ORDER BY pool",
+                f"SELECT DISTINCT w.pool FROM waiting_cognitive_tasks w {WAIT_JOINS} "
+                "WHERE w.subject_id = ? AND w.status = 'waiting' "
+                f"AND NOT COALESCE({TERMINAL_WAIT},0) ORDER BY w.pool",
                 (self.subject_id,),
             ).fetchall()
             failed = connection.execute(

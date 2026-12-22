@@ -19,6 +19,7 @@ from typing import Any
 from noyra.core.cognitive_waits import (
     cancel_terminal_waits,
     terminal_wait_reason,
+    validate_self_model_parent,
     validate_wait,
 )
 from noyra.core.database import Database
@@ -62,7 +63,9 @@ def preview_connection(path: Path) -> Iterator[sqlite3.Connection]:
 def _validate_parent(connection: sqlite3.Connection, subject_id: str, purpose: str) -> None:
     """Check terminal status evidence, rather than trusting a bare status edit."""
     kind, _, parent_id = purpose.partition(":")
-    if kind == "sleep_reflection":
+    if kind == "self_model":
+        validate_self_model_parent(connection, subject_id, purpose)
+    elif kind == "sleep_reflection":
         from noyra.sleep.engine import SLEEP_TRANSITIONS
         from noyra.sleep.integrity import SleepIntegrity
 

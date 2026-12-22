@@ -6,6 +6,7 @@ wait is retained evidence, not a successful model call or released reservation.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Collection
 from typing import Any
@@ -27,13 +28,31 @@ WAIT_FIELDS = (
 )
 
 
+def self_model_wait_version(purpose: str) -> int | None:
+    match = re.fullmatch(r"self_model:([1-9][0-9]{0,8}):[0-9a-f]{16}", purpose)
+    return int(match[1]) if match else None
+
+
 def terminal_wait_reason(
     connection: sqlite3.Connection, subject_id: str, purpose: str
 ) -> str | None:
     kind, separator, parent_id = purpose.partition(":")
     if not separator or not parent_id:
         return None
-    if kind == "sleep_reflection":
+    if kind == "self_model":
+        # Context hashes can change while waiting. A committed version is unique
+        # per subject, so none of its earlier contexts can still be committed.
+        version = self_model_wait_version(purpose)
+        if (
+            version is not None
+            and connection.execute(
+                "SELECT 1 FROM self_models WHERE subject_id=? AND version=?",
+                (subject_id, version),
+            ).fetchone()
+            is not None
+        ):
+            return "self_model_version_committed"
+    elif kind == "sleep_reflection":
         row = connection.execute(
             "SELECT status,reflection_event_id FROM sleep_runs WHERE subject_id=? AND sleep_id=?",
             (subject_id, parent_id),
@@ -163,6 +182,8 @@ def cancel_terminal_waits(
         "AND status='waiting'",
         (subject_id, purpose),
     ).fetchall()
+    if rows and reason == "self_model_version_committed":
+        validate_self_model_parent(connection, subject_id, purpose)
     cancelled = 0
     for row in rows:
         if task_ids is not None and row["task_id"] not in task_ids:
@@ -188,16 +209,38 @@ def cancel_terminal_waits(
     return cancelled
 
 
+def validate_self_model_parent(
+    connection: sqlite3.Connection, subject_id: str, purpose: str
+) -> None:
+    from noyra.cognition.self_model import OperationalSelfModel
+
+    version = self_model_wait_version(purpose)
+    row = connection.execute(
+        "SELECT * FROM self_models WHERE subject_id=? AND version=?", (subject_id, version)
+    ).fetchone()
+    if row is None:
+        raise IntegrityError("self-model parent missing")
+    OperationalSelfModel._from_row(row)
+    OperationalSelfModel._verify_sources(connection, row)
+    if row["idempotency_key"] != f"self-model:{version}:{row['source_state_hash']}":
+        raise IntegrityError("self-model parent key mismatch")
+
+
 # Indexed parent primary-key lookups. Missing parents are not terminal evidence.
 WAIT_JOINS = """
  LEFT JOIN sleep_runs s ON substr(w.purpose,1,17)='sleep_reflection:'
    AND s.sleep_id=substr(w.purpose,18) AND s.subject_id=w.subject_id
  LEFT JOIN observations o ON substr(w.purpose,1,16)='world_cognition:'
    AND o.observation_id=substr(w.purpose,17) AND o.subject_id=w.subject_id
+ LEFT JOIN self_models m ON m.subject_id=w.subject_id
+   AND m.version=CAST(substr(w.purpose,12,length(w.purpose)-28) AS INTEGER)
+   AND m.version BETWEEN 1 AND 999999999
+   AND w.purpose='self_model:'||m.version||':'||substr(w.purpose,-16)
+   AND substr(w.purpose,-16) NOT GLOB '*[^0-9a-f]*'
 """
 TERMINAL_WAIT = """(
  s.status IN ('complete','failed') OR s.reflection_event_id IS NOT NULL
- OR o.status IN ('analyzed','rejected')
+ OR o.status IN ('analyzed','rejected') OR m.version IS NOT NULL
 )"""
 MISSING_WAIT_PARENT = """(
  (substr(w.purpose,1,17)='sleep_reflection:' AND s.sleep_id IS NULL)

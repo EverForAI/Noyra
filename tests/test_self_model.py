@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Self
 
 from noyra.cognition import CognitionSettings, OperationalSelfModel, WorldSourceConfig
+from noyra.cognition.consciousness import ConsciousnessFrameStore
+from noyra.cognitive_wait_maintenance import inspect_waits, preview_connection, repair_waits
 from noyra.core import EventStore, SubjectKernel
+from noyra.core.cognitive_waits import wait_counts
 from noyra.core.database import CURRENT_SCHEMA_VERSION
 from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash
@@ -17,11 +20,13 @@ from noyra.interaction import PublicProjection
 from noyra.mind import BeliefStore, GoalCandidate, GoalStore, MemoryStore, RelationshipStore
 from noyra.model import (
     BudgetLimits,
+    CognitiveResourceStore,
     FakeProvider,
     ModelGateway,
     ModelLedger,
     ModelUsage,
     ProviderResponse,
+    RoutedModelGateway,
 )
 from noyra.sleep import PersonalityCandidateInput, SleepEngine, SleepReflectionPlan
 
@@ -187,6 +192,56 @@ class SelfModelTestCase(unittest.IsolatedAsyncioTestCase):
             "source_goal_ids": [ids["goal_id"]],
             "source_relationship_ids": [ids["relationship_id"]],
         }
+
+    async def test_committed_version_retires_old_contexts_without_replaying_calls(
+        self: Self,
+    ) -> None:
+        ids = self.establish_state()
+        gateway, _ = self.gateway([self.proposal(ids)])
+        db = self.kernel.database
+        routed = RoutedModelGateway(
+            db, self.subject_id, CognitiveResourceStore(db, Path(self.temp_dir.name) / "secrets")
+        )
+        old = "self_model:1:0123456789abcdef"
+        for purpose in (
+            old,
+            "self_model:01:0123456789abcdef",
+            "self_model:2:0123456789abcdef",
+            "self_model:1:invalid",
+        ):
+            routed._record_unavailable("economy", purpose, "all_pool_resources_unavailable")
+        routed._record_unavailable("deep", old, "model_outcome_unknown_quarantined")
+        cognition = OperationalSelfModel(
+            db, self.subject_id, gateway, self.settings(), clock=lambda: self.clock_value
+        )
+        frames = ConsciousnessFrameStore(db, self.subject_id)
+        self.assertIn("resource_pool_unavailable:deep", frames._current_tensions())
+        self.assertEqual(await cognition.run_due(), "self_model_committed")
+        self.assertNotIn("resource_pool_unavailable:deep", frames._current_tensions())
+        self.assertIn("resource_pool_unavailable:economy", frames._current_tensions())
+        with preview_connection(db.path) as connection:
+            plan = inspect_waits(connection, db.path, self.subject_id)
+            self.assertEqual(plan["eligible"], 2)
+            self.assertEqual(
+                wait_counts(connection, self.subject_id, "economy")["pending_wait_count"], 3
+            )
+            calls = connection.execute("SELECT count(*) FROM model_calls").fetchone()[0]
+        result = repair_waits(
+            db.path,
+            self.subject_id,
+            expected_plan=plan["plan_hash"],
+            reason="test version retirement",
+        )
+        self.assertEqual(result["cancelled"], 2)
+        routed._record_unavailable("deep", old, "all_pool_resources_unavailable")
+        with preview_connection(db.path) as connection:
+            self.assertEqual(inspect_waits(connection, db.path, self.subject_id)["eligible"], 0)
+            self.assertEqual(
+                connection.execute("SELECT count(*) FROM model_calls").fetchone()[0], calls
+            )
+            self.assertEqual(
+                wait_counts(connection, self.subject_id, "deep")["cancelled_wait_count"], 1
+            )
 
     async def test_forms_revisioned_self_model_after_sleep(self: Self) -> None:
         ids = self.establish_state()
