@@ -4929,3 +4929,49 @@ def test_consciousness_stream_checks_tail_beyond_materialization_limit(tmp_path:
         assert run().p0 == ("cognition.consciousness:integrity_error",)
     finally:
         kernel.close()
+
+
+@pytest.mark.parametrize(
+    ("reason", "periodic", "retry"),
+    [("hard_timeout", 30, 60), ("timeout", 90, 90), ("cancelled", 30, 30)],
+)
+def test_consciousness_retry_budget_resets_after_verified_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, periodic: int, retry: int
+) -> None:
+    kernel = _active_kernel(tmp_path, "Noyra-frame-budget")
+    deadlines: list[float] = []
+
+    def check(_context: Any) -> IntegrityCheckOutcome:
+        if len(deadlines) == 1:
+            return IntegrityCheckOutcome("incomplete", "p1", reason)
+        return IntegrityCheckOutcome()
+
+    registry = IntegrityRegistry(
+        (
+            IntegrityCheckSpec(
+                "cognition.consciousness",
+                1,
+                "cognition",
+                frozenset({"periodic_deep", "manual"}),
+                check,
+            ),
+        )
+    )
+    try:
+        for _ in range(3):
+            controller = _controller(
+                kernel, tmp_path, registry=registry, periodic_deadline_seconds=periodic
+            )
+            run = controller._run_registry
+
+            def capture(*args: Any, runner: Any = run, **kwargs: Any) -> Any:
+                deadlines.append(kwargs["deadline_seconds"])
+                return runner(*args, **kwargs)
+
+            monkeypatch.setattr(controller, "_run_registry", capture)
+            report = controller.run_periodic_if_due(force=True)
+            assert report is not None
+            assert report.status == ("incomplete" if len(deadlines) == 1 else "ok")
+        assert deadlines == [periodic, retry, periodic]
+    finally:
+        kernel.close()

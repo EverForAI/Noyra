@@ -389,3 +389,29 @@ def test_interaction_frame_correction_preserves_old_chain_and_restart(tmp_path: 
             (old.frame_id,),
         ).fetchone()
     assert tuple(historical) == ("acting", old.state_hash)
+
+
+def test_consciousness_decode_cache_is_bounded_and_never_replaces_hash_checks(
+    tmp_path: Path,
+) -> None:
+    database, subject = make_database(tmp_path)
+    store = ConsciousnessFrameStore(database, subject)
+    store.ensure_initial()
+    with database.connection() as connection:
+        row = dict(connection.execute("SELECT * FROM consciousness_frames").fetchone())
+    lists: dict[str, tuple[str, ...]] = {}
+    assert store._from_row(row, lists=lists) == store._from_row(row)
+    assert lists
+    with pytest.raises(IntegrityError, match="hash mismatch"):
+        store._from_row({**row, "reason_code": "changed"}, lists=lists)
+    with pytest.raises(IntegrityError, match="JSON is invalid"):
+        store._from_row({**row, "internal_changes_json": "[NaN]"}, lists=lists)
+    for i in range(70):
+        store._from_row(
+            {**row, "internal_changes_json": " " * i + row["internal_changes_json"]}, lists=lists
+        )
+    assert len(lists) == 64
+    lists.clear()
+    large = " " * 513 + row["internal_changes_json"]
+    store._from_row({**row, "internal_changes_json": large}, lists=lists)
+    assert large not in lists
