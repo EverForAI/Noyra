@@ -132,13 +132,13 @@ class GoalGovernance:
             lock.release()
 
     async def _run_due(self) -> str | None:
-        goals = self._eligible_goals()
+        round_number = self._committed_count()
+        goals = self._eligible_goals(review_round=round_number)
         if not goals:
             return None
         latest = self.latest()
         if not self._is_due(goals, latest):
             return None
-        round_number = self._committed_count()
         purpose = f"goal_governance:{round_number}"
         with self.database.read_transaction() as connection:
             if governance_blocked(
@@ -246,13 +246,14 @@ class GoalGovernance:
                     raise IntegrityError("goal governance causal events are missing")
         return len(rows)
 
-    def _eligible_goals(self) -> list[GoalRecord]:
+    def _eligible_goals(self, *, review_round: int | None = None) -> list[GoalRecord]:
         return self.goals.top_ranked(
             self.subject_id,
             statuses=ELIGIBLE_GOAL_STATUSES,
             limit=12,
             autonomous=True,
             active_first=True,
+            review_round=review_round,
         )
 
     def _is_due(
@@ -581,6 +582,23 @@ class GoalGovernance:
                 if existing["proposal_hash"] != proposal_hash:
                     raise IntegrityError("goal governance key identifies a different proposal")
                 return self._from_row(existing)
+            # The model ran outside the write transaction. Do not commit decisions
+            # against a stale active set, even when the changed goal was not shown.
+            current = {
+                row[0]: row[1]
+                for row in connection.execute(
+                    "SELECT goal_id,current_revision FROM goals WHERE subject_id=? "
+                    "AND status='active' AND origin!='human_proposal'",
+                    (self.subject_id,),
+                )
+            }
+            expected = {
+                g.goal_id: g.current_revision
+                for g in context.goals.values()
+                if g.status == "active"
+            }
+            if current != expected:
+                raise MindStateConflictError("active goals changed during governance")
             event = self.events._append_connection(
                 connection,
                 self.subject_id,

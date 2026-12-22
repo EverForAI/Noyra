@@ -245,6 +245,36 @@ def _wait_hint(connection: sqlite3.Connection, subject: str, purpose: str) -> st
     return "needs_review"
 
 
+def governance_summary(connection: sqlite3.Connection, subject_id: str) -> dict[str, Any]:
+    """Report aggregate review capacity, not goal text or provider responses."""
+    from noyra.cognition.governance import governance_blocked
+
+    runs, latest = connection.execute(
+        "SELECT COUNT(*),MAX(created_at) FROM goal_governance_runs WHERE subject_id=?",
+        (subject_id,),
+    ).fetchone()
+    purpose = f"goal_governance:{runs}"
+    unknown = connection.execute(
+        "SELECT COUNT(*) FROM model_calls WHERE subject_id=? "
+        "AND purpose GLOB 'goal_governance:*' AND status='unknown'",
+        (subject_id,),
+    ).fetchone()[0]
+    rows = connection.execute(
+        "SELECT status,origin,COUNT(*) AS total,COUNT(*) FILTER (WHERE ? IS NULL "
+        "OR julianday(created_at)>julianday(?)) AS created_since_commit "
+        "FROM goals WHERE subject_id=? AND origin!='human_proposal' AND status IN "
+        "('candidate','active','paused','reconsidering') GROUP BY status,origin ORDER BY 1,2",
+        (latest, latest, subject_id),
+    )
+    return {
+        "committed_rounds": runs,
+        "unknown_calls": unknown,
+        "blocked_direct": governance_blocked(connection, subject_id, purpose, routed=False),
+        "blocked_routed": governance_blocked(connection, subject_id, purpose, routed=True),
+        "autonomous_goals": [dict(row) for row in rows],
+    }
+
+
 def exploration_summary(connection: sqlite3.Connection, subject_id: str) -> dict[str, Any]:
     """Separate scheduled sources, trial evidence and independent planner holds."""
     candidates = connection.execute(
@@ -320,6 +350,7 @@ def diagnose_waits(
         "unknown_including_terminal": quarantined,
         "world_sources_subject_totals": [dict(row) for row in sources],
         "exploration_subject_totals": exploration_summary(connection, subject_id),
+        "governance_subject_totals": governance_summary(connection, subject_id),
     }
 
 

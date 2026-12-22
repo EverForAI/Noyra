@@ -5,10 +5,11 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 from unittest.mock import patch
 
 from noyra.cognition import CognitionSettings, GoalGovernance, MetacognitiveControl
+from noyra.cognitive_wait_maintenance import governance_summary
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash
@@ -83,6 +84,71 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self: Self) -> None:
         self.kernel.close()
         self.temp_dir.cleanup()
+
+    def test_rotation_covers_low_ranked_goals_without_displacing_active(self: Self) -> None:
+        store = GoalStore(self.kernel.database)
+        store.activate(
+            self.goal.goal_id, rationale="focus", causal_source_ids=(self.evidence.event_id,)
+        )
+        ids = set()
+        for index in range(17):
+            goal = store.create_candidate(
+                self.subject_id,
+                GoalCandidate(
+                    title=f"question {index}",
+                    description="review coverage",
+                    origin="self",
+                    priority=0.1 + index / 20,
+                    commitment=0.4,
+                    motive_emotion="curiosity",
+                ),
+                causal_source_ids=(self.evidence.event_id,),
+                reason="independent evidence",
+            )
+            ids.add(goal.goal_id)
+        worker = self.governance(FakeProvider([]))
+        seen: set[str] = set()
+        for turn in range(9):
+            goals = worker._eligible_goals(review_round=turn)
+            self.assertEqual(goals, worker._eligible_goals(review_round=turn))
+            self.assertEqual(len({g.goal_id for g in goals}), 12)
+            self.assertEqual(goals[0].goal_id, self.goal.goal_id)
+            self.assertNotIn(self.human_goal.goal_id, {g.goal_id for g in goals})
+            seen.update(g.goal_id for g in goals[1:3])
+        self.assertEqual(seen, ids)
+        self.assertIsNone(worker.latest())
+
+    async def test_concurrent_activation_rejects_stale_governance(self: Self) -> None:
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(700, 250))]
+        )
+        worker = self.governance(provider)
+        commit = worker._commit
+
+        def concurrent(*args: Any) -> None:
+            store = GoalStore(self.kernel.database)
+            new = store.create_candidate(
+                self.subject_id,
+                GoalCandidate(
+                    title="new focus",
+                    description="later evidence",
+                    origin="self",
+                    priority=0.4,
+                    commitment=0.5,
+                    motive_emotion="curiosity",
+                ),
+                causal_source_ids=(self.evidence.event_id,),
+                reason="new",
+            )
+            store.activate(
+                new.goal_id, rationale="concurrent", causal_source_ids=(self.evidence.event_id,)
+            )
+            commit(*args)
+
+        with patch.object(worker, "_commit", side_effect=concurrent):
+            self.assertEqual(await worker.run_due(), "goal_governance_rejected")
+        self.assertIsNone(worker.latest())
+        self.assertEqual(GoalStore(self.kernel.database).get(self.goal.goal_id).status, "candidate")
 
     def test_parser_rejects_blob_durable_json(self: Self) -> None:
         with self.assertRaises(IntegrityError):
@@ -297,6 +363,11 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
                 "SELECT call_id, status FROM model_calls WHERE purpose = 'goal_governance:0'"
             ).fetchone()
         self.assertEqual(call["status"], "unknown")
+        with self.kernel.database.connection() as connection:
+            diagnostic = governance_summary(connection, self.subject_id)
+            self.assertTrue(diagnostic["blocked_direct"] and diagnostic["blocked_routed"])
+            self.assertEqual(diagnostic["unknown_calls"], 1)
+            self.assertNotIn(self.goal.title, json.dumps(diagnostic))
 
         reopened = self.governance(provider)
         with patch.object(reopened, "_context", wraps=reopened._context) as build_context:
