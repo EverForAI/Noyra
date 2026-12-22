@@ -81,12 +81,50 @@ def _failed_expression_receipt(
     return "parent_expression_" + expected
 
 
+def _superseded_motivation(connection: sqlite3.Connection, subject: str, purpose: str) -> bool:
+    from noyra.cognition.motivation import MotivationDevelopment
+
+    match = re.fullmatch(r"motivation_development:(0|[1-9][0-9]{0,8}):[a-f0-9]{16}", purpose)
+    if not match:
+        return False
+    calls = connection.execute(
+        "SELECT status FROM model_calls WHERE subject_id=? AND purpose=? LIMIT 2",
+        (subject, purpose),
+    ).fetchall()
+    if len(calls) != 1 or calls[0][0] != "failed":
+        return False
+    index = match[1]
+    reviews = connection.execute(
+        "SELECT r.*, c.purpose AS call_purpose FROM motivation_reviews r "
+        "LEFT JOIN model_calls c ON c.call_id=r.model_call_id "
+        "WHERE r.subject_id=? AND r.idempotency_key GLOB ? LIMIT 2",
+        (subject, f"motivation-development:{index}:*"),
+    ).fetchall()
+    if len(reviews) != 1:
+        return False
+    row = reviews[0]
+    suffix = f"{index}:{row['source_state_hash'][:16]}"
+    if (
+        row["idempotency_key"] != "motivation-development:" + suffix
+        or row["call_purpose"] != "motivation_development:" + suffix
+    ):
+        return False
+    MotivationDevelopment.verify_review_call(connection, subject, row)
+    return True
+
+
 def terminal_wait_reason(
     connection: sqlite3.Connection, subject_id: str, purpose: str
 ) -> str | None:
     kind, separator, parent_id = purpose.partition(":")
     if not separator or not parent_id:
         return None
+    if kind == "motivation_development":
+        return (
+            "motivation_round_committed"
+            if _superseded_motivation(connection, subject_id, purpose)
+            else None
+        )
     if kind in {"expression_plan", "expression_review"}:
         return _failed_expression_receipt(connection, subject_id, purpose)
     if kind == "self_model":

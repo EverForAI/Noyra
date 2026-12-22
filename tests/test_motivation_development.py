@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from noyra.cognition import CognitionSettings, MotivationDevelopment, WorldSourceConfig
 from noyra.core import EventStore, SubjectKernel
+from noyra.core.cognitive_waits import terminal_wait_reason
 from noyra.core.database import CURRENT_SCHEMA_VERSION
 from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash
@@ -452,6 +453,34 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
                 "source_goal_ids": [],
             },
         }
+
+    async def test_only_exact_failed_motivation_context_can_retire_after_commit(self: Self) -> None:
+        ids = self.establish_state()
+        gateway, _ = self.gateway([self.proposal(ids)])
+        db = self.kernel.database
+        development = MotivationDevelopment(
+            db, self.subject_id, gateway, self.settings(), clock=lambda: self.clock_value
+        )
+        self.assertEqual(await development.run_due(), "motivation_development_committed")
+        old = "motivation_development:0:0123456789abcdef"
+        ledger = ModelLedger(db)
+        call, _ = ledger.prepare_call(
+            self.subject_id, "fixture", "fixture", old, content_hash(old), old
+        )
+        with db.connection() as c:
+            self.assertIsNone(terminal_wait_reason(c, self.subject_id, old))
+        ledger.finish_call(call.call_id, "failed", error_code="failed")
+        with db.connection() as c:
+            self.assertEqual(
+                terminal_wait_reason(c, self.subject_id, old), "motivation_round_committed"
+            )
+            self.assertIsNone(terminal_wait_reason(c, "foreign", old))
+            self.assertIsNone(terminal_wait_reason(c, self.subject_id, old.replace(":0:", ":1:")))
+        ledger.prepare_call(
+            self.subject_id, "fixture", "fixture", old, content_hash(old), old + ":another"
+        )
+        with db.connection() as c:
+            self.assertIsNone(terminal_wait_reason(c, self.subject_id, old))
 
     async def test_forms_revisable_values_after_repeated_sleep(self: Self) -> None:
         ids = self.establish_state()

@@ -688,3 +688,69 @@ async def test_provider_evidence_can_reconcile_unknown_success_without_a_new_req
     assert await worker.run_due() == "research_waited"
     assert len(provider.requests) == 1 and len(planning_calls(case)) == 1
     assert worker.verify_integrity() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["new", "old_evidence", "unknown_again", "wrong_goal", "resume"])
+async def test_quarantined_planner_requires_independent_goal_and_fresh_evidence(
+    case: research_base.ResearchTestCase, mode: str
+) -> None:
+    def unknown() -> ProviderCallError:
+        return ProviderCallError("provider_outcome_unknown", retryable=False, outcome_unknown=True)
+
+    reply = case.plan(method="browser") if mode == "wrong_goal" else wait_plan(case)
+    provider = research_base.SearchFixtureProvider(
+        [
+            unknown(),
+            unknown() if mode == "unknown_again" else ProviderResponse(reply, ModelUsage(100, 25)),
+        ]
+    )
+    worker = case.research(provider)
+    assert await worker.run_due() == "research_model_failed"
+    original = planning_calls(case)[0]
+    await asyncio.sleep(0.01)
+    database = case.kernel.database
+    evidence = EventStore(database).append(case.subject_id, "new_fact", "world", {"topic": "tides"})
+    source = case.evidence.event_id if mode == "old_evidence" else evidence.event_id
+    store = GoalStore(database)
+    candidate = store.create_candidate(
+        case.subject_id,
+        GoalCandidate(
+            title="Compare tidal measurements",
+            description="Examine harbor tide gauges",
+            origin="self",
+            priority=0.8,
+            commitment=0.7,
+            motive_emotion="curiosity",
+        ),
+        causal_source_ids=(source,),
+        reason="separate question",
+    )
+    store.activate(candidate.goal_id, rationale="new evidence", causal_source_ids=(source,))
+    reopened = case.research(provider)
+    if mode == "resume":
+        with (
+            patch.object(reopened, "_commit", side_effect=RuntimeError("interruption")),
+            pytest.raises(RuntimeError, match="interruption"),
+        ):
+            await reopened.run_due()
+        reopened = case.research(provider)
+    result = await reopened.run_due()
+    assert planning_calls(case)[0] == original
+    if mode == "old_evidence":
+        assert result == "research_waiting_reconciliation"
+        assert len(provider.requests) == 1
+        return
+    assert len(provider.requests) == 2
+    scoped = planning_calls(case)[1]["purpose"]
+    assert scoped == f"research_plan:0:independent:{candidate.goal_id}"
+    assert is_business_round(scoped)
+    if mode == "unknown_again":
+        assert result == "research_model_failed"
+        assert await case.research(provider).run_due() == "research_waiting_reconciliation"
+        assert len(provider.requests) == 2
+    elif mode == "wrong_goal":
+        assert result == "research_rejected"
+    else:
+        assert result == "research_waited"
+        assert reopened.verify_integrity() == 1
