@@ -215,9 +215,9 @@ class SelfModelTestCase(unittest.IsolatedAsyncioTestCase):
             db, self.subject_id, gateway, self.settings(), clock=lambda: self.clock_value
         )
         frames = ConsciousnessFrameStore(db, self.subject_id)
-        self.assertIn("resource_pool_unavailable:deep", frames._current_tensions())
+        self.assertIn("model_outcome_unknown_quarantined:deep", frames._current_tensions())
         self.assertEqual(await cognition.run_due(), "self_model_committed")
-        self.assertNotIn("resource_pool_unavailable:deep", frames._current_tensions())
+        self.assertNotIn("model_outcome_unknown_quarantined:deep", frames._current_tensions())
         self.assertIn("resource_pool_unavailable:economy", frames._current_tensions())
         with preview_connection(db.path) as connection:
             plan = inspect_waits(connection, db.path, self.subject_id)

@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -214,6 +215,87 @@ def inspect_waits(
     }
 
 
+def _wait_hint(connection: sqlite3.Connection, subject: str, purpose: str) -> str:
+    """Progress hints are never proof of completion or permission to replay."""
+    kind, _, suffix = purpose.partition(":")
+    if kind == "expression_review" and suffix:
+        row = connection.execute(
+            "SELECT status FROM actions WHERE subject_id=? AND action_id=? "
+            "AND tool='autonomous_expression'",
+            (subject, suffix),
+        ).fetchone()
+        if row and row[0] in {"cancelled", "failed", "succeeded"}:
+            return "terminal_action_review"
+    if kind == "expression_plan" and re.fullmatch(r"0|[1-9][0-9]{0,8}", suffix):
+        completed = connection.execute(
+            "SELECT COUNT(*) FROM events WHERE subject_id=? "
+            "AND event_type='expression_round_terminal'",
+            (subject,),
+        ).fetchone()[0]
+        if int(suffix) < completed:
+            return "older_expression_round"
+    if kind == "motivation_development" and re.fullmatch(
+        r"(?:0|[1-9][0-9]{0,8}):[a-f0-9]{16}", suffix
+    ):
+        completed = connection.execute(
+            "SELECT COUNT(*) FROM motivation_reviews WHERE subject_id=?", (subject,)
+        ).fetchone()[0]
+        if int(suffix.partition(":")[0]) < completed:
+            return "older_motivation_round"
+    return "needs_review"
+
+
+def diagnose_waits(
+    connection: sqlite3.Connection,
+    path: Path,
+    subject_id: str,
+    *,
+    limit: int = MAX_BATCH,
+    after_task_id: str = "",
+) -> dict[str, Any]:
+    """Summarize one preview page without exposing purposes, URLs or model data."""
+    plan = inspect_waits(connection, path, subject_id, limit=limit, after_task_id=after_task_id)
+    eligible = {entry["task_id"] for entry in plan["candidates"]}
+    categories: Counter[str] = Counter()
+    quarantined = 0
+    for row in connection.execute(
+        "SELECT * FROM waiting_cognitive_tasks WHERE subject_id=? AND status='waiting' "
+        "AND task_id>? ORDER BY task_id LIMIT ?",
+        (subject_id, after_task_id, limit),
+    ):
+        validate_wait(connection, row)
+        unknown = row["reason_code"] == "model_outcome_unknown_quarantined" or bool(
+            connection.execute(
+                "SELECT 1 FROM model_calls WHERE subject_id=? AND purpose=? "
+                "AND status='unknown' LIMIT 1",
+                (subject_id, row["purpose"]),
+            ).fetchone()
+        )
+        quarantined += int(unknown)
+        if row["task_id"] in eligible:
+            categories["terminal_parent"] += 1
+        elif unknown:
+            categories["unknown_outcome"] += 1
+        else:
+            categories[_wait_hint(connection, subject_id, row["purpose"])] += 1
+
+    sources = connection.execute(
+        "SELECT w.status, COUNT(*) AS total, COUNT(p.last_attempt_at) AS polled, "
+        "COUNT(p.last_success_at) AS successful FROM world_sources w "
+        "LEFT JOIN world_poll_state p ON p.source_id=w.source_id AND p.subject_id=w.subject_id "
+        "WHERE w.subject_id=? GROUP BY w.status",
+        (subject_id,),
+    )
+    return {
+        "mode": "diagnose",
+        "scanned": plan["scanned"],
+        "next_cursor": plan["next_cursor"],
+        "wait_categories": dict(categories),
+        "unknown_including_terminal": quarantined,
+        "world_sources_subject_totals": [dict(row) for row in sources],
+    }
+
+
 def repair_waits(
     path: Path,
     subject_id: str,
@@ -284,7 +366,11 @@ def main() -> None:
     parser.add_argument("--subject-id", required=True)
     parser.add_argument("--limit", type=int, default=MAX_BATCH)
     parser.add_argument("--after-task-id", default="")
-    parser.add_argument("--apply", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument(
+        "--diagnose", action="store_true", help="Read-only summary, not a repair plan"
+    )
     parser.add_argument("--expect-plan", default="")
     parser.add_argument("--reason", default="")
     options = parser.parse_args()
@@ -300,7 +386,8 @@ def main() -> None:
             )
         else:
             with preview_connection(options.database) as connection:
-                result = inspect_waits(
+                inspect = diagnose_waits if options.diagnose else inspect_waits
+                result = inspect(
                     connection,
                     options.database,
                     options.subject_id,

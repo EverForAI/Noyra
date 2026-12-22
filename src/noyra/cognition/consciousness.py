@@ -312,9 +312,11 @@ class ConsciousnessFrameStore:
     def _current_tensions(self) -> tuple[str, ...]:
         with self.database.connection() as connection:
             waiting = connection.execute(
-                f"SELECT DISTINCT w.pool FROM waiting_cognitive_tasks w {WAIT_JOINS} "
+                "SELECT DISTINCT w.pool, "
+                "w.reason_code='model_outcome_unknown_quarantined' AS quarantined "
+                f"FROM waiting_cognitive_tasks w {WAIT_JOINS} "
                 "WHERE w.subject_id = ? AND w.status = 'waiting' "
-                f"AND NOT COALESCE({TERMINAL_WAIT},0) ORDER BY w.pool",
+                f"AND NOT COALESCE({TERMINAL_WAIT},0) ORDER BY w.pool, quarantined",
                 (self.subject_id,),
             ).fetchall()
             failed = connection.execute(
@@ -322,7 +324,12 @@ class ConsciousnessFrameStore:
                 "AND outcome = 'failure'",
                 (self.subject_id,),
             ).fetchone()[0]
-        tensions = [f"resource_pool_unavailable:{row['pool']}" for row in waiting]
+        tensions = [
+            f"model_outcome_unknown_quarantined:{row['pool']}"
+            if row["quarantined"]
+            else f"resource_pool_unavailable:{row['pool']}"
+            for row in waiting
+        ]
         if int(failed) > 0:
             tensions.append("unresolved_verified_failure")
         return tuple(tensions)
