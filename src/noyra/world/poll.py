@@ -113,7 +113,14 @@ class SourcePollStore:
             raise IntegrityError(f"{context} history is inconsistent")
         return payload
 
-    def last_checked_batch(self, subject_id: str, source_ids: list[str]) -> dict[str, str | None]:
+    def last_checked_batch(
+        self,
+        subject_id: str,
+        source_ids: list[str],
+        *,
+        quiet: set[str] | None = None,
+        interval: float = 0,
+    ) -> dict[str, str | None]:
         """One read snapshot; absent poll rows alone may use legacy observations."""
         result: dict[str, str | None] = dict.fromkeys(source_ids)
         ids = list(result)
@@ -131,6 +138,21 @@ class SourcePollStore:
                 ):
                     state = self.verified_payload(row, subject_id)
                     result[row["source_id"]] = str(state["last_attempt_at"])
+                    # Lifetime unchanged counts are not a streak. Require both a
+                    # long quiet window and a recent successful unchanged check.
+                    if (
+                        quiet is not None
+                        and interval > 0
+                        and state["outcome"] == "unchanged"
+                        and state["last_change_at"]
+                        and state["unchanged_checks"] >= 3
+                        and (
+                            aware_time(state["last_attempt_at"])
+                            - aware_time(state["last_change_at"])
+                        ).total_seconds()
+                        >= 3 * interval
+                    ):
+                        quiet.add(row["source_id"])
                 missing = [sid for sid in batch if result[sid] is None]
                 if missing:
                     markers = ",".join("?" for _ in missing)

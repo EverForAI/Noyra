@@ -291,6 +291,8 @@ def governance_summary(connection: sqlite3.Connection, subject_id: str) -> dict[
 
 def exploration_summary(connection: sqlite3.Connection, subject_id: str) -> dict[str, Any]:
     """Separate scheduled sources, trial evidence and independent planner holds."""
+    from noyra.cognition.discovery import exposure
+
     candidates = connection.execute(
         "SELECT CASE WHEN r.reason GLOB 'autonomous reading hold;*' THEN 'hold' "
         "WHEN r.reason GLOB 'autonomous reading abandon;*' THEN 'abandon' "
@@ -310,6 +312,7 @@ def exploration_summary(connection: sqlite3.Connection, subject_id: str) -> dict
         (subject_id,),
     ).fetchone()[0]
     return {
+        "recent_observations": exposure(connection, subject_id),
         "candidate_lifecycle": [dict(row) for row in candidates],
         "independent_planner_unknown_calls": unknown,
     }

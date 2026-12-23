@@ -341,6 +341,39 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(created)
         self.assertIsNone(cycle._select_source())
 
+    async def test_long_quiet_source_slows_then_returns_to_normal(self: Self) -> None:
+        from dataclasses import replace
+
+        cycle = self.cycle(
+            FakeProvider([]),
+            settings=self.settings().model_copy(update={"source_refresh_seconds": 900}),
+        )
+        cycle.bootstrap()
+        source = cycle.sources.active(self.subject_id)[0]
+        start = datetime.fromisoformat(self.clock_value)
+        doc = await self.reader.fetch(source)
+        for minute in (0, 15, 30, 45):
+            self.clock_value = (start + timedelta(minutes=minute)).isoformat()
+            cycle.observations.ingest(
+                self.subject_id, source.source_id, replace(doc, fetched_at=self.clock_value)
+            )
+        self.clock_value = (start + timedelta(minutes=61)).isoformat()
+        self.assertIsNone(cycle._select_source())
+        self.clock_value = (start + timedelta(minutes=68)).isoformat()
+        self.assertEqual(cycle._select_source(), source)
+        cycle.observations.ingest(
+            self.subject_id,
+            source.source_id,
+            replace(
+                doc,
+                fetched_at=self.clock_value,
+                content="New report",
+                content_hash=content_hash("New report"),
+            ),
+        )
+        self.clock_value = (start + timedelta(minutes=84)).isoformat()
+        self.assertEqual(cycle._select_source(), source)
+
     def test_world_cognition_bounds_memory_recall_query(self: Self) -> None:
         cycle = self.cycle(FakeProvider([]))
         cycle.bootstrap()

@@ -39,6 +39,7 @@ from ._integrity import (
 )
 from .attention import attention_batch
 from .decision_evidence import DecisionValidationError, rejection_receipt
+from .discovery import exposure
 from .result_kinds import committed_result
 from .settings import CognitionSettings
 from .thought_context import escape_context_data, fit_context
@@ -879,6 +880,7 @@ class IntrinsicThought:
                 (self.subject_id,),
             ).fetchall()
             relationships = context_rows(connection, relationships, self.subject_id)
+            coverage = exposure(connection, self.subject_id)
         candidates: list[dict[str, Any]] = []
         if not goals:
             candidates.append(
@@ -893,6 +895,28 @@ class IntrinsicThought:
                     "urgency": 0.35,
                     "novelty": 0.45,
                     "emotional_weight": 0.05,
+                }
+            )
+        # A single stable question even without an active goal. Never copy page
+        # text into the agenda or authorize an external action here.
+        if (
+            coverage["analyzed"] >= 8
+            and 4 * coverage["dominant_analyzed"] >= 3 * coverage["analyzed"]
+        ):
+            candidates.append(
+                {
+                    "source_type": "question",
+                    "source_id": content_hash(
+                        {"subject": self.subject_id, "question": "reading-breadth-v1"}
+                    ),
+                    "topic": (
+                        "A past reading window was concentrated on one host. What assumption "
+                        "might that leave untested? Consider a question from a related field "
+                        "only if it matters to your own interests. No new goal is required."
+                    ),
+                    "urgency": 0.4,
+                    "novelty": 0.65,
+                    "emotional_weight": 0.1,
                 }
             )
         for row in goals:

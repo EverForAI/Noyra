@@ -1099,8 +1099,12 @@ class CognitionCycle:
             self.subject_id, [s.url for s in active], now=stamp
         )
         authorized = [s for s in active if s.url in eligible]
+        quiet: set[str] = set()
         checks = SourcePollStore(self.kernel.database).last_checked_batch(
-            self.subject_id, [s.source_id for s in authorized]
+            self.subject_id,
+            [s.source_id for s in authorized],
+            quiet=quiet,
+            interval=self.settings.source_refresh_seconds,
         )
         best: SourceRecord | None = None
         best_key: tuple[bool, datetime, float, str] | None = None
@@ -1113,6 +1117,8 @@ class CognitionCycle:
                 self._source_wait_reason = "world_poll_clock_wait"
                 continue
             interval = self.settings.source_refresh_seconds
+            if source.source_id in quiet:
+                interval *= 1.5
             remaining = 0.0 if last is None else interval - (now - last).total_seconds()
             if self._poll_clock.ready(source.source_id, str(checked) + str(interval), remaining):
                 key = (

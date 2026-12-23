@@ -95,7 +95,13 @@ class ResearchReading:
         readings.extend(extra)
         if extra:
             _, choices = await self._choose(
-                extra, planner_call_id, goal_id, query, 2, allow_links=False
+                extra,
+                planner_call_id,
+                goal_id,
+                query,
+                2,
+                allow_links=False,
+                prior=tuple(initial_readings),
             )
             decisions.extend(choices)
         return readings, decisions, attempts
@@ -148,6 +154,7 @@ class ResearchReading:
         batch: int,
         *,
         allow_links: bool = True,
+        prior: tuple[Reading, ...] = (),
     ) -> tuple[list[str], list[dict[str, str]]]:
         clean = [reading for reading in readings if not reading.signals]
         if not clean:
@@ -179,6 +186,11 @@ class ResearchReading:
             return [], []
         if stored is None:
             seen_hashes: dict[str, str] = {}
+            for previous in prior:
+                if not previous.signals:
+                    seen_hashes.setdefault(
+                        str(previous.receipt["content_hash"]), previous.source.source_id
+                    )
             payload: dict[str, object] = {"goal_id": goal_id, "query": query, "readings": []}
             entries: list[dict[str, object]] = []
             for reading in clean:

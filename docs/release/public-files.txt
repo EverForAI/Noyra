@@ -541,6 +541,7 @@ src/noyra/cognition/cycle.py
 src/noyra/cognition/decision_evidence.py
 src/noyra/cognition/deliberation.py
 src/noyra/cognition/deliberation_recovery.py
+src/noyra/cognition/discovery.py
 src/noyra/cognition/epistemic.py
 src/noyra/cognition/epistemic_recovery.py
 src/noyra/cognition/epistemic_rounds.py

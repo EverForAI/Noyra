@@ -654,6 +654,79 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.verify_integrity(), 1)
         self.assertEqual(len(decision_provider.requests), 1)
 
+    async def test_concentrated_reading_spreads_before_cap_and_recovers(self) -> None:
+        from dataclasses import replace
+
+        from noyra.cognition.discovery import discovery_mode
+
+        self.grant()
+        store = ObservationStore(self.db)
+        doc = await self.reader.fetch_trial(self.source)
+        for n in range(8):
+            body = f"Unique sample {n}"
+            obs, _ = store.ingest(
+                self.subject,
+                self.source.source_id,
+                replace(doc, content=body, content_hash=content_hash(body)),
+                candidate_trial=True,
+            )
+            assert obs is not None
+            store.mark(obs.observation_id, "analyzed", subject_id=self.subject)
+        with self.db.connection() as db:
+            self.assertEqual(discovery_mode(db, self.subject), "contrast")
+            self.assertEqual(discovery_mode(db, "other"), "")
+            summary = exploration_summary(db, self.subject)["recent_observations"]
+            self.assertEqual((summary["hosts"], summary["distinct_analyzed_content"]), (1, 8))
+        self.requests.clear()
+
+        def search(request: httpx.Request) -> httpx.Response:
+            self.search_requests.append(str(request.url))
+            items = "".join(
+                f"<item><title>Report</title><link>https://{url}</link></item>"
+                for url in (
+                    "first.example/one",
+                    "first.example/two",
+                    "first.example/three",
+                    "second.example/paper",
+                )
+            )
+            return httpx.Response(200, content=f"<rss><channel>{items}</channel></rss>".encode())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(search)) as client:
+            self.browser = BrowserSearchExecutor(self.db, client=client)
+            worker, provider = self.researcher(reads=2)
+            from noyra.cognition import IntrinsicThought
+
+            thought = IntrinsicThought(
+                self.db, self.subject, worker.gateway, CognitionSettings(enabled=True)
+            )
+            thought._refresh_agenda()
+            thought._refresh_agenda()
+            questions = [
+                entry for entry in thought.agenda() if "past reading window" in entry.topic
+            ]
+            self.assertEqual(len(questions), 1)
+            self.assertEqual(provider.requests, [])
+            worker.settings = worker.settings.model_copy(
+                update={"max_discovered_sources_per_run": 2}
+            )
+            with (
+                patch.object(worker, "_commit", side_effect=RuntimeError("interrupt")),
+                self.assertRaises(RuntimeError),
+            ):
+                await worker.run_due()
+            self.assertIn("counterexample", provider.requests[0].messages[0].content)
+            self.assertEqual(
+                self.requests, ["https://first.example/one", "https://second.example/paper"]
+            )
+            resumed, _ = self.researcher(reads=2, provider=provider)
+            resumed.settings = worker.settings
+            self.assertEqual(await resumed.run_due(), "research_accepted")
+            self.assertEqual((len(self.requests), len(self.search_requests)), (2, 1))
+            self.assertEqual(resumed.verify_integrity(), 1)
+            with self.db.connection() as db:
+                self.assertEqual(discovery_mode(db, self.subject), "primary")
+
     async def test_search_without_active_sources_reads_across_domains_and_follows_by_choice(
         self,
     ) -> None:
