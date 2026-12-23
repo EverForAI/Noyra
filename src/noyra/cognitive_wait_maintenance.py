@@ -247,6 +247,7 @@ def _wait_hint(connection: sqlite3.Connection, subject: str, purpose: str) -> st
 
 def governance_summary(connection: sqlite3.Connection, subject_id: str) -> dict[str, Any]:
     """Report aggregate review capacity, not goal text or provider responses."""
+    from noyra.cognition.goal_evidence import WORLD_TRIGGER
     from noyra.cognition.governance import governance_blocked
 
     runs, latest = connection.execute(
@@ -267,6 +268,19 @@ def governance_summary(connection: sqlite3.Connection, subject_id: str) -> dict[
         (latest, latest, subject_id),
     )
     return {
+        "world_trigger_candidates": dict(
+            connection.execute(
+                f"""WITH resolved AS (
+                SELECT g.current_revision, {WORLD_TRIGGER} AS trigger_id
+                FROM goals g JOIN goal_revisions r ON r.goal_id=g.goal_id AND r.revision_number=1
+                WHERE g.subject_id=? AND g.status='candidate' AND g.origin='self'
+                AND g.origin_evidence='created' AND json_valid(r.causal_source_ids_json)
+            ) SELECT count(trigger_id) AS resolved_count, count(DISTINCT trigger_id) AS events,
+                count(trigger_id) FILTER (WHERE current_revision=1) AS first_revision
+                FROM resolved""",
+                (subject_id,),
+            ).fetchone()
+        ),
         "committed_rounds": runs,
         "unknown_calls": unknown,
         "blocked_direct": governance_blocked(connection, subject_id, purpose, routed=False),

@@ -18,16 +18,17 @@ from noyra.capability import CapabilityGrant, CapabilityStore, ToolRunner
 from noyra.capability.errors import CapabilityDeniedError
 from noyra.cognition import (
     AutonomousResearch,
+    CognitionCycle,
     CognitionSettings,
     GoalGovernance,
     MetacognitiveControl,
 )
-from noyra.cognitive_wait_maintenance import exploration_summary
+from noyra.cognitive_wait_maintenance import exploration_summary, governance_summary
 from noyra.core import Database, EventStore, RuntimeLogExporter, SubjectKernel
 from noyra.core.actions import ActionLedger
 from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash
-from noyra.mind import GoalCandidate, GoalStore
+from noyra.mind import AffectImpulse, AppraisalInput, GoalCandidate, GoalStore, MindEngine
 from noyra.model import (
     BudgetLimits,
     FakeProvider,
@@ -391,6 +392,12 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(research.latest())
 
     async def test_isolated_governance_to_research_with_late_settlement(self) -> None:
+        await self._isolated_round(world=False)
+
+    async def test_native_appraisal_to_isolated_research(self) -> None:
+        await self._isolated_round(world=True)
+
+    async def _isolated_round(self, *, world: bool) -> None:
         self.grant()
 
         def unknown() -> ProviderCallError:
@@ -407,23 +414,88 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(held), 2)
         before = {call.call_id: ledger.attempts(call.call_id) for call in held}
         await asyncio.sleep(0.01)
-        evidence = EventStore(self.db).append(
-            self.subject, "world_evidence", "world", {"topic": "tides"}
-        )
         store = GoalStore(self.db)
-        fresh = store.create_candidate(
-            self.subject,
-            GoalCandidate(
-                title="Study ocean tides",
-                description="Compare gauge measurements",
-                origin="self",
-                priority=0.7,
-                commitment=0.6,
-                motive_emotion="curiosity",
-            ),
-            causal_source_ids=(evidence.event_id,),
-            reason="new evidence",
+        candidate = GoalCandidate(
+            title="Study ocean tides",
+            description="Compare gauge measurements",
+            origin="self",
+            priority=0.7,
+            commitment=0.6,
+            motive_emotion="curiosity",
         )
+        if world:
+            from noyra.cognition.governance import independent_candidate
+
+            seed = self.sources.register(
+                self.subject, "Tide seed", "https://seed.example/tides", "web"
+            )
+            observations = ObservationStore(self.db)
+            obs, _ = observations.ingest(
+                self.subject,
+                seed.source_id,
+                await self.reader.fetch_trial(seed),
+                candidate_trial=True,
+            )
+            assert obs is not None
+            event_id = obs.event_id
+            fresh = (
+                MindEngine(self.db)
+                .process_event(
+                    self.subject,
+                    event_id,
+                    AppraisalInput(
+                        novelty=0.8,
+                        goal_congruence=0.2,
+                        controllability=0.7,
+                        certainty=0.75,
+                        agency="environment",
+                        narrative="Unresolved tidal variation",
+                    ),
+                    [
+                        AffectImpulse(
+                            emotion_type="curiosity",
+                            target_type="world",
+                            target_id=None,
+                            impulse=0.7,
+                            valence=0.4,
+                            arousal=0.7,
+                            dominance=0.1,
+                            decay_rate=0.1,
+                            goal_effect=0.0,
+                        )
+                    ],
+                    [candidate],
+                )
+                .goals[0]
+            )
+            with self.db.read_transaction() as connection:
+                self.assertIsNone(
+                    independent_candidate(connection, self.subject, "goal_governance:0")
+                )
+            observations.mark(obs.observation_id, "analyzed", subject_id=self.subject)
+            with self.db.read_transaction() as connection:
+                self.assertEqual(
+                    independent_candidate(connection, self.subject, "goal_governance:0"),
+                    fresh.goal_id,
+                )
+                summary = governance_summary(connection, self.subject)
+                self.assertEqual(
+                    summary["world_trigger_candidates"],
+                    {"resolved_count": 1, "events": 1, "first_revision": 1},
+                )
+                self.assertNotIn(fresh.goal_id, json.dumps(summary))
+            for i in range(66):
+                EventStore(self.db).append(self.subject, "interest", "self", {"index": i})
+            self.requests.clear()
+        else:
+            event_id = (
+                EventStore(self.db)
+                .append(self.subject, "world_evidence", "world", {"topic": "tides"})
+                .event_id
+            )
+            fresh = store.create_candidate(
+                self.subject, candidate, causal_source_ids=(event_id,), reason="new evidence"
+            )
         proposal = {
             "summary": "Review the new evidence",
             "focus_goal_id": fresh.goal_id,
@@ -436,7 +508,7 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
                     "commitment": g.commitment,
                     "disposition": decision,
                     "reason": "evidence",
-                    "evidence_event_ids": [evidence.event_id],
+                    "evidence_event_ids": [event_id],
                 }
                 for g, decision in [(self.goal, "maintain"), (fresh, "activate")]
             ],
@@ -467,7 +539,7 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         research, provider = self.researcher(choose=choose)
         provider.plan.update(
             goal_id=fresh.goal_id,
-            evidence_event_ids=[evidence.event_id],
+            evidence_event_ids=[event_id],
             query="independent tidal measurements",
         )
         with (
@@ -489,6 +561,63 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         for call in held:
             self.assertEqual(ledger.get_call(call.call_id).status, "unknown")
             self.assertEqual(ledger.attempts(call.call_id), before[call.call_id])
+        if world:
+            # The search snippet cannot serve as a conclusion. Process the actual
+            # fetched page via the normal supervisor and durable cognition commit.
+            with self.db.connection() as db:
+                oid = db.execute(
+                    "SELECT observation_id FROM observations WHERE status='new'"
+                ).fetchone()[0]
+            result = {
+                "summary": "A report exists; measurements still need corroboration.",
+                "appraisal": {
+                    "novelty": 0.6,
+                    "goal_congruence": 0.5,
+                    "controllability": 0.1,
+                    "certainty": 0.7,
+                    "agency": "environment",
+                    "narrative": "Public reading",
+                },
+                "claims": [
+                    {"proposition": "The page links to an independent paper.", "confidence": 0.4}
+                ],
+                "predictions": [
+                    {
+                        "statement": "The link will still exist tomorrow.",
+                        "probability": 0.6,
+                        "target_at": (
+                            datetime.fromisoformat(self.event.observed_at) + timedelta(days=1)
+                        ).isoformat(),
+                        "resolution_criteria": "The linked paper URL appears on the page.",
+                    }
+                ],
+            }
+            cognition, _ = self.researcher(
+                provider=FakeProvider([ProviderResponse(json.dumps(result), ModelUsage(20, 10))])
+            )
+            cycle = CognitionCycle(
+                self.kernel,
+                cognition.gateway,
+                CognitionSettings(enabled=True, autonomous_expression_enabled=False),
+                reader=self.reader,
+            )
+            self.addAsyncCleanup(cycle.aclose)
+            cycle.bootstrap()
+            self.assertEqual(await cycle.run_once(), "genesis_cycle_committed")
+            with self.db.connection() as db:
+                row = db.execute(
+                    "SELECT evidence_observation_ids_json FROM world_claim_revisions"
+                ).fetchone()
+                self.assertEqual(json.loads(row[0]), [oid])
+            WorldIntegrity(self.db).verify(self.subject)
+            self.sources.revise(
+                seed.source_id,
+                subject_id=self.subject,
+                trust_score=0.1,
+                status="blocked",
+                reason="withdrawn",
+            )
+            self.assertIsNone(reopened._independent_goal([store.get(fresh.goal_id)]))
         old = next(item for item in held if item.purpose == "goal_governance:0")
         ledger.reconcile_unknown(
             old.call_id,
