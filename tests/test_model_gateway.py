@@ -661,6 +661,39 @@ class ModelTestCase(unittest.IsolatedAsyncioTestCase):
             1.0,
         )
 
+    async def test_output_diagnostics_are_redacted_and_preserve_retry(self: Self) -> None:
+        provider = FakeProvider(
+            [
+                ProviderResponse('{"summary":"private-a', ModelUsage(3, 2), finish_reason="length"),
+                ProviderResponse(
+                    '{"summary":"private-b"}', ModelUsage(3, 300), finish_reason="stop"
+                ),
+                insight_response(),
+            ]
+        )
+        gateway = self.gateway(
+            provider,
+            retry_policy=RetryPolicy(
+                max_attempts=3, base_delay_seconds=0, max_delay_seconds=0, retry_invalid_output=True
+            ),
+        )
+        with self.assertLogs("noyra.model.output_quality", level="WARNING") as records:
+            result = await gateway.complete_structured(
+                self.subject_id,
+                "world_cognition:private-id",
+                self.messages,
+                Insight,
+                idempotency_key="quality-sample",
+                max_output_tokens=256,
+            )
+        self.assertEqual(len(records.output), 2)
+        self.assertIn(
+            "family=world_cognition kind=invalid_json length_signal=True", records.output[0]
+        )
+        self.assertIn("kind=missing_field length_signal=False", records.output[1])
+        self.assertNotIn("private", str(records.output))
+        self.assertEqual(result.output.confidence, 0.8)
+
     async def test_invalid_structured_output_is_bounded(self: Self) -> None:
         invalid = ProviderResponse("not-json", ModelUsage(3, 2))
         provider = FakeProvider([invalid, invalid])

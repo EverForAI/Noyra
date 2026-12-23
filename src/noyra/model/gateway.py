@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
+
+from pydantic import ValidationError
 
 from noyra.core.admission import OperationInvalidated, assert_current_lease
 from noyra.core.errors import IntegrityError, InvalidTransitionError
@@ -34,6 +37,27 @@ from .types import (
     OutputT,
     RetryPolicy,
 )
+
+_quality_log = logging.getLogger("noyra.model.output_quality")
+
+
+def _output_failure_kind(error: Exception) -> str:
+    # Never serialize messages, field paths, values or validator context.
+    if not isinstance(error, ValidationError):
+        return "validator_error"
+    kinds = {
+        item["type"]
+        for item in error.errors(include_input=False, include_context=False, include_url=False)
+    }
+    if "json_invalid" in kinds:
+        return "invalid_json"
+    if "missing" in kinds:
+        return "missing_field"
+    if "extra_forbidden" in kinds:
+        return "unexpected_field"
+    if any(k.endswith(("_type", "_parsing")) for k in kinds):
+        return "wrong_type"
+    return "constraint"
 
 
 class ModelGateway:
@@ -420,6 +444,25 @@ class ModelGateway:
             try:
                 output = output_type.model_validate_json(provider_response.content)
             except Exception as error:
+                # Usage may include reasoning tokens: only report an explicit provider signal.
+                family = purpose.partition(":")[0]
+                if family not in {
+                    "world_cognition",
+                    "sleep_reflection",
+                    "self_model",
+                    "expression_plan",
+                    "expression_review",
+                    "research_plan",
+                    "goal_governance",
+                }:
+                    family = "other"
+                _quality_log.warning(
+                    "structured_output_invalid family=%s kind=%s length_signal=%s attempt=%d",
+                    family,
+                    _output_failure_kind(error),
+                    provider_response.finish_reason in ("length", "max_tokens"),
+                    attempt_index,
+                )
                 if self.retry_policy.retry_invalid_output and attempt_index < attempt_limit:
                     try:
                         assert_current_lease()
