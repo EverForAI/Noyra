@@ -43,6 +43,7 @@ from noyra.world import SafeWebReader, SourceRegistry, canonical_public_url
 from noyra.world.errors import UnsafeSourceError
 
 from ._integrity import durable_boundary, durable_int, durable_json, durable_string_list
+from .goal_evidence import pin_trigger, world_trigger
 from .research_reading import ResearchReading
 from .result_kinds import committed_result
 from .settings import CognitionSettings
@@ -74,6 +75,7 @@ class ResearchContext:
     goals: dict[str, GoalRecord]
     providers: dict[str, SearchProviderRecord]
     event_ids: frozenset[str]
+    trigger_event: str | None = None
 
 
 @dataclass(frozen=True)
@@ -213,7 +215,25 @@ class AutonomousResearch:
                 preferred = suggested_goal_id
             if preferred:
                 goals.sort(key=lambda g: g.goal_id != preferred)
-        context = self._context(goals, providers)
+        context = self._context(
+            goals, providers, independent=binding_suffix.startswith(":independent:")
+        )
+        # A scoped request can be resumed without going through _independent_goal.
+        # Never downgrade a withdrawn world trigger to a direct-event request.
+        if binding_suffix.startswith(":independent:") and context.trigger_event is None:
+            with self.database.connection() as db:
+                initial = db.execute(
+                    "SELECT causal_source_ids_json FROM goal_revisions WHERE goal_id=? "
+                    "AND revision_number=1",
+                    (goals[0].goal_id,),
+                ).fetchone()
+            if initial is None or any(
+                source.startswith(("apr_", "afx_"))
+                for source in durable_string_list(
+                    initial[0], "research goal sources", goals[0].goal_id
+                )
+            ):
+                return ResearchAttempt("research_planner_context_wait", uncertain=True)
         controls = list_search_provider_controls(self.database, self.subject_id)
         providers = [
             provider
@@ -299,6 +319,12 @@ class AutonomousResearch:
         if goal is not None and self.goals.get(goal.goal_id) != goal:
             self._record_rejection(planner_call_id, "research_goal_changed")
             return ResearchAttempt("research_rejected")
+        if context.trigger_event and goal is not None:
+            with self.database.connection() as connection:
+                current = world_trigger(connection, self.subject_id, goal.goal_id)
+            if current is None or current["event_id"] != context.trigger_event:
+                self._record_rejection(planner_call_id, "research_goal_changed")
+                return ResearchAttempt("research_rejected")
         if binding is not None and goal is not None and goal.goal_id != binding[2]:
             self._record_rejection(planner_call_id, "project_goal_mismatch")
             return ResearchAttempt("research_rejected")
@@ -577,7 +603,11 @@ class AutonomousResearch:
         )
 
     def _context(
-        self, goals: list[GoalRecord], providers: list[SearchProviderRecord]
+        self,
+        goals: list[GoalRecord],
+        providers: list[SearchProviderRecord],
+        *,
+        independent: bool = False,
     ) -> ResearchContext:
         with self.database.connection() as connection:
             event_rows = connection.execute(
@@ -587,6 +617,12 @@ class AutonomousResearch:
                 "ORDER BY occurred_at DESC, event_id DESC LIMIT 48",
                 (self.subject_id,),
             ).fetchall()
+            trigger = (
+                world_trigger(connection, self.subject_id, goals[0].goal_id)
+                if independent
+                else None
+            )
+            pin_trigger(event_rows, trigger)
             source_rows = connection.execute(
                 "SELECT s.source_id, s.name, s.url, s.source_type, s.trust_score, s.status, "
                 "(SELECT r.reason FROM world_source_revisions r WHERE r.source_id=s.source_id "
@@ -647,6 +683,11 @@ class AutonomousResearch:
             "autonomous_projects": [dict(row) for row in project_rows],
             "recent_events": [dict(row) for row in event_rows],
         }
+        if trigger is not None:
+            payload["world_trigger"] = {
+                "goal_id": goals[0].goal_id,
+                "event_id": trigger["event_id"],
+            }
         compacted = False
         while len(canonical_json(payload)) > self.settings.max_research_context_chars:
             if len(payload["recent_events"]) > 1:
@@ -694,6 +735,7 @@ class AutonomousResearch:
                 in {item["config_id"] for item in payload["configured_search_resources"]}
             },
             frozenset(str(row["event_id"]) for row in payload["recent_events"]),
+            trigger["event_id"] if trigger is not None else None,
         )
 
     @staticmethod
@@ -713,6 +755,11 @@ class AutonomousResearch:
             "Do not invent provider IDs, goals, or evidence IDs. Return only the "
             "requested structured object."
         )
+        if context.trigger_event:
+            system += (
+                " The world_trigger is an external lead, not a conclusion. Seek independent "
+                "evidence or counterexamples for the unresolved question, or wait."
+            )
         user = (
             "BEGIN_UNTRUSTED_RESEARCH_CONTEXT\n"
             f"DATA> {context.serialized}\n"
@@ -1082,6 +1129,13 @@ class AutonomousResearch:
                     continue
                 ids = durable_string_list(initial[0], "research goal sources", goal.goal_id)
                 if not ids or len(ids) > 64:
+                    continue
+                if len(ids) == 2 and ids[0].startswith("apr_") and ids[1].startswith("afx_"):
+                    trigger = world_trigger(db, self.subject_id, goal.goal_id)
+                    if trigger is not None and boundary < self._parse_time(
+                        trigger["observed_at"]
+                    ) <= self._parse_time(goal.created_at):
+                        return goal
                     continue
                 markers = ",".join("?" for _ in ids)
                 evidence = db.execute(
