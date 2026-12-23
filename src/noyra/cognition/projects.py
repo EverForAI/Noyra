@@ -2234,11 +2234,12 @@ class AutonomousProjectManager:
                     str(row["call_id"]),
                     self.clock(),
                 )
+            # Goal affinity alone is not a project reservation. Keep legacy charges
+            # intact, but only import explicitly phase-bound work from now on.
             research = connection.execute(
                 "SELECT research_id FROM research_search_runs WHERE subject_id = ? "
-                "AND ((project_id = ? AND phase_id IS NOT NULL) OR "
-                "(project_id IS NULL AND goal_id = ? AND created_at >= ?))",
-                (self.subject_id, project.project_id, project.goal_id, project.created_at),
+                "AND project_id = ? AND phase_id IS NOT NULL",
+                (self.subject_id, project.project_id),
             ).fetchall()
             for row in research:
                 self._record_resource_use_connection(
@@ -2252,9 +2253,8 @@ class AutonomousProjectManager:
                 )
             actions = connection.execute(
                 "SELECT action_id FROM actions WHERE subject_id = ? "
-                "AND ((project_id = ? AND phase_id IS NOT NULL) OR "
-                "(project_id IS NULL AND goal_id = ? AND prepared_at >= ?))",
-                (self.subject_id, project.project_id, project.goal_id, project.created_at),
+                "AND project_id = ? AND phase_id IS NOT NULL",
+                (self.subject_id, project.project_id),
             ).fetchall()
             for row in actions:
                 self._record_resource_use_connection(

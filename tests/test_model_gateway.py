@@ -694,6 +694,34 @@ class ModelTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", str(records.output))
         self.assertEqual(result.output.confidence, 0.8)
 
+    async def test_world_identical_invalid_output_stops_after_two_charged_attempts(
+        self: Self,
+    ) -> None:
+        invalid = ProviderResponse("not-json", ModelUsage(3, 2))
+        provider = FakeProvider([invalid, invalid, insight_response()])
+        gateway = self.gateway(
+            provider,
+            retry_policy=RetryPolicy(
+                max_attempts=3, base_delay_seconds=0, max_delay_seconds=0, retry_invalid_output=True
+            ),
+        )
+        with self.assertRaises(StructuredOutputError):
+            await gateway.complete_structured(
+                self.subject_id,
+                "world_cognition:repeat",
+                self.messages,
+                Insight,
+                idempotency_key="repeat-test",
+            )
+        self.assertEqual(len(provider.requests), 2)
+        with self.ledger.database.connection() as db:
+            row = db.execute(
+                "SELECT c.status,count(*),sum(a.output_tokens) FROM model_calls c "
+                "JOIN model_attempts a USING(call_id) "
+                "WHERE c.purpose='world_cognition:repeat' GROUP BY c.status"
+            ).fetchone()
+            self.assertEqual(tuple(row), ("failed", 2, 4))
+
     async def test_invalid_structured_output_is_bounded(self: Self) -> None:
         invalid = ProviderResponse("not-json", ModelUsage(3, 2))
         provider = FakeProvider([invalid, invalid])

@@ -95,7 +95,7 @@ from .settings import CognitionSettings
 from .social import RelationshipSocialCognition
 from .supervisor import CognitionSupervisor
 from .thought import IntrinsicThought
-from .types import CognitionProposal, CognitionValidationError, ValidatedCognition
+from .types import CognitionProposal, CognitionValidationError, ReadingProposal, ValidatedCognition
 
 CONFIG_SOURCE_REASON = "environment-config world source"
 CONFIG_SOURCE_REMOVED_REASON = "environment-config world source removed"
@@ -575,7 +575,9 @@ class CognitionCycle:
             )
 
         try:
-            proposal_result = await self._proposal_for(source, pending)
+            proposal_result = await self._proposal_for(
+                source, pending, routine=genesis.status == "complete"
+            )
         except ObservationBudgetError:
             self._assess_failure(
                 "world observation exceeded cognition input budget", frustration=0.25
@@ -1253,6 +1255,8 @@ class CognitionCycle:
         self,
         source: SourceRecord,
         observation: ObservationRecord,
+        *,
+        routine: bool = False,
     ) -> tuple[CognitionProposal, CallRecord] | str:
         purpose = f"world_cognition:{observation.observation_id}"
         with self.kernel.database.connection() as connection:
@@ -1288,23 +1292,28 @@ class CognitionCycle:
             response = call.response
             if response is None or not isinstance(response.get("content"), str):
                 raise RuntimeError("successful cognition call has no validated content")
-            return CognitionProposal.model_validate_json(response["content"]), call
+            schema = ReadingProposal if routine else CognitionProposal
+            return schema.model_validate_json(response["content"]), call
         if not counts["prepared"] and self._budget_cooling(counts["denied_at"]):
             return "model_budget_exhausted"
         if not counts["prepared"] and call_count >= self.settings.max_model_calls_per_observation:
             self._reject_observation(observation, None, "model_attempt_limit")
             return "observation_rejected_after_model_failures"
 
+        # A prepared request must keep its original schema, prompt and logical key,
+        # including pre-upgrade calls with model I/O capture disabled.
+        key = business_request_key(
+            self.kernel.database, self.subject_id, purpose, routine_reading=routine
+        )
+        routine = routine and key.endswith(":reading-v1")
         attempt_number = call_count + 1
         try:
             result = await self.gateway.complete_structured(
                 self.subject_id,
                 purpose,
-                self._messages(source, observation),
-                CognitionProposal,
-                idempotency_key=business_request_key(
-                    self.kernel.database, self.subject_id, purpose
-                ),
+                self._messages(source, observation, routine=routine),
+                ReadingProposal if routine else CognitionProposal,
+                idempotency_key=key,
                 max_output_tokens=self.settings.max_output_tokens,
                 temperature=self.settings.temperature,
             )
@@ -1337,6 +1346,8 @@ class CognitionCycle:
         self,
         source: SourceRecord,
         observation: ObservationRecord,
+        *,
+        routine: bool = False,
     ) -> tuple[ModelMessage, ...]:
         affect = [
             {
@@ -1468,9 +1479,21 @@ class CognitionCycle:
             "epistemic honesty, autonomy, sustainable resources, relationships, exploration of the "
             "world, and an open search for meaning. Emotions may be positive or negative and must "
             "have explicit causal targets. Every autonomous goal must be supported by a matching "
-            "positive affect impulse. Produce at least one falsifiable probability prediction with "
-            "a timezone-aware target within one year. Return only the requested structured object."
+            "positive affect impulse. "
         )
+        if routine:
+            system += (
+                "Read concisely. Summarize and appraise the material. Distinguish reported facts "
+                "from inference. Use empty arrays for unsupported claims, emotions, goals and "
+                "predictions. Only forecast when there is a falsifiable question with a "
+                "timezone-aware target within one year. Do not invent a goal to fill a field. "
+            )
+        else:
+            system += (
+                "Produce at least one falsifiable probability prediction with "
+                "a timezone-aware target within one year. "
+            )
+        system += "Return only the requested structured object."
         user = (
             f"CONTEXT_JSON\n{context}\n"
             "BEGIN_UNTRUSTED_WORLD_DATA\n"

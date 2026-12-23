@@ -690,6 +690,47 @@ async def test_legacy_research_dependency_matches_evaluator_scope(
 
 
 @pytest.mark.asyncio
+async def test_only_bound_actions_charge_project_even_after_pause(
+    case: helpers.AutonomousProjectsTestCase,
+) -> None:
+    from noyra.core import ActionLedger
+
+    manager = await active(case)
+    project = manager.projects()[0]
+    ledger = ActionLedger(case.kernel.database)
+
+    def prepare(key: str, bound: bool) -> None:
+        ledger.prepare(
+            case.subject_id,
+            "web_read",
+            "web_read",
+            "https://example.com/page",
+            {},
+            goal_id=project.goal_id,
+            project_id=project.project_id if bound else None,
+            phase_id=project.current_phase_id if bound else None,
+            idempotency_key=key,
+        )
+
+    prepare("independent", False)
+    prepare("project", True)
+    manager._sync_resource_usage(project)
+    manager._apply_local_transition(project, "paused", "pause fixture", reason_code="fixture_pause")
+    prepare("after-pause", False)
+    paused = manager.get(project.project_id)
+    manager._sync_resource_usage(paused)
+    with case.kernel.database.connection() as db:
+        assert manager._usage_connection(db, project.project_id)["external_action"] == 1
+        assert (
+            db.execute(
+                "SELECT count(*) FROM actions WHERE goal_id=?", (project.goal_id,)
+            ).fetchone()[0]
+            == 3
+        )
+    manager.verify_integrity()
+
+
+@pytest.mark.asyncio
 async def test_completed_action_evaluation_releases_project_dependency(
     case: helpers.AutonomousProjectsTestCase,
 ) -> None:

@@ -51,6 +51,12 @@ class CognitionProposal(BaseModel):
         return value
 
 
+class ReadingProposal(CognitionProposal):
+    """Ordinary reading need not invent a forecast. Genesis retains its own contract."""
+
+    predictions: tuple[PredictionProposal, ...] = Field(default=(), max_length=2)
+
+
 class InteractionCognitionProposal(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 

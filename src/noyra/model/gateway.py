@@ -185,6 +185,7 @@ class ModelGateway:
             call.call_id
         )
         attempt_limit = 1 if one_shot_unknown_retry else self.retry_policy.max_attempts
+        prior_invalid: str | None = None
         for attempt_index in range(1, attempt_limit + 1):
             try:
                 assert_current_lease()
@@ -463,7 +464,18 @@ class ModelGateway:
                     provider_response.finish_reason in ("length", "max_tokens"),
                     attempt_index,
                 )
-                if self.retry_policy.retry_invalid_output and attempt_index < attempt_limit:
+                # Stop only byte-identical invalid world responses. A second, different
+                # answer may still improve; other tasks retain their configured policy.
+                repeated = False
+                if family == "world_cognition":
+                    digest = content_hash(provider_response.content)
+                    repeated = prior_invalid == digest
+                    prior_invalid = digest
+                if (
+                    not repeated
+                    and self.retry_policy.retry_invalid_output
+                    and attempt_index < attempt_limit
+                ):
                     try:
                         assert_current_lease()
                     except OperationInvalidated:
