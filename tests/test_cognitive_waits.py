@@ -701,3 +701,55 @@ def test_progress_hints_are_scoped_and_do_not_authorize_cancellation(env: Enviro
     assert report["wait_categories"] == {"older_expression_round": 1, "needs_review": 2}
     assert env.preview()["eligible"] == 0
     assert not env.rows("model_calls")
+
+
+def test_recent_world_counts_separate_archived_unknown_and_uncommitted() -> None:
+    from noyra.cognitive_wait_maintenance import world_output_summary
+
+    db = sqlite3.connect(":memory:")
+    try:
+        db.executescript("""
+            CREATE TABLE model_calls(subject_id,call_id,purpose,status,error_code);
+            CREATE TABLE model_attempts(subject_id,call_id);
+            CREATE TABLE observations(subject_id,observation_id,status);
+            CREATE TABLE events(subject_id,event_id,event_type,source,payload_archive_key,
+                                payload_json,payload_hash);
+        """)
+        for i in range(101):
+            status = "unknown" if i == 100 else "succeeded"
+            db.execute(
+                "INSERT INTO model_calls VALUES(?,?,?,?,NULL)",
+                ("s", str(i), f"world_cognition:{i}", status),
+            )
+            db.execute("INSERT INTO model_attempts VALUES(?,?)", ("s", str(i)))
+        for oid in ("0", "98", "99"):
+            db.execute("INSERT INTO observations VALUES(?,?,?)", ("s", oid, "analyzed"))
+            payload = {"model_call_id": oid, "observation_id": oid, "claim_ids": ["claim"]}
+            db.execute(
+                "INSERT INTO events VALUES(?,?,?,?,?,?,?)",
+                (
+                    "s",
+                    "evt_world_commit_" + content_hash(["s", oid]),
+                    "cognition_committed",
+                    "cognition_supervisor",
+                    "archive" if oid == "98" else None,
+                    json.dumps(payload),
+                    content_hash(payload),
+                ),
+            )
+        before = db.total_changes
+        summary = world_output_summary(db, "s")
+        assert summary == dict(
+            calls=100,
+            attempts=100,
+            succeeded=99,
+            unknown=1,
+            invalid=0,
+            committed=1,
+            analyzed=1,
+            with_claims=1,
+            unverified_receipts=98,
+        )
+        assert before == db.total_changes
+    finally:
+        db.close()

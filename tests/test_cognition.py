@@ -919,6 +919,49 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stranger", second_data_message.content)
         self.assertIn("founder", second_data_message.content)
 
+    async def test_resume_prepared_world_request_preserves_old_and_new_contracts(
+        self: Self,
+    ) -> None:
+        from noyra.cognitive_wait_maintenance import world_output_summary
+
+        for routine in (False, True):
+            provider = FakeProvider([ProviderResponse(self.proposal(), ModelUsage(50, 20))])
+            cycle = self.cycle(provider)
+            cycle.bootstrap()
+            source = cycle.sources.active(self.subject_id)[0]
+            self.web_text = f"Independent sample {routine}"
+            obs, _ = cycle.observations.record(
+                self.subject_id, source.source_id, await self.reader.fetch(source)
+            )
+            assert obs is not None
+            with (
+                patch.object(
+                    cycle.gateway.ledger, "authorize_attempt", side_effect=SimulatedProcessExit
+                ),
+                self.assertRaises(SimulatedProcessExit),
+            ):
+                await cycle._proposal_for(source, obs, routine=routine)
+            self.assertFalse(provider.requests)
+            restarted = self.cycle(provider)
+            resumed = await restarted._proposal_for(source, obs, routine=True)
+            self.assertNotIsInstance(resumed, str)
+            self.assertEqual(len(provider.requests), 1)
+            self.assertEqual(
+                provider.requests[0].schema_name,
+                "ReadingProposal" if routine else "CognitionProposal",
+            )
+        with self.kernel.database.connection() as db:
+            totals = world_output_summary(db, self.subject_id)
+            self.assertEqual(
+                (
+                    totals["calls"],
+                    totals["succeeded"],
+                    totals["unverified_receipts"],
+                    totals["committed"],
+                ),
+                (2, 2, 2, 0),
+            )
+
     async def test_routine_reading_without_forecast_commits_and_replays(self: Self) -> None:
         from dataclasses import replace
 
