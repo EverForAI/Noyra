@@ -218,6 +218,22 @@ class AutonomousResearch:
         context = self._context(
             goals, providers, independent=binding_suffix.startswith(":independent:")
         )
+        # A scoped request can be resumed without going through _independent_goal.
+        # Never downgrade a withdrawn world trigger to a direct-event request.
+        if binding_suffix.startswith(":independent:") and context.trigger_event is None:
+            with self.database.connection() as db:
+                initial = db.execute(
+                    "SELECT causal_source_ids_json FROM goal_revisions WHERE goal_id=? "
+                    "AND revision_number=1",
+                    (goals[0].goal_id,),
+                ).fetchone()
+            if initial is None or any(
+                source.startswith(("apr_", "afx_"))
+                for source in durable_string_list(
+                    initial[0], "research goal sources", goals[0].goal_id
+                )
+            ):
+                return ResearchAttempt("research_planner_context_wait", uncertain=True)
         controls = list_search_provider_controls(self.database, self.subject_id)
         providers = [
             provider

@@ -397,7 +397,10 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_native_appraisal_to_isolated_research(self) -> None:
         await self._isolated_round(world=True)
 
-    async def _isolated_round(self, *, world: bool) -> None:
+    async def test_withdrawn_trigger_keeps_interrupted_research_on_hold(self) -> None:
+        await self._isolated_round(world=True, withdraw=True)
+
+    async def _isolated_round(self, *, world: bool, withdraw: bool = False) -> None:
         self.grant()
 
         def unknown() -> ProviderCallError:
@@ -549,6 +552,24 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             await research.run_due()
         requests = (len(provider.requests), len(self.requests), len(self.search_requests))
         reopened, _ = self.researcher(provider=provider)
+        if withdraw:
+            assert world
+            self.sources.revise(
+                seed.source_id,
+                subject_id=self.subject,
+                trust_score=0.1,
+                status="blocked",
+                reason="withdrawn before recovery",
+            )
+            self.assertEqual(await reopened.run_due(), "research_planner_context_wait")
+            self.assertEqual(
+                (len(provider.requests), len(self.requests), len(self.search_requests)), requests
+            )
+            with self.db.connection() as db:
+                self.assertEqual(
+                    db.execute("SELECT COUNT(*) FROM research_search_runs").fetchone()[0], 0
+                )
+            return
         self.assertEqual(await reopened.run_due(), "research_accepted")
         self.assertEqual(
             (len(provider.requests), len(self.requests), len(self.search_requests)), requests
