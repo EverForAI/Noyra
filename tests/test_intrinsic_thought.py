@@ -715,6 +715,200 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             store.mark(observation.observation_id, "analyzed", subject_id=self.subject_id)
         return observation.event_id
 
+    def inquiry_claim(self: Self, host: str, text: str, doi: str = "") -> dict[str, str]:
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        event = self.record_reading(host, "tidal gauges drift " + text + doi)
+        with self.kernel.database.connection() as db:
+            observation = db.execute(
+                "SELECT observation_id FROM observations WHERE event_id=?", (event,)
+            ).fetchone()[0]
+        claim = WorldClaimStore(self.kernel.database).create(
+            self.subject_id,
+            ClaimProposal(proposition=text, confidence=0.6),
+            evidence_observation_ids=(observation,),
+        )
+        with self.kernel.database.connection() as db:
+            revision = db.execute(
+                "SELECT revision_id FROM world_claim_revisions WHERE claim_id=?", (claim.claim_id,)
+            ).fetchone()[0]
+        return dict(event_id=event, revision_id=revision)
+
+    def compare_claims(
+        self: Self, ids: Mapping[str, str], pair: list[dict[str, str]], relations: tuple[str, str]
+    ) -> dict[str, object]:
+        result = self.proposal(ids, disposition="resolve", next_question=None)
+        result["source_event_ids"] = [item["event_id"] for item in pair]
+        result["hypotheses"] = [
+            dict(
+                slot=slot,
+                statement=statement,
+                falsifier="Run a controlled calibration without the proposed cause.",
+                rationale="Compare both measurements against the control.",
+                evidence=[
+                    dict(item, relation=relation)
+                    for item, relation in zip(pair, verdicts, strict=True)
+                ],
+            )
+            for slot, statement, verdicts in [
+                ("A", "Heating changes the gauge reading.", relations),
+                ("B", "The reference level changed.", ("unrelated", "uncertain")),
+            ]
+        ]
+        return result
+
+    async def test_notebook_three_epochs_replay_contest_and_withdraw(self: Self) -> None:
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        gateway, _ = self.gateway([self.proposal(ids, next_question=question)])
+        db = self.kernel.database
+
+        def reopen(model: ModelGateway) -> IntrinsicThought:
+            return IntrinsicThought(
+                db, self.subject_id, model, self.settings(), clock=lambda: self.clock_value
+            )
+
+        thought = reopen(gateway)
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        for epoch, (left, right, expected) in enumerate(
+            [
+                ("support", "support", "provisional"),
+                ("support", "counter", "contested"),
+                ("counter", "counter", "withdrawn"),
+            ]
+        ):
+            self.clock_value = (
+                datetime.fromisoformat(self.clock_value) + timedelta(days=7)
+            ).isoformat()
+            pair = [
+                self.inquiry_claim(f"lab{epoch}", f"Control {epoch}: {left}"),
+                self.inquiry_claim(f"station{epoch}", f"Field {epoch}: {right}"),
+            ]
+            model, provider = self.gateway([self.compare_claims(ids, pair, (left, right))])
+            thought = reopen(model)
+            thought._refresh_agenda()
+            (item,) = [a for a in thought.agenda() if a.topic == question]
+            if epoch == 1:
+                with (
+                    patch.object(thought, "_commit", side_effect=RuntimeError("power loss")),
+                    self.assertRaises(RuntimeError),
+                ):
+                    await thought.run_due(agenda_id=item.agenda_id)
+                thought = reopen(model)
+                self.assertEqual(len(thought.inquiry_notebook(item.agenda_id)["reviews"]), 1)
+            self.assertEqual(
+                await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_resolve"
+            )
+            self.assertEqual(len(provider.requests), 1)
+            request = provider.requests[0]
+            self.assertEqual(request.schema_name, "InquiryProposal")
+            context = json.loads(request.messages[1].content)["context"]["inquiry_comparison"]
+            if epoch:
+                self.assertEqual(
+                    context["previous"][0]["state"], ("provisional", "contested")[epoch - 1]
+                )
+            report = thought.inquiry_notebook(item.agenda_id)
+            self.assertEqual(len(report["reviews"]), epoch + 1)
+            self.assertEqual(report["reviews"][-1]["states"], {"A": expected, "B": "untested"})
+            self.assertEqual(thought.verify_integrity()["thought_episodes"], epoch + 2)
+        with db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM world_claims WHERE status!='active'").fetchone()[
+                    0
+                ],
+                0,
+            )
+
+    async def test_notebook_recovery_does_not_apply_superseded_claims(self: Self) -> None:
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        db = self.kernel.database
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        pair = [
+            self.inquiry_claim("alpha", "Bench trial"),
+            self.inquiry_claim("beta", "Field trial"),
+        ]
+        model, provider = self.gateway(
+            [
+                self.proposal(ids, next_question=question),
+                self.compare_claims(ids, pair, ("counter", "counter")),
+            ]
+        )
+        thought = IntrinsicThought(
+            db, self.subject_id, model, self.settings(), clock=lambda: self.clock_value
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.topic == question]
+        with (
+            patch.object(thought, "_commit", side_effect=RuntimeError("power loss")),
+            self.assertRaises(RuntimeError),
+        ):
+            await thought.run_due(agenda_id=item.agenda_id)
+        with db.connection() as conn:
+            row = conn.execute(
+                "SELECT claim_id,evidence_observation_ids_json FROM world_claim_revisions "
+                "WHERE revision_id=?",
+                (pair[0]["revision_id"],),
+            ).fetchone()
+        WorldClaimStore(db).revise(
+            row[0],
+            ClaimProposal(proposition="Correction", confidence=0.4),
+            subject_id=self.subject_id,
+            status="active",
+            evidence_observation_ids=tuple(json.loads(row[1])),
+            reason="New calibration",
+        )
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_rejected"
+        )
+        self.assertEqual(thought.inquiry_notebook(item.agenda_id)["reviews"], [])
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 1)
+
+    async def test_notebook_shared_doi_and_wrong_revision(self: Self) -> None:
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        pair = [
+            self.inquiry_claim("alpha", "Bench trial", " doi:10.1234/GAUGE."),
+            self.inquiry_claim("beta", "Reported trial", " https://doi.org/10.1234/gauge"),
+        ]
+        wrong = [pair[0], dict(pair[1], revision_id=pair[0]["revision_id"])]
+        model, provider = self.gateway(
+            [
+                self.proposal(ids, next_question=question),
+                self.compare_claims(ids, wrong, ("support", "support")),
+                self.compare_claims(ids, pair, ("support", "support")),
+            ]
+        )
+        thought = IntrinsicThought(
+            self.kernel.database,
+            self.subject_id,
+            model,
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.topic == question]
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_rejected"
+        )
+        self.assertEqual(thought.inquiry_notebook(item.agenda_id)["reviews"], [])
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+        ).isoformat()
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_resolve"
+        )
+        (review,) = thought.inquiry_notebook(item.agenda_id)["reviews"]
+        self.assertTrue(review["shared_origin_signal"])
+        self.assertEqual(review["states"]["A"], "untested")
+        self.assertEqual(len(provider.requests), 3)
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 2)
+
     async def test_inquiry_three_weeks_of_restarts_and_new_evidence(self: Self) -> None:
         from noyra.cognition.research_topics import PREFIX
 

@@ -551,6 +551,7 @@ src/noyra/cognition/exploration_trace.py
 src/noyra/cognition/expression.py
 src/noyra/cognition/goal_evidence.py
 src/noyra/cognition/governance.py
+src/noyra/cognition/inquiry.py
 src/noyra/cognition/interaction.py
 src/noyra/cognition/memory_conflicts.py
 src/noyra/cognition/memory_integration.py

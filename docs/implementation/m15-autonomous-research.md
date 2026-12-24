@@ -161,6 +161,31 @@ After consecutive evaluated non-project searches for the actual goal, its privat
 ask whether candidate links need verification or a failed method should change. These hints do
 not alter progress or confidence. Suggested but unselected goals do not inherit the outcomes.
 
+## Hypothesis review and private notebook
+
+An inquiry can use its existing thought call to compare two or three rival explanations.
+Each pinned event must have an active single-observation claim (at most 320 characters).
+The latest eligible revision per event is offered as an untrusted interpretation. If either is
+missing, archived or cannot fit with both anchors, ordinary reflection remains available.
+The model may abstain. A comparison must cite both events, identify their exact claim revisions,
+state a potential falsifier, and classify each claim as support, counter, unrelated or uncertain.
+Changing a statement under an existing slot or using a superseded revision rejects the comparison.
+
+Local rules, not model-supplied scores, determine each hypothesis's qualitative state. Two
+supporting positions may yield provisional support. Mixed support and counterevidence mark a
+contest. Counterevidence weakens the hypothesis; two counter positions may withdraw it. Matching
+hosts, content hashes, normalized claim text or DOI signals within or across reviews prevent
+counting the pair as fresh independent support or grounds for a new withdrawal. DOI matching
+covers the URL and first 4,096 body characters only. These heuristics can miss shared publishers
+and treat a common reference as overlap; absence of a match is not proof of independence.
+
+`IntrinsicThought.inquiry_notebook(agenda_id)` returns private, chronological comparisons for
+one subject. Each is bound to the committed model call and proposal. A pair can be assessed
+once; reopening with fresh material retains the earlier alternatives. History replays recorded
+states without looking up today's claim text. A withdrawal here applies to the working hypothesis,
+not to the underlying observations, world claims or long-term beliefs. This path does not add
+model calls, publish results or grant any new authority.
+
 ## Verification boundary
 
 The B1 regression suite uses a fixed synthetic web world to exercise no-API search, cross-domain

@@ -10,6 +10,7 @@ from pydantic import BaseModel, SecretStr
 
 from noyra.cognition.epistemic import EpistemicReviewProposal
 from noyra.cognition.execution import SoftwarePrototypeProposal
+from noyra.cognition.inquiry import InquiryProposal
 from noyra.cognition.research import AutonomousResearch, ModelSearchResults
 from noyra.cognition.types import (
     ActionDeliberationProposal,
@@ -69,6 +70,7 @@ def assert_strict_schema(value: Any) -> None:
         SelfModelProposal,
         RelationshipSocialProposal,
         IntrinsicThoughtProposal,
+        InquiryProposal,
         MigrationJudgment,
     ],
 )
