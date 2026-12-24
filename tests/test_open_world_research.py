@@ -737,6 +737,37 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.search_requests), 1)
         self.assertEqual(resumed.verify_integrity(), 1)
 
+    async def test_unread_backlog_keeps_new_leads_and_rotates_past_stale_titles(self) -> None:
+        from noyra.cognition.discovery import unread_candidates, unread_lead
+
+        self.grant()
+        worker, _ = self.researcher(reads=1)
+        for n in range(48):
+            record = worker.explorer.candidate(
+                f"https://journal.example/{n}",
+                f"Different topic {n}" if n < 47 else "Marine measurements",
+                "browser",
+            )
+            assert record is not None
+
+        def shortlist() -> list[tuple[str, str]]:
+            with self.db.connection() as conn:
+                return unread_candidates(conn, self.subject)
+
+        assert record is not None
+        first = shortlist()
+        self.assertEqual(len(first), 32)
+        self.assertEqual(first, shortlist())
+        self.assertEqual(
+            unread_lead(first, self.goal.title, self.goal.description), record.source_id
+        )
+        self.assertEqual(self.requests, [])
+        self.assertEqual(await worker.run_due(), "research_accepted")
+        second = shortlist()
+        self.assertEqual(len(second), 32)
+        self.assertEqual(len(set(first) | set(second)), 48)
+        self.assertEqual(self.requests, [self.source.url])
+
     async def test_unread_lead_replay_and_gap(self) -> None:
         from dataclasses import replace
 
@@ -818,7 +849,7 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_concentrated_reading_spreads_before_cap_and_recovers(self) -> None:
         from dataclasses import replace
 
-        from noyra.cognition.discovery import discovery_mode
+        from noyra.cognition.discovery import discovery_policy
 
         self.grant()
         store = ObservationStore(self.db)
@@ -834,8 +865,8 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             assert obs is not None
             store.mark(obs.observation_id, "analyzed", subject_id=self.subject)
         with self.db.connection() as db:
-            self.assertEqual(discovery_mode(db, self.subject), "contrast")
-            self.assertEqual(discovery_mode(db, "other"), "")
+            self.assertEqual(discovery_policy(db, self.subject), ("contrast", True))
+            self.assertEqual(discovery_policy(db, "other"), ("", False))
             summary = exploration_summary(db, self.subject)["recent_observations"]
             self.assertEqual((summary["hosts"], summary["distinct_analyzed_content"]), (1, 8))
         self.requests.clear()
@@ -890,7 +921,7 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((len(self.requests), len(self.search_requests)), (2, 1))
             self.assertEqual(resumed.verify_integrity(), 1)
             with self.db.connection() as db:
-                self.assertEqual(discovery_mode(db, self.subject), "primary")
+                self.assertEqual(discovery_policy(db, self.subject), ("primary", True))
 
     async def test_search_without_active_sources_reads_across_domains_and_follows_by_choice(
         self,
@@ -1247,6 +1278,142 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             assert degraded["database_observation"] == "ok"
             assert degraded["exploration"] == {"status": "unavailable"}
         assert (len(self.requests), len(provider.requests)) == before
+
+    async def test_month_of_mixed_web_breaks_concentration_without_inflating_credit(self) -> None:
+        from noyra.cognition.discovery import discovery_policy, exposure
+        from noyra.cognition.exploration_trace import exploration_trace, research_trend
+        from noyra.cognition.result_kinds import track_decision
+        from noyra.core.types import utc_now
+        from noyra.learning import OutcomeEvaluator
+
+        self.capabilities.grant(
+            self.subject,
+            CapabilityGrant(
+                capability_type="web_read",
+                scope={"public_https": True},
+                issuer="operator",
+                rate_limit_per_hour=100,
+                side_effect=False,
+            ),
+            actor="operator",
+        )
+        start = datetime.fromisoformat(utc_now())
+        fields = ("ocean", "engineering", "history", "climate", "society")
+        reads = []
+        searches = []
+        store = ObservationStore(self.db)
+        modes = []
+        for day in range(31):
+            stamp = (start + timedelta(days=day)).isoformat()
+
+            def clock(value: str = stamp) -> str:
+                return value
+
+            db = Database(self.db.path, initialize=False)
+            with db.connection() as conn:
+                modes.append(discovery_policy(conn, self.subject))
+            control = MetacognitiveControl(
+                db, self.subject, CognitionSettings(enabled=False), clock=clock
+            )
+            choice = next(c for c in control._candidates()[0] if c.strategy == "research")
+            self.assertTrue(choice.eligible)
+            decision = control._commit_decision(choice, 0.5, 0.0)
+            worker, provider = self.researcher(reads=2)
+            worker.settings = worker.settings.model_copy(
+                update={"max_discovered_sources_per_run": 2}
+            )
+            worker.clock = worker.reading.clock = clock
+            provider.plan["query"] = f"measurement comparison {day}"
+            provider.plan["evidence_event_ids"] = [
+                EventStore(db)
+                .append(self.subject, "interest", "self", {"day": day}, occurred_at=stamp)
+                .event_id
+            ]
+
+            def search(request: httpx.Request, index: int = day) -> httpx.Response:
+                searches.append(index)
+                domain = fields[index % len(fields)]
+                urls = (
+                    [f"archive.example/{index}"]
+                    if index < 8
+                    else [
+                        f"{domain}.example/{index}",
+                        f"{domain}.example/copy{index}",
+                        f"lab.example/{index}",
+                    ]
+                )
+                items = "".join(
+                    f"<item><title>Results</title><link>https://{url}</link></item>" for url in urls
+                )
+                return httpx.Response(
+                    200, content=f"<rss><channel>{items}</channel></rss>".encode()
+                )
+
+            def read(request: httpx.Request, index: int = day) -> httpx.Response:
+                reads.append((index, request.url.host))
+                if index == 17 and request.url.host == "lab.example":
+                    return httpx.Response(503)
+                text = (
+                    "Syndicated old report"
+                    if index < 8 or index == 25
+                    else f"Observed {index} {request.url.host}"
+                )
+                return httpx.Response(200, headers={"content-type": "text/plain"}, text=text)
+
+            async with (
+                httpx.AsyncClient(transport=httpx.MockTransport(search)) as sc,
+                httpx.AsyncClient(transport=httpx.MockTransport(read)) as rc,
+            ):
+                worker.browser_search = BrowserSearchExecutor(db, client=sc, clock=clock)
+                worker.explorer.reader = SafeWebReader(
+                    client=rc, resolver=self.resolve, verify_peer_address=False
+                )
+                with (
+                    track_decision(decision.decision_id),
+                    patch("noyra.model.ledger.utc_now", clock),
+                ):
+                    result = await worker.run_due(suggested_goal_id=choice.target_id)
+                    assert result == "research_accepted", (day, result)
+                    control.record_result(result)
+            self.assertEqual(
+                OutcomeEvaluator(db, self.subject, clock=clock, interval_seconds=0).run_due(),
+                "outcome_informative",
+            )
+            with db.connection() as conn:
+                rows = conn.execute(
+                    "SELECT rounds_json FROM research_search_runs WHERE subject_id=? "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (self.subject,),
+                ).fetchone()
+            for receipt in json.loads(rows[0])[-1]["readings"]:
+                store.mark(receipt["observation_id"], "analyzed", subject_id=self.subject)
+            if day == 8:
+                self.assertEqual(reads[-2:], [(8, "climate.example"), (8, "lab.example")])
+            self.assertLessEqual(len(provider.requests), 3)
+        self.assertEqual(searches, list(range(31)))
+        self.assertEqual(len(reads), 54)
+        self.assertTrue(modes[8][0])
+        self.assertEqual(modes[-1], ("", True))
+        self.assertEqual(worker.verify_integrity(), 31)
+        self.assertEqual(GoalStore(db).get(self.goal.goal_id).progress, 0)
+        with db.read_transaction() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            stats = exposure(conn, self.subject)
+            self.assertEqual(stats["hosts"], 7)
+            self.assertLess(stats["largest_host"] * 2, stats["observations"])
+            trend = research_trend(conn, self.subject, float("inf"))
+            self.assertEqual(trend["runs"], 31)
+            self.assertEqual(trend["productive"], 31)
+            self.assertEqual(trend["hosts"], 7)
+            self.assertEqual(trend["clean"], 53)
+            self.assertEqual(trend["distinct"], 44)
+            self.assertEqual(trend["pending"], 0)
+            self.assertEqual(trend["unprocessed"], 0)
+            window = exploration_trace(conn, self.subject, None, float("inf"))["window"]
+            self.assertEqual(window["productive"], 8)
+            self.assertIsNotNone(window["tokens_per_analyzed"])
+            self.assertNotIn(".example", json.dumps([trend, window]))
+            self.assertEqual(conn.total_changes, 0)
 
     async def test_three_day_rotating_research_trace_with_reopens_and_repeated_material(
         self,

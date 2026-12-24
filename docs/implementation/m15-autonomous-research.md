@@ -186,6 +186,34 @@ states without looking up today's claim text. A withdrawal here applies to the w
 not to the underlying observations, world claims or long-term beliefs. This path does not add
 model calls, publish results or grant any new authority.
 
+## Acquisition and outcome windows
+
+For unbound research, the first eight observations establish a baseline. If at least 75% of
+the last 64 observations come from one host, subsequent planning rotates between counterexamples,
+primary sources and adjacent fields. When concentration falls, corrective prompts stop but new
+multi-read runs still spread candidates across hosts before filling a second slot at a host.
+The planner identity pins ordering across restarts. Long unread queues reserve eight places at
+each end and rotate the middle sixteen by committed non-project research round. This orders
+candidates only; it does not activate a goal, authorize a fetch or increase the reading budget.
+
+The operator view separates three samples. They overlap and must not be added together:
+
+- Last eight linked research decisions: share of non-wait rounds with clean reading receipts,
+  host concentration and exact repeated bodies. The token quotient divides all fully attributed
+  research tokens by distinct analyzed clean bodies, not by searches or by accepted goals. It is
+  omitted without a denominator or complete usage and reading receipts.
+- Up to 32 linked decisions: a longer comparison of the same acquisition counts. A missing
+  historical receipt prevents a rate calculation. This is a count window, not a calendar month.
+- Last eight follow-up questions by creation order: count questions producing candidate goals,
+  comparison rounds with counterevidence, source overlap, changes from the preceding comparison
+  and new withdrawals. Only aggregates leave the notebook. These are not truth or success rates.
+
+The month fixture advances a local research clock through 31 daily decisions, reopening the
+store between decisions. It exercises an initially concentrated feed of repeated material,
+multiple domains, a failed read and later syndication. It uses synthetic pages, controlled
+model replies and explicit observation marking. Separate tests exercise real governance,
+question formation and comparison recovery. None simulates a month of live provider uptime.
+
 ## Verification boundary
 
 The B1 regression suite uses a fixed synthetic web world to exercise no-API search, cross-domain

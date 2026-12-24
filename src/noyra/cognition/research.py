@@ -44,7 +44,7 @@ from noyra.world.errors import UnsafeSourceError
 
 from ._integrity import durable_boundary, durable_int, durable_json, durable_string_list
 from .discovery import (
-    discovery_mode,
+    discovery_policy,
     spread_results,
     still_unread,
     unread_candidates,
@@ -273,7 +273,7 @@ class AutonomousResearch:
                 mode = planner_key.partition(":discovery-v1:")[2].partition(":")[0]
             else:
                 with self.database.connection() as connection:
-                    mode = discovery_mode(connection, self.subject_id)
+                    mode, established = discovery_policy(connection, self.subject_id)
                     lead = (
                         unread_lead(
                             unread_candidates(connection, self.subject_id),
@@ -287,6 +287,11 @@ class AutonomousResearch:
                     planner_key += ":discovery-v1:" + mode
                     if lead:
                         planner_key += ":lead:" + lead + ":" + goals[0].goal_id
+                elif established and self.settings.max_research_reads_per_run >= 2:
+                    # A wider window should stop corrective prompting, not send
+                    # all available slots back to the top-ranked host. Pin the
+                    # ordering policy so old interrupted runs retain their order.
+                    planner_key += ":spread-v1"
 
         def bind_order(connection: Any, call: Any) -> None:
             if (
@@ -457,7 +462,9 @@ class AutonomousResearch:
             )
         planner = self.gateway.ledger.get_call(planner_call_id)
         key = logical_key_from_route(planner.idempotency_key, planner.resource_pool)
-        candidates = self._register_discoveries(all_results, spread=":discovery-v1:" in key)
+        candidates = self._register_discoveries(
+            all_results, spread=":discovery-v1:" in key or key.endswith(":spread-v1")
+        )
         sources = [
             self.sources.get(source_id, subject_id=self.subject_id) for source_id in candidates
         ]

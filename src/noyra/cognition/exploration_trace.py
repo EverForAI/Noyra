@@ -14,6 +14,7 @@ from noyra.core.types import content_hash, strict_json_loads
 from noyra.learning.outcomes import OutcomeEvaluator
 from noyra.world.prediction import PredictionStore
 
+from .discovery import host_key
 from .metacognition import MetacognitiveControl
 from .research import AutonomousResearch
 from .work_usage import CognitiveWorkUsageProjection
@@ -116,6 +117,8 @@ def research_trend(c: sqlite3.Connection, subject: str, deadline: float) -> dict
     contents: set[str] = set()
     pending: list[datetime] = []
     stamps: list[datetime] = []
+    hosts: Counter[str] = Counter()
+    productive = 0
     waiting = unverified = clean = unprocessed = 0
     for outcome in rows[:TREND_LIMIT]:
         if time.monotonic() >= deadline:
@@ -144,9 +147,10 @@ def research_trend(c: sqlite3.Connection, subject: str, deadline: float) -> dict
                     OutcomeEvaluator._evaluation_from_row(ev)
         if readings is None:
             unverified += 1
+        before = clean
         for read in readings or []:
             obs = c.execute(
-                "SELECT status,injection_signals_json FROM observations "
+                "SELECT status,injection_signals_json,canonical_url FROM observations "
                 "WHERE subject_id=? AND observation_id=?",
                 (subject, read["observation_id"]),
             ).fetchone()
@@ -156,6 +160,8 @@ def research_trend(c: sqlite3.Connection, subject: str, deadline: float) -> dict
                 clean += 1
                 contents.add(read["content_hash"])
                 unprocessed += int(obs["status"] == "new")
+                hosts[host_key(obs["canonical_url"])] += 1
+        productive += int(clean > before)
     if time.monotonic() >= deadline:
         raise TimeoutError
     return {
@@ -168,6 +174,9 @@ def research_trend(c: sqlite3.Connection, subject: str, deadline: float) -> dict
         "waiting": waiting,
         "unverified": unverified,
         "clean": clean,
+        "hosts": len(hosts),
+        "largest_host": max(hosts.values(), default=0),
+        "productive": productive,
         "distinct": len(contents),
         "unprocessed": unprocessed,
         "pending": len(pending),
@@ -202,6 +211,8 @@ def exploration_trace(
     waiting = 0
     by_goal: dict[str, set[str]] = {}
     incomplete: set[str] = set()
+    hosts: Counter[str] = Counter()
+    productive = 0
     analyzed_material: set[str] = set()
     all_material: set[str] = set()
     complete = history is not None and history.complete
@@ -227,7 +238,7 @@ def exploration_trace(
                 raise TimeoutError
             oid = read["observation_id"]
             obs = c.execute(
-                "SELECT status,injection_signals_json FROM observations "
+                "SELECT status,injection_signals_json,canonical_url FROM observations "
                 "WHERE subject_id=? AND observation_id=?",
                 (subject, oid),
             ).fetchone()
@@ -237,6 +248,7 @@ def exploration_trace(
                 continue
             clean += 1
             contents.add(read["content_hash"])
+            hosts[host_key(obs["canonical_url"])] += 1
             all_material.add(read["content_hash"])
             if obs["status"] != "analyzed":
                 continue
@@ -251,6 +263,7 @@ def exploration_trace(
             else:
                 forecasts += linked[0]
                 resolved += linked[1]
+        productive += int(bool(clean) and row["status"] != "waited")
         repeated = None
         if readings is None and goal:
             incomplete.add(goal)
@@ -310,6 +323,14 @@ def exploration_trace(
             "oldest_pending_at": min(pending).isoformat() if pending else None,
             "distinct": len(all_material),
             "analyzed_distinct": len(analyzed_material),
+            "hosts": len(hosts),
+            "largest_host": max(hosts.values(), default=0),
+            "productive": productive,
+            "tokens_per_analyzed": str(
+                sum(int(t["tokens"]) for t in traces) // len(analyzed_material)
+            )
+            if analyzed_material and all(t["verified"] and t["usage_complete"] for t in traces)
+            else None,
             "coverage": [
                 {
                     "reference": content_hash([subject, g])[:10],
@@ -324,3 +345,66 @@ def exploration_trace(
         },
         "runs": traces,
     }
+
+
+def inquiry_quality(c: sqlite3.Connection, subject: str, deadline: float) -> dict[str, Any]:
+    """Count recent private inquiries without exporting their identifiers or contents."""
+    from . import inquiry, research_topics
+    from .thought import IntrinsicThought
+
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    rows = c.execute(
+        "SELECT * FROM thought_agenda_items WHERE subject_id=? AND source_type='question' "
+        "AND source_id GLOB ? ORDER BY rowid DESC LIMIT ?",
+        (subject, research_topics.PREFIX + "*", LIMIT + 1),
+    ).fetchall()
+    goals = reviewed = reviews = counter = overlap = changes = withdrawals = 0
+    for row in rows[:LIMIT]:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        item = IntrinsicThought._agenda_from_row(row)
+        goal = c.execute(
+            "SELECT t.* FROM thought_episodes t WHERE t.subject_id=? AND t.agenda_id=? "
+            "AND t.created_goal_id IS NOT NULL ORDER BY t.rowid LIMIT 1",
+            (subject, item.agenda_id),
+        ).fetchone()
+        if goal:
+            episode = IntrinsicThought._episode_from_row(goal)
+            if not c.execute(
+                "SELECT 1 FROM goals WHERE subject_id=? AND goal_id=? AND origin='self'",
+                (subject, episode.created_goal_id),
+            ).fetchone():
+                raise IntegrityError("missing inquiry goal")
+            goals += 1
+        records = inquiry.history(c, subject, item.agenda_id)
+        reviewed += bool(records)
+        reviews += len(records)
+        prior = None
+        for record in records:
+            overlap += record["shared_origin_signal"] or record["repeated_origin_signal"]
+            counter += any(
+                e["relation"] == "counter" for h in record["hypotheses"] for e in h["evidence"]
+            )
+            states = record["states"]
+            changes += prior is not None and prior != states
+            withdrawals += any(
+                v == "withdrawn" and (not prior or prior[k] != "withdrawn")
+                for k, v in states.items()
+            )
+            prior = states
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    return dict(
+        status="ok",
+        limit=LIMIT,
+        questions=min(len(rows), LIMIT),
+        truncated=len(rows) > LIMIT,
+        with_goal=goals,
+        reviewed=reviewed,
+        reviews=reviews,
+        counter=counter,
+        overlap=overlap,
+        changes=changes,
+        withdrawals=withdrawals,
+    )

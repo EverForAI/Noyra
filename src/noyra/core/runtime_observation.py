@@ -569,6 +569,7 @@ class RuntimeObserver:
             "queue_sample": {"status": "unavailable"},
             "exploration": {"status": "unavailable"},
             "research_trend": {"status": "unavailable"},
+            "inquiry_quality": {"status": "unavailable"},
             "attention": None,
             "sleep": {"available": False},
             "evidence_capacity": {"available": False, "blocked": None, "blocking_tables": []},
@@ -1000,6 +1001,24 @@ class RuntimeObserver:
                 TimeoutError,
             ):
                 pass  # Older gaps must not erase the validated recent window.
+            try:
+                if time.monotonic() < deadline and connection.in_transaction:
+                    from noyra.cognition.exploration_trace import inquiry_quality
+
+                    result["inquiry_quality"] = inquiry_quality(
+                        connection, self.subject_id, deadline
+                    )
+            except (
+                sqlite3.Error,
+                IntegrityError,
+                KeyError,
+                ValueError,
+                TypeError,
+                OverflowError,
+                RecursionError,
+                TimeoutError,
+            ):
+                pass  # Optional private counts are not service health or research progress.
         except (OSError, sqlite3.Error, IntegrityError):
             # Incomplete queries never masquerade as zero usage or healthy state.
             pass

@@ -811,6 +811,36 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(report["reviews"]), epoch + 1)
             self.assertEqual(report["reviews"][-1]["states"], {"A": expected, "B": "untested"})
             self.assertEqual(thought.verify_integrity()["thought_episodes"], epoch + 2)
+        from noyra.cognition.exploration_trace import inquiry_quality
+        from noyra.core.runtime_observation import RuntimeObserver
+
+        with db.read_transaction() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            metrics = inquiry_quality(conn, self.subject_id, float("inf"))
+            self.assertEqual(
+                metrics,
+                dict(
+                    status="ok",
+                    limit=8,
+                    questions=1,
+                    truncated=False,
+                    with_goal=0,
+                    reviewed=1,
+                    reviews=3,
+                    counter=2,
+                    overlap=0,
+                    changes=2,
+                    withdrawals=1,
+                ),
+            )
+            self.assertEqual(inquiry_quality(conn, "different", float("inf"))["reviews"], 0)
+            with self.assertRaises(TimeoutError):
+                inquiry_quality(conn, self.subject_id, 0)
+            self.assertEqual(conn.total_changes, 0)
+        snapshot = RuntimeObserver(db.path, db.path.parent, self.subject_id).snapshot(
+            cognition_enabled=True, interval_seconds=30
+        )
+        self.assertEqual(snapshot["inquiry_quality"], metrics)
         with db.connection() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
             self.assertEqual(

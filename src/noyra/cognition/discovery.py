@@ -48,15 +48,18 @@ def exposure(connection: Any, subject: str) -> dict[str, int]:
     )
 
 
-def discovery_mode(connection: Any, subject: str) -> str:
+def discovery_policy(connection: Any, subject: str) -> tuple[str, bool]:
+    """Return the optional corrective prompt and whether the baseline is established."""
     stats = exposure(connection, subject)
-    if stats["observations"] < 8 or 4 * stats["largest_host"] < 3 * stats["observations"]:
-        return ""
+    if stats["observations"] < 8:
+        return "", False
+    if 4 * stats["largest_host"] < 3 * stats["observations"]:
+        return "", True
     turns = connection.execute(
         "SELECT count(*) FROM research_search_runs WHERE subject_id=? AND project_id IS NULL",
         (subject,),
     ).fetchone()[0]
-    return ("contrast", "primary", "adjacent")[turns % 3]
+    return ("contrast", "primary", "adjacent")[turns % 3], True
 
 
 def evidence_gaps(connection: Any, subject: str) -> list[dict[str, Any]]:
@@ -111,7 +114,8 @@ def low_yield_sources(connection: Any, subject: str) -> set[str]:
     return {source for source, samples in copies.items() if sum(samples[-6:]) >= 4}
 
 
-_UNREAD_SQL = """SELECT s.source_id,s.name FROM world_sources s JOIN world_source_revisions r
+_UNREAD_SQL = """SELECT s.source_id,s.name,s.created_at FROM world_sources s
+        JOIN world_source_revisions r
         ON r.source_id=s.source_id AND r.revision_number=s.current_revision
         WHERE s.subject_id=? AND s.status='candidate' AND s.current_revision=1
         AND r.reason IN ('autonomous api discovery; not yet read',
@@ -124,12 +128,22 @@ _UNREAD_SQL = """SELECT s.source_id,s.name FROM world_sources s JOIN world_sourc
 
 
 def unread_candidates(connection: Any, subject: str) -> list[tuple[str, str]]:
-    return [
-        (str(row[0]), str(row[1]))
-        for row in connection.execute(
-            _UNREAD_SQL + " ORDER BY s.created_at,s.source_id LIMIT 32", (subject,)
-        )
-    ]
+    # Keep both ends visible. In a long backlog, rotate the middle in
+    # 16-item pages by committed research round, never by wall-clock time.
+    # Only IDs and titles in the selected page leave SQLite.
+    rows = connection.execute(
+        "WITH eligible AS (" + _UNREAD_SQL + "), ranked AS ("
+        "SELECT source_id,name,row_number() OVER (ORDER BY created_at,source_id) AS n, "
+        "count(*) OVER () AS total FROM eligible), turns AS ("
+        "SELECT count(*) AS turn FROM research_search_runs "
+        "WHERE subject_id=? AND project_id IS NULL) "
+        "SELECT source_id,name FROM ranked CROSS JOIN turns "
+        "WHERE total<=32 OR n<=8 OR n>total-8 OR "
+        "(n-9+total-16-(turn*16)%max(1,total-16))%max(1,total-16)<16 "
+        "ORDER BY n LIMIT 32",
+        (subject, subject),
+    )
+    return [(str(row[0]), str(row[1])) for row in rows]
 
 
 def still_unread(connection: Any, subject: str, source_id: str) -> bool:

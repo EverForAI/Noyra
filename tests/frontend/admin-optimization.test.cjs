@@ -1557,6 +1557,26 @@ test("research window separates planned rest, repeated material, evidence and in
   assert.ok(!show().includes("已验收阶段 2"));
 });
 
+test("private inquiry and reading quality expose only bounded counts", () => {
+  const {sandbox} = observationContext();
+  const q = {status:"ok",limit:8,truncated:false,questions:2,with_goal:1,reviewed:1,reviews:3,counter:2,changes:2,overlap:1,withdrawals:1,topic:"private-value"};
+  const show = () => JSON.stringify(sandbox.inquiryQualityRows(q));
+  assert.match(show(),/候选目标.*涉及反证 2 轮.*变化 2 轮.*撤回假设 1 轮/);
+  assert.ok(!show().includes("private-value"));
+  q.changes = 3;
+  assert.match(show(),/未核全/);
+  const w = {hosts:2,largest_host:3,productive:2,distinct:3,analyzed_distinct:2,waiting:0,pending:0,coverage:[],tokens_per_analyzed:"151"};
+  const run = {verified:true,clean:2,usage_complete:true,usage:{partial:false},unsettled:0,tokens:"151"};
+  const render = () => JSON.stringify(sandbox.explorationWindowRows({window:w,runs:[run,run],suggested_only:0},{}));
+  assert.match(render(),/2\/2 轮.*75%.*1\/4 次.*151 Tokens/);
+  run.usage_complete=false;
+  assert.ok(!render().includes("151 Tokens"));
+  w.largest_host=4;
+  assert.ok(!render().includes("正文获取"));
+  run.verified=false;
+  assert.match(render(),/阅读回执不完整/);
+});
+
 test("longer research view does not add overlapping windows or infer missing evidence", () => {
   const {sandbox} = observationContext();
   const trend = {status:"ok",limit:32,runs:14,waiting:0,pending:1,unprocessed:3,clean:14,distinct:1,
