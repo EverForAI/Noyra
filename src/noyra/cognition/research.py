@@ -270,7 +270,10 @@ class AutonomousResearch:
         mode = ""
         if binding is None:
             if resume_prepared:
-                mode = planner_key.partition(":discovery-v1:")[2].partition(":")[0]
+                route = planner_key.partition(":discovery-v1:")
+                mode = route[2].partition(":")[0] if route[1] else ""
+                # spread-v1 is a recovery-only scheduling policy marker. It
+                # must not turn an already prepared legacy plan into a wait.
             else:
                 with self.database.connection() as connection:
                     mode, established = discovery_policy(connection, self.subject_id)
