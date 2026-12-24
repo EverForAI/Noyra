@@ -162,8 +162,10 @@ async def test_new_replay_incident_does_not_reset_the_rolling_day_allowance(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ownership", ["phase", "legacy", "independent"])
 async def test_recovery_exit_uses_the_same_real_project_dependency_wait_as_review(
     case: helpers.AutonomousProjectsTestCase,
+    ownership: str,
 ) -> None:
     from noyra.core.types import content_hash
     from test_a0_project_recovery import active
@@ -183,9 +185,9 @@ async def test_recovery_exit_uses_the_same_real_project_dependency_wait_as_revie
             "INSERT INTO research_search_runs(research_id,subject_id,planner_call_id,goal_id,"
             "idempotency_key,status,initial_method,final_method,query_hash,result_count,"
             "accepted_source_ids_json,rounds_json,plan_json,plan_hash,state_hash,"
-            "created_at,completed_at) "
+            "created_at,completed_at,project_id,phase_id) "
             "VALUES ('m2-dependency',?,?,?,'m2-dependency','no_results','browser','browser',?,0,"
-            "'[]','[]','{}',?,?,?,?)",
+            "'[]','[]','{}',?,?,?,?,?,?)",
             (
                 case.subject_id,
                 planner,
@@ -195,17 +197,35 @@ async def test_recovery_exit_uses_the_same_real_project_dependency_wait_as_revie
                 content_hash({}),
                 case.clock_value,
                 case.clock_value,
+                project.project_id if ownership == "phase" else None,
+                project.current_phase_id if ownership == "phase" else None,
             ),
         )
-    assert manager.pending_dependencies(project)
+        if ownership == "legacy":
+            manager._record_resource_use_connection(
+                c,
+                project.project_id,
+                "search",
+                1,
+                "research_run",
+                "m2-dependency",
+                case.clock_value,
+            )
+    # Sharing a goal alone must not put an independent search on the project's ledger.
+    manager._sync_resource_usage(project)
+    assert manager.pending_dependencies(project) is (ownership != "independent")
     recovery = AutonomyRecovery(
         case.kernel.database, case.subject_id, clock=lambda: case.clock_value
     )
     state = recovery.refresh()
     assert state is not None
-    assert not next(c for c in state["exit_conditions"] if c["code"] == "project_coordination")[
+    coordinated = next(c for c in state["exit_conditions"] if c["code"] == "project_coordination")[
         "satisfied"
     ]
+    if ownership == "independent":
+        assert coordinated
+        return
+    assert not coordinated
     manager.review_control.record(project, "waiting_dependencies")
     case.clock_value = (datetime.fromisoformat(case.clock_value) + timedelta(minutes=5)).isoformat()
     state = recovery.refresh()
