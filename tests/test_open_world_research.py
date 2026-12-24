@@ -91,7 +91,7 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         goal = goals.create_candidate(
             self.subject,
             GoalCandidate(
-                title="Investigate evidence",
+                title="Investigate marine measurements",
                 description="Compare public sources",
                 origin="self",
                 priority=0.7,
@@ -654,10 +654,98 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.verify_integrity(), 1)
         self.assertEqual(len(decision_provider.requests), 1)
 
+    async def test_forecast_gap_uses_resolved_error_not_confidence_alone(self) -> None:
+        from noyra.cognition.discovery import evidence_gaps
+        from noyra.world import PredictionProposal, PredictionStore
+
+        doc = await self.reader.fetch_trial(self.source)
+        store = ObservationStore(self.db)
+        obs, _ = store.ingest(self.subject, self.source.source_id, doc, candidate_trial=True)
+        assert obs is not None
+        store.mark(obs.observation_id, "analyzed", subject_id=self.subject)
+        predictions = PredictionStore(self.db)
+        evidence = (obs.observation_id,)
+        for probability in (0.9, 0.31, 0.3):
+            prediction = predictions.create(
+                self.subject,
+                PredictionProposal(
+                    statement=f"Gauge reading {probability}",
+                    probability=probability,
+                    target_at="2099-01-01T00:00:00+00:00",
+                    resolution_criteria="Gauge reading recorded",
+                ),
+                evidence_observation_ids=evidence,
+            )
+            with self.db.connection() as db:
+                self.assertEqual(evidence_gaps(db, self.subject), [])
+            predictions.resolve(
+                prediction.prediction_id,
+                outcome=True,
+                evidence_observation_ids=evidence,
+                rationale="Reading confirmed",
+            )
+            with self.db.connection() as db:
+                gaps = evidence_gaps(db, self.subject)
+                self.assertEqual(len(gaps), int(probability == 0.3))
+                self.assertEqual(evidence_gaps(db, "other"), [])
+        self.assertIn("Gauge reading 0.3", gaps[0]["topic"])
+
+    async def test_withdrawn_lead_is_not_replaced_on_plan_recovery(self) -> None:
+        from dataclasses import replace
+
+        self.grant()
+        worker, provider = self.researcher(reads=2)
+        lead = worker.explorer.candidate("https://older.example/item", self.goal.title, "browser")
+        assert lead is not None
+        doc = await self.reader.fetch_trial(self.source)
+        store = ObservationStore(self.db)
+        for n in range(8):
+            body = f"Previous observation {n}"
+            store.ingest(
+                self.subject,
+                self.source.source_id,
+                replace(doc, content=body, content_hash=content_hash(body)),
+                candidate_trial=True,
+            )
+        self.requests.clear()
+        with (
+            patch.object(worker, "_execute_plan", side_effect=RuntimeError("interrupt")),
+            self.assertRaises(RuntimeError),
+        ):
+            await worker.run_due()
+        with self.db.connection() as db:
+            key = db.execute(
+                "SELECT idempotency_key FROM model_calls WHERE subject_id=? "
+                "AND purpose LIKE 'research_plan:%'",
+                (self.subject,),
+            ).fetchone()[0]
+            self.assertIn(":lead:" + lead.source_id + ":", key)
+        self.sources.revise(
+            lead.source_id,
+            subject_id=self.subject,
+            trust_score=0.1,
+            status="candidate",
+            reason="autonomous reading hold; defer this source",
+        )
+        other = worker.explorer.candidate(
+            "https://replacement.example/item", self.goal.title, "api"
+        )
+        assert other is not None
+        resumed, _ = self.researcher(reads=2, provider=provider)
+        self.assertEqual(await resumed.run_due(), "research_accepted")
+        self.assertEqual(self.requests, [self.source.url])
+        self.assertEqual(len(self.search_requests), 1)
+        self.assertEqual(resumed.verify_integrity(), 1)
+
     async def test_unread_lead_replay_and_gap(self) -> None:
         from dataclasses import replace
 
-        from noyra.cognition.discovery import evidence_gaps, low_yield_sources, unread_lead
+        from noyra.cognition.discovery import (
+            evidence_gaps,
+            low_yield_sources,
+            unread_candidates,
+            unread_lead,
+        )
         from noyra.world import ClaimProposal, WorldClaimStore
 
         self.grant()
@@ -703,13 +791,16 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             reason="conflicting report",
         )
         with self.db.connection() as db:
+            shortlist = unread_candidates(db, self.subject)
             self.assertEqual(low_yield_sources(db, self.subject), {mirror.source_id})
             self.assertEqual(len(evidence_gaps(db, self.subject)), 1)
             self.assertEqual(
-                unread_lead(db, self.subject, self.goal.title, self.goal.description),
+                unread_lead(shortlist, self.goal.title, self.goal.description),
                 lead.source_id,
             )
-            self.assertIsNone(unread_lead(db, self.subject, "Other topic", "Unrelated"))
+            self.assertIsNone(
+                unread_lead(shortlist, "Investigate evidence", "Compare public sources")
+            )
         self.requests.clear()
         with (
             patch.object(worker, "_commit", side_effect=RuntimeError("interrupt")),
@@ -767,6 +858,10 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             worker, provider = self.researcher(reads=2)
             from noyra.cognition import IntrinsicThought
 
+            same_host = worker.explorer.candidate(
+                "https://first.example/older", self.goal.title, "browser"
+            )
+            assert same_host is not None
             thought = IntrinsicThought(
                 self.db, self.subject, worker.gateway, CognitionSettings(enabled=True)
             )

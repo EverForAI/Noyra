@@ -39,7 +39,7 @@ from ._integrity import (
 )
 from .attention import attention_batch
 from .decision_evidence import DecisionValidationError, rejection_receipt
-from .discovery import evidence_gaps, exposure, unread_lead
+from .discovery import evidence_gaps, exposure, unread_candidates, unread_lead
 from .result_kinds import committed_result
 from .settings import CognitionSettings
 from .thought_context import escape_context_data, fit_context
@@ -891,9 +891,10 @@ class IntrinsicThought:
                     (self.subject_id,),
                 ).fetchone()
             ):
+                shortlist = unread_candidates(connection, self.subject_id)
                 for reflection in questions[:2]:
                     for question in json.loads(reflection["unresolved_questions_json"])[:2]:
-                        lead = unread_lead(connection, self.subject_id, str(question)[:400], "")
+                        lead = unread_lead(shortlist, str(question)[:400], "")
                         if lead:
                             gaps.append(
                                 dict(

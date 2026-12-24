@@ -3,24 +3,23 @@
 from __future__ import annotations
 
 from collections import Counter
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
-from noyra.research import SearchResult
+_T = TypeVar("_T")
 
 
 def host_key(url: str) -> str:
     return (urlsplit(url).hostname or "").rstrip(".").removeprefix("www.")
 
 
-def spread_results(
-    items: list[tuple[str, SearchResult, str]],
-) -> list[tuple[str, SearchResult, str]]:
+def spread_results(items: list[_T], url_of: Callable[[_T], str]) -> list[_T]:
     """Keep the best hit, then visit each host before its second URL, stably."""
     counts: Counter[str] = Counter()
 
-    def depth(item: tuple[str, SearchResult, str]) -> int:
-        host = host_key(item[0])
+    def depth(item: _T) -> int:
+        host = host_key(url_of(item))
         counts[host] += 1
         return counts[host]
 
@@ -64,13 +63,15 @@ def evidence_gaps(connection: Any, subject: str) -> list[dict[str, Any]]:
     """Bounded private reflection, never a search query or authorization."""
     from noyra.core.types import content_hash
 
+    # Match the squared-error calculation in PredictionStore even at the
+    # boundary: 0.70 squared in binary floating point is just below 0.49.
     questions = []
     for kind, query, prompt in (
         (
             "forecast",
             "SELECT prediction_id,statement FROM predictions WHERE subject_id=? "
             "AND status='resolved' "
-            "AND brier_score>=0.49 ORDER BY resolved_at DESC,prediction_id LIMIT 1",
+            "AND brier_score>=0.70*0.70 ORDER BY resolved_at DESC,prediction_id LIMIT 1",
             "A forecast was substantially off. Which assumption needs checking?",
         ),
         (
@@ -110,7 +111,36 @@ def low_yield_sources(connection: Any, subject: str) -> set[str]:
     return {source for source, samples in copies.items() if sum(samples[-6:]) >= 4}
 
 
-def unread_lead(connection: Any, subject: str, title: str, description: str) -> str | None:
+_UNREAD_SQL = """SELECT s.source_id,s.name FROM world_sources s JOIN world_source_revisions r
+        ON r.source_id=s.source_id AND r.revision_number=s.current_revision
+        WHERE s.subject_id=? AND s.status='candidate' AND s.current_revision=1
+        AND r.reason IN ('autonomous api discovery; not yet read',
+        'autonomous browser discovery; not yet read','autonomous model discovery; not yet read')
+        AND NOT EXISTS (SELECT 1 FROM world_poll_state p WHERE p.source_id=s.source_id)
+        AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.source_id=s.source_id)
+        AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.subject_id=s.subject_id
+            AND a.action_type='web_read' AND a.target=s.url)
+        """
+
+
+def unread_candidates(connection: Any, subject: str) -> list[tuple[str, str]]:
+    return [
+        (str(row[0]), str(row[1]))
+        for row in connection.execute(
+            _UNREAD_SQL + " ORDER BY s.created_at,s.source_id LIMIT 32", (subject,)
+        )
+    ]
+
+
+def still_unread(connection: Any, subject: str, source_id: str) -> bool:
+    # A prepared call must revalidate the original source, not today's shortlist.
+    return (
+        connection.execute(_UNREAD_SQL + " AND s.source_id=?", (subject, source_id)).fetchone()
+        is not None
+    )
+
+
+def unread_lead(rows: list[tuple[str, str]], title: str, description: str) -> str | None:
     """Choose at most one previously discovered page related to the current interest."""
     import re
 
@@ -124,6 +154,9 @@ def unread_lead(connection: Any, subject: str, title: str, description: str) -> 
             "report",
             "public",
             "source",
+            "sources",
+            "investigate",
+            "compare",
             "evidence",
             "research",
             "study",
@@ -134,19 +167,6 @@ def unread_lead(connection: Any, subject: str, title: str, description: str) -> 
         return words
 
     interest = terms(title + " " + description[:700])
-    rows = connection.execute(
-        """SELECT s.source_id,s.name FROM world_sources s JOIN world_source_revisions r
-        ON r.source_id=s.source_id AND r.revision_number=s.current_revision
-        WHERE s.subject_id=? AND s.status='candidate' AND s.current_revision=1
-        AND r.reason IN ('autonomous api discovery; not yet read',
-        'autonomous browser discovery; not yet read','autonomous model discovery; not yet read')
-        AND NOT EXISTS (SELECT 1 FROM world_poll_state p WHERE p.source_id=s.source_id)
-        AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.source_id=s.source_id)
-        AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.subject_id=s.subject_id
-            AND a.action_type='web_read' AND a.target=s.url)
-        ORDER BY s.created_at,s.source_id LIMIT 32""",
-        (subject,),
-    )
     for sid, name in rows:
         if len(terms(name) & interest) >= 2:
             return str(sid)

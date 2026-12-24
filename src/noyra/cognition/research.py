@@ -43,7 +43,13 @@ from noyra.world import SafeWebReader, SourceRegistry, canonical_public_url
 from noyra.world.errors import UnsafeSourceError
 
 from ._integrity import durable_boundary, durable_int, durable_json, durable_string_list
-from .discovery import discovery_mode, spread_results, unread_lead
+from .discovery import (
+    discovery_mode,
+    spread_results,
+    still_unread,
+    unread_candidates,
+    unread_lead,
+)
 from .goal_evidence import pin_trigger, world_trigger
 from .research_reading import ResearchReading
 from .result_kinds import committed_result
@@ -270,7 +276,9 @@ class AutonomousResearch:
                     mode = discovery_mode(connection, self.subject_id)
                     lead = (
                         unread_lead(
-                            connection, self.subject_id, goals[0].title, goals[0].description
+                            unread_candidates(connection, self.subject_id),
+                            goals[0].title,
+                            goals[0].description,
                         )
                         if mode and self.settings.max_research_reads_per_run >= 2
                         else None
@@ -474,18 +482,11 @@ class AutonomousResearch:
                             f"research-trial:{planner_call_id}:" + content_hash(source.url),
                         ),
                     ).fetchone()
-                    fresh = (
-                        source.status == "candidate"
-                        and source.current_revision == 1
-                        and not db.execute(
-                            "SELECT 1 FROM world_poll_state WHERE source_id=? UNION ALL "
-                            "SELECT 1 FROM actions WHERE subject_id=? AND action_type='web_read' "
-                            "AND target=? LIMIT 1",
-                            (sid, self.subject_id, source.url),
-                        ).fetchone()
-                    )
-                    if previous or fresh:
+                    if previous or still_unread(db, self.subject_id, sid):
+                        # Preserve the top hit and spread again: the lead may
+                        # duplicate any host in the budgeted reading window.
                         sources.insert(1, source)
+                        sources = spread_results(sources, lambda item: item.url)
         assert plan.query is not None
         readings, decisions, attempts = await self.reading.run(
             sources,
@@ -1043,7 +1044,9 @@ class AutonomousResearch:
                 continue
             seen.add(url)
             unique.append((url, result, method))
-        for url, result, method in spread_results(unique) if spread else unique:
+        for url, result, method in (
+            spread_results(unique, lambda item: item[0]) if spread else unique
+        ):
             record = self.explorer.candidate(url, result.title, method)
             if record is None:
                 continue
