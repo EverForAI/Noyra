@@ -14,6 +14,8 @@ from noyra.model.ledger import ModelLedger
 
 RECEIPT_FORMAT = "noyra-intrinsic-decision/v1"
 REJECTION_CODES = {
+    "thought inquiry lacks live evidence": "thought_inquiry_evidence_missing",
+    "thought inquiry duplicates a live goal": "thought_inquiry_duplicate_goal",
     "thought repeats an existing result": "thought_duplicate_result",
     "thought goal daily limit reached": "thought_goal_daily_limit",
     "thought goal lacks current affect support": "thought_affect_missing",

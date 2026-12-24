@@ -140,34 +140,46 @@ def still_unread(connection: Any, subject: str, source_id: str) -> bool:
     )
 
 
-def unread_lead(rows: list[tuple[str, str]], title: str, description: str) -> str | None:
-    """Choose at most one previously discovered page related to the current interest."""
+def topic_terms(text: str) -> set[str]:
     import re
 
-    def terms(text: str) -> set[str]:
-        words = set(re.findall(r"[a-z0-9]{4,}", text.casefold())) - {
-            "this",
-            "that",
-            "with",
-            "from",
-            "about",
-            "report",
-            "public",
-            "source",
-            "sources",
-            "investigate",
-            "compare",
-            "evidence",
-            "research",
-            "study",
-            "data",
-        }
-        for run in re.findall(r"[\u4e00-\u9fff]+", text):
-            words.update(run[i : i + 2] for i in range(len(run) - 1))
-        return words
+    words = set(re.findall(r"[a-z0-9]{4,}", text.casefold())) - {
+        "what",
+        "when",
+        "where",
+        "which",
+        "would",
+        "should",
+        "does",
+        "could",
+        "these",
+        "their",
+        "this",
+        "that",
+        "with",
+        "from",
+        "about",
+        "report",
+        "public",
+        "source",
+        "sources",
+        "investigate",
+        "compare",
+        "evidence",
+        "research",
+        "study",
+        "data",
+    }
+    for run in re.findall(r"[\u4e00-\u9fff]+", text):
+        words.update(run[i : i + 2] for i in range(len(run) - 1))
+    return words
 
-    interest = terms(title + " " + description[:700])
+
+def unread_lead(rows: list[tuple[str, str]], title: str, description: str) -> str | None:
+    """Choose at most one previously discovered page related to the current interest."""
+
+    interest = topic_terms(title + " " + description[:700])
     for sid, name in rows:
-        if len(terms(name) & interest) >= 2:
+        if len(topic_terms(name) & interest) >= 2:
             return str(sid)
     return None

@@ -29,6 +29,7 @@ from noyra.model.errors import (
 )
 from noyra.sleep import FatigueTracker
 
+from . import research_topics
 from ._integrity import (
     durable_bool,
     durable_boundary,
@@ -397,6 +398,10 @@ class IntrinsicThought:
             # Existing known evidence can be settled or recovered even when
             # today's budget is exhausted.
             return AgendaExecutionCheck(agenda_id, "eligible", agenda)
+        if agenda.source_id.startswith(research_topics.PREFIX):
+            with self.database.read_transaction() as connection:
+                if len(research_topics.anchors(connection, self.subject_id, agenda_id)) != 2:
+                    return AgendaExecutionCheck(agenda_id, "source_terminal", agenda)
         if allow_new_calls is None:
             allow_new_calls = self._calls_today() < self.settings.max_thought_model_calls_per_day
         if not allow_new_calls:
@@ -540,6 +545,7 @@ class IntrinsicThought:
             # The observed condition and its transition share one serialized
             # snapshot. No provider/model/advisory calls occur in discovery.
             self._retire_terminal_goal_agendas(connection, now)
+            self._retire_stale_inquiries(connection, now)
             candidates = self._agenda_candidates(connection=connection)
             unique: dict[tuple[str, str], dict[str, Any]] = {}
             for candidate in candidates:
@@ -547,7 +553,7 @@ class IntrinsicThought:
             candidates = list(unique.values())
             absence_key = self._absence_source_id()
             if not any(candidate["source_id"] == absence_key for candidate in candidates):
-                self._resolve_absence_agenda(connection, absence_key, now)
+                self._resolve_question(connection, absence_key, now, _ABSENCE_CLEARED_REASON)
             existing_agendas: dict[tuple[str, str], Any] = {}
             identities = [(str(c["source_type"]), str(c["source_id"])) for c in candidates]
             for offset in range(0, len(identities), 128):
@@ -609,13 +615,18 @@ class IntrinsicThought:
                         old_no_change=0,
                         new_no_change=0,
                         cooldown_until=None,
-                        reason="intrinsic attention source discovered",
+                        reason=candidate.get(
+                            "inquiry_receipt", "intrinsic attention source discovered"
+                        ),
                         created_at=now,
                     )
                     continue
                 status = str(existing["status"])
                 cooldown_until = existing["cooldown_until"]
                 resumed = False
+                if status == "resolved" and "inquiry_receipt" in candidate:
+                    # Only follow_up can issue a new pair after the resolution cutoff.
+                    status, cooldown_until = "open", None
                 if (
                     status == "resolved"
                     and candidate["source_type"] == "question"
@@ -689,7 +700,7 @@ class IntrinsicThought:
                     reason=(
                         _ABSENCE_RETURNED_REASON
                         if resumed
-                        else "intrinsic attention source recurred"
+                        else candidate.get("inquiry_receipt", "intrinsic attention source recurred")
                     ),
                     created_at=now,
                 )
@@ -703,7 +714,22 @@ class IntrinsicThought:
             }
         )
 
-    def _resolve_absence_agenda(self, connection: Any, source_id: str, now: str) -> None:
+    def _retire_stale_inquiries(self, connection: Any, now: str) -> None:
+        rows = connection.execute(
+            "SELECT agenda_id,source_id FROM thought_agenda_items WHERE subject_id=? "
+            "AND status IN ('open','cooling') AND source_type='question' AND source_id GLOB ?",
+            (self.subject_id, research_topics.PREFIX + "*"),
+        ).fetchall()
+        for agenda_id, source_id in rows:
+            if len(research_topics.anchors(connection, self.subject_id, agenda_id)) == 2:
+                continue
+            # Never close over an unsettled model call or a prepared recovery.
+            number, _ = self.rounds._current(connection, agenda_id)
+            calls, blocked = self.rounds._calls(connection, agenda_id, number)
+            if not calls and not blocked:
+                self._resolve_question(connection, source_id, now, "inquiry evidence withdrawn")
+
+    def _resolve_question(self, connection: Any, source_id: str, now: str, reason: str) -> None:
         row = connection.execute(
             "SELECT * FROM thought_agenda_items WHERE subject_id=? "
             "AND source_type='question' AND source_id=? AND status IN ('open','cooling')",
@@ -739,7 +765,7 @@ class IntrinsicThought:
             old_no_change=agenda.consecutive_no_change,
             new_no_change=agenda.consecutive_no_change,
             cooldown_until=agenda.cooldown_until,
-            reason=_ABSENCE_CLEARED_REASON,
+            reason=reason,
             created_at=now,
         )
 
@@ -880,8 +906,17 @@ class IntrinsicThought:
                 (self.subject_id,),
             ).fetchall()
             relationships = context_rows(connection, relationships, self.subject_id)
+            feedback = {
+                goal["goal_id"]: research_topics.research_feedback(
+                    connection, self.subject_id, goal["goal_id"]
+                )
+                for goal in goals
+            }
             coverage = exposure(connection, self.subject_id)
             gaps = evidence_gaps(connection, self.subject_id)
+            inquiry = research_topics.follow_up(connection, self.subject_id, self.clock())
+            if inquiry is not None:
+                gaps.append(inquiry)
             # This is a private question, not a goal, permission or outbound query.
             # Prefer the subject's own unresolved questions over a generic prompt.
             if (
@@ -960,7 +995,7 @@ class IntrinsicThought:
                 {
                     "source_type": "goal",
                     "source_id": row["goal_id"],
-                    "topic": f"Goal tension: {row['title']}",
+                    "topic": f"Goal tension: {row['title']}" + feedback[row["goal_id"]],
                     "urgency": min(1.0, float(row["priority"]) * (1 - float(row["progress"]))),
                     "novelty": max(0.1, 1 - float(row["progress"])),
                     "emotional_weight": emotional,
@@ -1060,6 +1095,14 @@ class IntrinsicThought:
                 "ORDER BY occurred_at DESC, event_id DESC LIMIT 48",
                 (self.subject_id,),
             ).fetchall()
+            pinned: set[str] = set()
+            if agenda.source_id.startswith(research_topics.PREFIX):
+                anchors = research_topics.anchors(connection, self.subject_id, agenda.agenda_id)
+                pinned = {row["event_id"] for row in anchors}
+                event_rows = [
+                    *anchors,
+                    *(row for row in event_rows if row["event_id"] not in pinned),
+                ][:48]
             memory_rows = connection.execute(
                 "SELECT memory_id, memory_type, content, salience, confidence FROM memories "
                 "WHERE subject_id = ? AND status = 'active' "
@@ -1123,6 +1166,10 @@ class IntrinsicThought:
                 else self.advisory_provider(8)
             ),
         }
+        if agenda.source_id.startswith(research_topics.PREFIX):
+            for item in payload["events"]:
+                if item["event_id"] in pinned:
+                    item["inquiry_lead"] = True
         serialized = fit_context(payload, self.settings.max_thought_context_chars)
         source_payload = {key: value for key, value in payload.items() if key != "recent_attempts"}
         return _ThoughtContext(
@@ -1160,7 +1207,16 @@ class IntrinsicThought:
             "Avoid repeating prior "
             "wording without a material new insight. Return only the requested structured object."
         )
-        if "context_projection" in json.loads(context.serialized):
+        payload = json.loads(context.serialized)
+        if any(event.get("inquiry_lead") is True for event in payload.get("events", [])):
+            system += (
+                " This follow-up comes from a prior private question. The first marked leads "
+                "are lexical matches, not confirmation or proof of independence. Compare rival "
+                "hypotheses, identify a falsifying observation, and weigh expected information "
+                "gain against effort. Prefer an existing goal. Propose a candidate only if "
+                "testable, citing a marked lead. Record the next unresolved question or stop."
+            )
+        if "context_projection" in payload:
             system += (
                 " A context_projection marks shortened descriptions; "
                 "omitted details remain unknown."
@@ -1292,6 +1348,23 @@ class IntrinsicThought:
                 if parent is None or parent["status"] not in _CONTINUABLE_GOAL_STATUSES:
                     raise IntrinsicThoughtValidationError("thought agenda no longer executable")
             if proposal.goal_candidate is not None:
+                if context.agenda.source_id.startswith(research_topics.PREFIX):
+                    leads = research_topics.anchors(
+                        connection, self.subject_id, context.agenda.agenda_id
+                    )
+                    if len(leads) != 2 or not set(proposal.source_event_ids).intersection(
+                        row["event_id"] for row in leads
+                    ):
+                        raise IntrinsicThoughtValidationError("thought inquiry lacks live evidence")
+                    if research_topics.duplicate_goal(
+                        connection,
+                        self.subject_id,
+                        proposal.goal_candidate.title,
+                        proposal.goal_candidate.description,
+                    ):
+                        raise IntrinsicThoughtValidationError(
+                            "thought inquiry duplicates a live goal"
+                        )
                 live_affect = self._goal_affect_connection(connection, proposal.goal_candidate)
                 if live_affect is None:
                     raise IntrinsicThoughtValidationError(

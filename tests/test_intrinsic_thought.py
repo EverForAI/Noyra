@@ -697,6 +697,178 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM goals").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
 
+    def record_reading(self: Self, host: str, body: str, *, analyzed: bool = True) -> str:
+        from noyra.world import FetchedDocument, ObservationStore, SourceRegistry
+
+        db = self.kernel.database
+        url = f"https://{host}.example/{content_hash(body)[:10]}"
+        source = SourceRegistry(db).register(self.subject_id, host, url, "web")
+        doc = FetchedDocument(
+            url, None, body, content_hash(body), "text/plain", (), None, None, self.clock_value
+        )
+        store = ObservationStore(db)
+        observation, created = store.ingest(
+            self.subject_id, source.source_id, doc, candidate_trial=True
+        )
+        assert observation is not None and created
+        if analyzed:
+            store.mark(observation.observation_id, "analyzed", subject_id=self.subject_id)
+        return observation.event_id
+
+    async def test_inquiry_three_weeks_of_restarts_and_new_evidence(self: Self) -> None:
+        from noyra.cognition.research_topics import PREFIX
+
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        gateway, provider = self.gateway(
+            [
+                self.proposal(ids, next_question=question),
+                self.proposal(ids, disposition="resolve", next_question=None),
+                self.proposal(
+                    ids, disposition="abandon", next_question=None, insight="Not useful now."
+                ),
+            ]
+        )
+
+        def reopen() -> IntrinsicThought:
+            return IntrinsicThought(
+                self.kernel.database,
+                self.subject_id,
+                gateway,
+                self.settings(),
+                clock=lambda: self.clock_value,
+            )
+
+        thought = reopen()
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        first = self.record_reading("alpha", "tidal gauges first PRIVATE_BODY")
+        self.record_reading("beta", "tidal gauges first PRIVATE_BODY")
+        self.record_reading("alpha", "tidal baseline only")
+        self.record_reading("gamma", "tidal gauges pending", analyzed=False)
+        thought._refresh_agenda()
+        self.assertFalse(any(a.source_id.startswith(PREFIX) for a in thought.agenda()))
+        second = self.record_reading("beta", "tidal gauges drift over time")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.source_id.startswith(PREFIX)]
+        self.assertEqual(item.topic, question)
+        payload = json.loads(thought._context(item).serialized)
+        self.assertEqual(
+            {e["event_id"] for e in payload["events"] if e.get("inquiry_lead")}, {first, second}
+        )
+        self.assertNotIn("PRIVATE_BODY", str(payload))
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_resolve"
+        )
+        for day in range(1, 22):
+            self.clock_value = (
+                datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+            ).isoformat()
+            if day in (7, 14, 21):
+                self.record_reading("alpha", f"tidal gauges drift update {day}")
+            if day in (14, 21):
+                self.record_reading("beta", f"tidal gauges drift review {day}")
+            thought = reopen()
+            thought._refresh_agenda()
+            (current,) = [a for a in thought.agenda() if a.source_id.startswith(PREFIX)]
+            self.assertEqual(current.agenda_id, item.agenda_id)
+            if day == 14:
+                self.assertEqual(current.status, "open")
+                self.assertEqual(
+                    await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_abandon"
+                )
+            else:
+                self.assertEqual(current.status, "resolved" if day < 14 else "abandoned")
+        self.assertEqual(len(provider.requests), 3)
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 3)
+
+    async def test_inquiry_withdrawal_prevents_new_call_and_releases_slot(self: Self) -> None:
+        from noyra.world import SourceRegistry
+
+        ids = self.establish_goal_and_affect()
+        gateway, provider = self.gateway(
+            [self.proposal(ids, next_question="How do tidal gauges drift?")]
+        )
+        thought = IntrinsicThought(
+            self.kernel.database,
+            self.subject_id,
+            gateway,
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        self.record_reading("alpha", "tidal gauges first")
+        event = self.record_reading("beta", "tidal gauges second")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.topic == "How do tidal gauges drift?"]
+        with self.kernel.database.connection() as db:
+            sid = db.execute(
+                "SELECT source_id FROM observations WHERE event_id=?", (event,)
+            ).fetchone()[0]
+        SourceRegistry(self.kernel.database).revise(
+            sid, subject_id=self.subject_id, trust_score=0.1, status="blocked", reason="withdrawn"
+        )
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_target_expired"
+        )
+        thought._refresh_agenda()
+        self.assertEqual(thought.inspect_agenda(item.agenda_id).status, "terminal")
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 1)
+
+    async def test_inquiry_requires_cited_lead_and_does_not_duplicate_goal(self: Self) -> None:
+        ids = self.establish_goal_and_affect()
+        event = self.record_reading("one", "海洋温度变化和洋流速度")
+        self.record_reading("two", "海洋温度观测数据")
+        cited = dict(ids, event_id=event)
+        goal: dict[str, object] = dict(
+            title="Measure ocean temperature",
+            description="Compare two stations.",
+            priority=0.65,
+            commitment=0.55,
+            motive_emotion="curiosity",
+            motive_target_type="world",
+            motive_target_id=None,
+        )
+        gateway, provider = self.gateway(
+            [
+                self.proposal(ids, next_question="海洋温度为何变化?"),
+                self.proposal(ids, goal_candidate=goal),
+                self.proposal(cited, goal_candidate=goal),
+                self.proposal(
+                    cited,
+                    insight="Another phrasing.",
+                    goal_candidate=dict(goal, title="MEASURE ocean temperature!"),
+                ),
+            ]
+        )
+        thought = IntrinsicThought(
+            self.kernel.database,
+            self.subject_id,
+            gateway,
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.topic == "海洋温度为何变化?"]
+        for result in ("rejected", "reflect", "rejected"):
+            self.clock_value = (
+                datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+            ).isoformat()
+            self.assertEqual(
+                await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_" + result
+            )
+        self.assertEqual(len(provider.requests), 4)
+        episode = thought.latest()
+        assert episode is not None and episode.created_goal_id is not None
+        self.assertEqual(
+            GoalStore(self.kernel.database).get(episode.created_goal_id).status, "candidate"
+        )
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 2)
+        with self.kernel.database.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM actions").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM goals").fetchone()[0], 2)
+
     def test_unresolved_sleep_question_becomes_agenda(self: Self) -> None:
         event = self.events.append(self.subject_id, "experience", "test", {"question": True})
         sleep = SleepEngine(self.kernel.database, self.subject_id)

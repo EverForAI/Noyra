@@ -1343,6 +1343,17 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             assert usage and usage["actual_goal_id"] == self.goal.goal_id
             assert usage["research_benefit"] == "candidate_sources_only"
             receipts.append(usage["research_id"])
+        from noyra.cognition import IntrinsicThought
+
+        thought = IntrinsicThought(
+            db, self.subject, research.gateway, CognitionSettings(enabled=True), clock=clock
+        )
+        thought._refresh_agenda()
+        by_goal = {
+            item.source_id: item.topic for item in thought.agenda() if item.source_type == "goal"
+        }
+        self.assertIn("not confirmation", by_goal[self.goal.goal_id])
+        self.assertNotIn("not confirmation", by_goal[second.goal_id])
         assert suggestions == [self.goal.goal_id, second.goal_id] * (steps // 2)
         assert len(set(receipts)) == steps
         assert goals.get(self.goal.goal_id).progress == goals.get(second.goal_id).progress == 0

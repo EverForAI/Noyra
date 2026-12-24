@@ -135,6 +135,32 @@ Ubuntu:
 ./scripts/audit-autonomous-research.sh
 ```
 
+## From private questions to research candidates
+
+Discovery is local. It considers the latest reflective or reframing episode of each open
+parent agenda (at most eight seeds from 32 recent episodes). An episode that already created
+a goal or came from a follow-up cannot seed another follow-up. The question must share at
+least two terms with **both** of two analyzed observations from different hosts and with
+different content hashes. The window contains up to 64 eligible observations. Matching uses
+short title and local text prefixes; archived bodies are not opened for scoring. Host diversity
+is not publisher independence, and lexical overlap is not an assessment of truth.
+
+The highest overlap pair gives one private agenda item per refresh, with at most three open
+or cooling follow-ups. Its revision records the parent thought, two event IDs and content
+hashes, not a copy of the pages. A resolved question can return at most twice while its seed
+is eligible, and only with two newly fetched, previously unused matches. Abandoned questions
+stay closed. Withdrawal stops new calls without discarding unsettled responses.
+
+The ordinary thought worker may decline, ask for a falsifying observation or propose a candidate.
+A proposal must cite a marked event, retain both eligible leads at commit, and pass the existing
+motivation and daily budget checks. A normalized title and description matching a live self-goal
+cannot create another one. This is not semantic deduplication. Only ordinary goal governance can
+activate the candidate. Discovery does not issue a query, give a tool permission or add a budget.
+
+After consecutive evaluated non-project searches for the actual goal, its private agenda can
+ask whether candidate links need verification or a failed method should change. These hints do
+not alter progress or confidence. Suggested but unselected goals do not inherit the outcomes.
+
 ## Verification boundary
 
 The B1 regression suite uses a fixed synthetic web world to exercise no-API search, cross-domain
