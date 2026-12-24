@@ -39,7 +39,7 @@ from ._integrity import (
 )
 from .attention import attention_batch
 from .decision_evidence import DecisionValidationError, rejection_receipt
-from .discovery import exposure
+from .discovery import evidence_gaps, exposure, unread_lead
 from .result_kinds import committed_result
 from .settings import CognitionSettings
 from .thought_context import escape_context_data, fit_context
@@ -881,6 +881,39 @@ class IntrinsicThought:
             ).fetchall()
             relationships = context_rows(connection, relationships, self.subject_id)
             coverage = exposure(connection, self.subject_id)
+            gaps = evidence_gaps(connection, self.subject_id)
+            # This is a private question, not a goal, permission or outbound query.
+            # Prefer the subject's own unresolved questions over a generic prompt.
+            if (
+                questions
+                and not connection.execute(
+                    "SELECT 1 FROM goals WHERE subject_id=? AND status='active' LIMIT 1",
+                    (self.subject_id,),
+                ).fetchone()
+            ):
+                for reflection in questions[:2]:
+                    for question in json.loads(reflection["unresolved_questions_json"])[:2]:
+                        lead = unread_lead(connection, self.subject_id, str(question)[:400], "")
+                        if lead:
+                            gaps.append(
+                                dict(
+                                    source_type="question",
+                                    source_id=content_hash([self.subject_id, "unread-gap", lead]),
+                                    topic=(
+                                        "An unread public lead may relate to this unresolved "
+                                        "question. Is there a testable gap worth exploring? "
+                                        "The lead is not evidence; do not assume it is true. "
+                                        + str(question)[:240]
+                                    ),
+                                    urgency=0.55,
+                                    novelty=0.78,
+                                    emotional_weight=0.25,
+                                )
+                            )
+                            break
+                    else:
+                        continue
+                    break
         candidates: list[dict[str, Any]] = []
         if not goals:
             candidates.append(
@@ -919,6 +952,7 @@ class IntrinsicThought:
                     "emotional_weight": 0.1,
                 }
             )
+        candidates.extend(gaps)
         for row in goals:
             emotional = min(1.0, abs(float(row["emotional_pressure"])))
             candidates.append(

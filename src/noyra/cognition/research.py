@@ -43,7 +43,7 @@ from noyra.world import SafeWebReader, SourceRegistry, canonical_public_url
 from noyra.world.errors import UnsafeSourceError
 
 from ._integrity import durable_boundary, durable_int, durable_json, durable_string_list
-from .discovery import discovery_mode, spread_results
+from .discovery import discovery_mode, spread_results, unread_lead
 from .goal_evidence import pin_trigger, world_trigger
 from .research_reading import ResearchReading
 from .result_kinds import committed_result
@@ -264,12 +264,21 @@ class AutonomousResearch:
         mode = ""
         if binding is None:
             if resume_prepared:
-                mode = planner_key.partition(":discovery-v1:")[2]
+                mode = planner_key.partition(":discovery-v1:")[2].partition(":")[0]
             else:
                 with self.database.connection() as connection:
                     mode = discovery_mode(connection, self.subject_id)
+                    lead = (
+                        unread_lead(
+                            connection, self.subject_id, goals[0].title, goals[0].description
+                        )
+                        if mode and self.settings.max_research_reads_per_run >= 2
+                        else None
+                    )
                 if mode:
                     planner_key += ":discovery-v1:" + mode
+                    if lead:
+                        planner_key += ":lead:" + lead + ":" + goals[0].goal_id
 
         def bind_order(connection: Any, call: Any) -> None:
             if (
@@ -444,6 +453,39 @@ class AutonomousResearch:
         sources = [
             self.sources.get(source_id, subject_id=self.subject_id) for source_id in candidates
         ]
+        # The ledger pins the lead across restarts. Do not substitute another
+        # candidate after a withdrawal, nor spend project or unknown-call work.
+        lead_key = key.partition(":lead:")[2]
+        if (
+            binding is None
+            and lead_key
+            and sources
+            and search_status == "succeeded"
+            and self.settings.max_research_reads_per_run >= 2
+        ):
+            sid, _, owner = lead_key.partition(":")
+            if owner == goal.goal_id and sid not in candidates:
+                with self.database.connection() as db:
+                    source = self.sources._load_connection(db, sid, subject_id=self.subject_id)
+                    previous = db.execute(
+                        "SELECT 1 FROM actions WHERE subject_id=? AND idempotency_key=?",
+                        (
+                            self.subject_id,
+                            f"research-trial:{planner_call_id}:" + content_hash(source.url),
+                        ),
+                    ).fetchone()
+                    fresh = (
+                        source.status == "candidate"
+                        and source.current_revision == 1
+                        and not db.execute(
+                            "SELECT 1 FROM world_poll_state WHERE source_id=? UNION ALL "
+                            "SELECT 1 FROM actions WHERE subject_id=? AND action_type='web_read' "
+                            "AND target=? LIMIT 1",
+                            (sid, self.subject_id, source.url),
+                        ).fetchone()
+                    )
+                    if previous or fresh:
+                        sources.insert(1, source)
         assert plan.query is not None
         readings, decisions, attempts = await self.reading.run(
             sources,

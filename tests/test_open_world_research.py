@@ -654,6 +654,76 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.verify_integrity(), 1)
         self.assertEqual(len(decision_provider.requests), 1)
 
+    async def test_unread_lead_replay_and_gap(self) -> None:
+        from dataclasses import replace
+
+        from noyra.cognition.discovery import evidence_gaps, low_yield_sources, unread_lead
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        self.grant()
+        worker, provider = self.researcher(reads=2)
+        title = "Investigate and compare marine measurements"
+        skipped = worker.explorer.candidate("https://skip.example/item", title, "browser")
+        assert skipped is not None
+        self.sources.revise(
+            skipped.source_id,
+            subject_id=self.subject,
+            trust_score=0.1,
+            status="candidate",
+            reason="autonomous reading abandon; fixture",
+        )
+        lead = worker.explorer.candidate("https://fresh.example/item", title, "api")
+        assert lead is not None
+        store = ObservationStore(self.db)
+        doc = await self.reader.fetch_trial(self.source)
+        mirror = self.sources.register(self.subject, "mirror", "https://mirror.example/item", "web")
+        for index in range(20):
+            body = f"Reading {index}"
+            for source in [self.source, mirror] if index < 4 else [self.source]:
+                obs, _ = store.ingest(
+                    self.subject,
+                    source.source_id,
+                    replace(doc, url=source.url, content=body, content_hash=content_hash(body)),
+                    candidate_trial=True,
+                )
+                assert obs is not None
+                store.mark(obs.observation_id, "analyzed", subject_id=self.subject)
+        assert obs is not None
+        claims = WorldClaimStore(self.db)
+        proposal = ClaimProposal(proposition="Test tidal observation", confidence=0.4)
+        record = claims.create(
+            self.subject, proposal, evidence_observation_ids=(obs.observation_id,)
+        )
+        claims.revise(
+            record.claim_id,
+            proposal,
+            subject_id=self.subject,
+            status="contested",
+            evidence_observation_ids=(obs.observation_id,),
+            reason="conflicting report",
+        )
+        with self.db.connection() as db:
+            self.assertEqual(low_yield_sources(db, self.subject), {mirror.source_id})
+            self.assertEqual(len(evidence_gaps(db, self.subject)), 1)
+            self.assertEqual(
+                unread_lead(db, self.subject, self.goal.title, self.goal.description),
+                lead.source_id,
+            )
+            self.assertIsNone(unread_lead(db, self.subject, "Other topic", "Unrelated"))
+        self.requests.clear()
+        with (
+            patch.object(worker, "_commit", side_effect=RuntimeError("interrupt")),
+            self.assertRaises(RuntimeError),
+        ):
+            await worker.run_due()
+        self.assertIn(lead.url, self.requests)
+        self.assertLessEqual(len(self.requests), 2)
+        before = list(self.requests)
+        reopened, _ = self.researcher(reads=2, provider=provider)
+        self.assertEqual(await reopened.run_due(), "research_accepted")
+        self.assertEqual(self.requests, before)
+        self.assertEqual(reopened.verify_integrity(), 1)
+
     async def test_concentrated_reading_spreads_before_cap_and_recovers(self) -> None:
         from dataclasses import replace
 

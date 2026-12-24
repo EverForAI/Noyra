@@ -655,6 +655,48 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(IntegrityError):
             cognition.verify_integrity()
 
+    def test_no_goal_discovers_unread_question_without_sending_or_promoting(self: Self) -> None:
+        from noyra.world import SourceRegistry
+
+        registry = SourceRegistry(self.kernel.database)
+        lead = registry.register(
+            self.subject_id,
+            "Tidal gauge comparison",
+            "https://sea.example/report",
+            "web",
+            reason="autonomous browser discovery; not yet read",
+        )
+        sleep = SleepEngine(self.kernel.database, self.subject_id)
+        run = sleep.start("subject_choice", "curiosity")
+        sleep.begin_reflection(run.sleep_id)
+        sleep.commit_reflection(
+            run.sleep_id,
+            SleepReflectionPlan(
+                summary="Unresolved measurements",
+                unresolved_questions=("How reliable are tidal gauge measurements?",),
+            ),
+        )
+        gateway, provider = self.gateway([])
+        for _ in range(2):
+            thought = IntrinsicThought(
+                self.kernel.database,
+                self.subject_id,
+                gateway,
+                self.settings(),
+                clock=lambda: self.clock_value,
+            )
+            thought._refresh_agenda()
+            self.assertEqual(
+                len([a for a in thought.agenda() if "unread public lead" in a.topic]), 1
+            )
+        self.assertFalse(provider.requests)
+        self.assertEqual(
+            registry.get(lead.source_id, subject_id=self.subject_id).status, "candidate"
+        )
+        with self.kernel.database.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM goals").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
+
     def test_unresolved_sleep_question_becomes_agenda(self: Self) -> None:
         event = self.events.append(self.subject_id, "experience", "test", {"question": True})
         sleep = SleepEngine(self.kernel.database, self.subject_id)
