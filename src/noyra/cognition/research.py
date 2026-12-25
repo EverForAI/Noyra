@@ -500,6 +500,7 @@ class AutonomousResearch:
         assert plan.query is not None
         readings, decisions, attempts = await self.reading.run(
             sources,
+            planned_at=planner.created_at,
             planner_call_id=planner_call_id,
             goal_id=goal.goal_id,
             query=plan.query,

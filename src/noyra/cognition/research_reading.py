@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -56,6 +57,7 @@ class ResearchReading:
         self,
         sources: list[SourceRecord],
         *,
+        planned_at: str,
         planner_call_id: str,
         goal_id: str,
         query: str,
@@ -68,7 +70,14 @@ class ResearchReading:
         visited: set[str] = set()
         attempts: list[dict[str, str | None]] = []
         initial_readings = await self._read_batch(
-            sources[:initial], planner_call_id, goal_id, binding, visited, budget, attempts
+            sources[:initial],
+            planned_at,
+            planner_call_id,
+            goal_id,
+            binding,
+            visited,
+            budget,
+            attempts,
         )
         readings.extend(initial_readings)
         links, choices = await self._choose(initial_readings, planner_call_id, goal_id, query, 1)
@@ -85,6 +94,7 @@ class ResearchReading:
         remaining = budget - len(visited)
         extra = await self._read_batch(
             linked + sources[initial:],
+            planned_at,
             planner_call_id,
             goal_id,
             binding,
@@ -109,6 +119,7 @@ class ResearchReading:
     async def _read_batch(
         self,
         sources: list[SourceRecord],
+        planned_at: str,
         planner_call_id: str,
         goal_id: str,
         binding: tuple[str, str, str] | None,
@@ -130,7 +141,10 @@ class ResearchReading:
                 goal_id=goal_id,
                 project_id=None if binding is None else binding[0],
                 phase_id=None if binding is None else binding[1],
-                now=self.clock(),
+                # Recovery must not turn a skipped source into a new network
+                # action just because its cooldown elapsed during downtime.
+                # A rolled-back live clock can only make admission stricter.
+                now=min(planned_at, self.clock(), key=datetime.fromisoformat),
                 cooldown_seconds=self.settings.source_refresh_seconds,
                 max_chars=self.settings.max_observation_chars,
             )

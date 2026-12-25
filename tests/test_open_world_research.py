@@ -699,6 +699,9 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         assert lead is not None
         doc = await self.reader.fetch_trial(self.source)
         store = ObservationStore(self.db)
+        # Historical samples must already be eligible when the plan is created.
+        past = datetime.fromisoformat(doc.fetched_at) - timedelta(minutes=5)
+        doc = replace(doc, fetched_at=past.isoformat())
         for n in range(8):
             body = f"Previous observation {n}"
             store.ingest(
@@ -833,18 +836,57 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
                 unread_lead(shortlist, "Investigate evidence", "Compare public sources")
             )
         self.requests.clear()
+        stamp = doc.fetched_at
+        worker.reading.clock = lambda: stamp
         with (
+            patch("noyra.model.ledger.utc_now", return_value=stamp),
             patch.object(worker, "_commit", side_effect=RuntimeError("interrupt")),
             self.assertRaises(RuntimeError),
         ):
             await worker.run_due()
-        self.assertIn(lead.url, self.requests)
-        self.assertLessEqual(len(self.requests), 2)
+        self.assertEqual(self.requests, [lead.url])
         before = list(self.requests)
         reopened, _ = self.researcher(reads=2, provider=provider)
+        later = (datetime.fromisoformat(stamp) + timedelta(hours=1)).isoformat()
+        reopened.reading.clock = lambda: later
         self.assertEqual(await reopened.run_due(), "research_accepted")
         self.assertEqual(self.requests, before)
+        replayed = reopened.latest()
+        assert replayed is not None
+        self.assertEqual(replayed.accepted_source_ids, (lead.source_id,))
+        self.assertEqual(
+            [r["status"] for r in self.rounds()[-1]["read_attempts"]], ["cooldown", "read"]
+        )
         self.assertEqual(reopened.verify_integrity(), 1)
+
+    async def test_unchanged_success_on_replay_is_not_accepted(self) -> None:
+        from dataclasses import replace
+
+        self.grant()
+        worker, provider = self.researcher(reads=1)
+        doc = await self.reader.fetch_trial(self.source)
+        past = datetime.fromisoformat(doc.fetched_at) - timedelta(minutes=5)
+        ObservationStore(self.db).ingest(
+            self.subject,
+            self.source.source_id,
+            replace(doc, fetched_at=past.isoformat()),
+            candidate_trial=True,
+        )
+        self.requests.clear()
+        with (
+            patch.object(worker, "_commit", side_effect=RuntimeError("interrupt")),
+            self.assertRaisesRegex(RuntimeError, "interrupt"),
+        ):
+            await worker.run_due()
+        self.assertEqual(self.requests, [self.source.url])
+        resumed, _ = self.researcher(reads=1, provider=provider)
+        self.assertEqual(await resumed.run_due(), "research_waited")
+        self.assertEqual(self.requests, [self.source.url])
+        record = resumed.latest()
+        assert record is not None
+        self.assertEqual(record.accepted_source_ids, ())
+        self.assertEqual(self.rounds()[-1]["read_attempts"][0]["status"], "unchanged")
+        self.assertEqual(resumed.verify_integrity(), 1)
 
     async def test_concentrated_reading_spreads_before_cap_and_recovers(self) -> None:
         from dataclasses import replace
