@@ -473,19 +473,7 @@ class AutonomousResearch:
         ]
         # The ledger pins the lead across restarts. Do not substitute another
         # candidate after a withdrawal, nor spend project or unknown-call work.
-        with self.database.connection() as replay_db:
-            replay_targets = {
-                str(row[0])
-                for row in replay_db.execute(
-                    "SELECT target FROM actions WHERE subject_id=? AND idempotency_key LIKE ? "
-                    "AND status='succeeded'",
-                    (self.subject_id, f"research-trial:{planner_call_id}:%"),
-                )
-            }
-        if replay_targets:
-            sources = [source for source in sources if source.url in replay_targets]
         lead_key = key.partition(":lead:")[2]
-        pinned_lead_id: str | None = None
         if (
             binding is None
             and lead_key
@@ -504,37 +492,15 @@ class AutonomousResearch:
                             f"research-trial:{planner_call_id}:" + content_hash(source.url),
                         ),
                     ).fetchone()
-                    run_has_reads = db.execute(
-                        "SELECT 1 FROM actions WHERE subject_id=? AND idempotency_key LIKE ? "
-                        "LIMIT 1",
-                        (self.subject_id, f"research-trial:{planner_call_id}:%"),
-                    ).fetchone()
-                    if (run_has_reads is None and previous) or (
-                        run_has_reads is None and still_unread(db, self.subject_id, sid)
-                    ):
-                        # Preserve the pinned lead across replay. If the lead is
-                        # active, do not let already-observed fallback pages
-                        # refill the same budget after an interrupted run.
-                        pinned_lead_id = sid
+                    if previous or still_unread(db, self.subject_id, sid):
+                        # Preserve the top hit and spread again: the lead may
+                        # duplicate any host in the budgeted reading window.
                         sources.insert(1, source)
                         sources = spread_results(sources, lambda item: item.url)
-        if pinned_lead_id is not None:
-            with self.database.connection() as db:
-                observed = {
-                    str(row[0])
-                    for row in db.execute(
-                        "SELECT DISTINCT source_id FROM observations WHERE subject_id=?",
-                        (self.subject_id,),
-                    )
-                }
-            sources = [
-                source
-                for source in sources
-                if source.source_id == pinned_lead_id or source.source_id not in observed
-            ]
         assert plan.query is not None
         readings, decisions, attempts = await self.reading.run(
             sources,
+            planned_at=planner.created_at,
             planner_call_id=planner_call_id,
             goal_id=goal.goal_id,
             query=plan.query,
@@ -552,7 +518,7 @@ class AutonomousResearch:
                 "read_attempts": attempts,
             }
         )
-        if accepted or replay_targets:
+        if accepted:
             status = "accepted"
         elif attempts and all(item["status"] in {"cooldown", "unchanged"} for item in attempts):
             status = "waited"
