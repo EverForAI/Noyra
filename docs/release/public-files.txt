@@ -575,6 +575,7 @@ src/noyra/cognition/supervisor.py
 src/noyra/cognition/thought.py
 src/noyra/cognition/thought_context.py
 src/noyra/cognition/thought_rounds.py
+src/noyra/cognition/topic_policy.py
 src/noyra/cognition/topic_system.py
 src/noyra/cognition/types.py
 src/noyra/cognition/work_usage.py

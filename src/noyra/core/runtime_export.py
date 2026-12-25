@@ -834,6 +834,11 @@ _OWNERSHIP_GRAPHS[132] = {
     "research_topic_links": _subject_rule(),
 }
 
+_OWNERSHIP_GRAPHS[133] = {
+    **_OWNERSHIP_GRAPHS[132],
+    "research_topic_edges": _subject_rule(),
+}
+
 
 @dataclass(frozen=True)
 class RuntimeExportArtifact:

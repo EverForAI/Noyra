@@ -70,3 +70,108 @@ def test_topic_lifecycle_does_not_reopen_terminal_or_mutate_history() -> None:
 def test_normalization_keeps_distinct_questions_distinct() -> None:
     assert normalize_question(" Why   do readings drift?! ") == "why do readings drift"
     assert fingerprint("s", "a") != fingerprint("s", "b")
+
+
+def test_topic_lineage_is_conservative_and_atomic() -> None:
+    from unittest.mock import patch
+
+    temp, kernel = case()
+    try:
+        db = kernel.database
+        store = ResearchTopicStore(db, "topic-test")
+        main = store.ensure_from_question("Why do tidal gauges drift?")
+        alias = store.ensure_from_question("What is the reason that tidal gauges drift?")
+        assert main == alias
+        assert (
+            store.ensure_from_question("Why do tidal gauges NOT drift?").topic_id != main.topic_id
+        )
+        assert (
+            store.ensure_from_question("Why do tidal gauges drift 2 meters?").topic_id
+            != main.topic_id
+        )
+        assert {kind for _, kind, _ in store.lineage(main.topic_id)} == {"merge", "related"}
+        zh = store.ensure_from_question("为何海洋温度变化?")
+        assert zh == store.ensure_from_question("为什么海洋温度变化?")
+        assert zh != store.ensure_from_question("为什么海洋温度不变化?")
+        assert zh != store.ensure_from_question("为什么海洋温度变化3度?")
+        before = store.list()
+        for invalid in (
+            "What drives tides and currents?",
+            "Why do waves change? Why do waves change?",
+        ):
+            with pytest.raises(ValueError):
+                store.split(invalid)
+        compound = "How do river currents change? What drives ocean salinity?"
+        with (
+            patch.object(store, "_edge", side_effect=RuntimeError("interrupt")),
+            pytest.raises(RuntimeError),
+        ):
+            store.split(compound)
+        assert store.list() == before
+        children = store.split(compound)
+        parent = store.ensure_from_question(compound)
+        assert parent.status == "evolving" and len(children) == 2
+        assert {t for _, kind, t in store.lineage(parent.topic_id) if kind == "split"} == {
+            c.topic_id for c in children
+        }
+        reopened = ResearchTopicStore(db, "topic-test")
+        assert reopened.split(compound) == children
+        assert reopened.ensure_from_question("What is the reason that tidal gauges drift?") == main
+        with pytest.raises(IntegrityError):
+            ResearchTopicStore(db, "other").lineage(parent.topic_id)
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"), db.transaction() as conn:
+            conn.execute("DELETE FROM research_topic_edges")
+        with db.connection() as conn:
+            for table in ("goals", "actions", "model_calls"):
+                assert not conn.execute(f"SELECT 1 FROM {table}").fetchone()
+        assert reopened.verify_integrity() == len(store.list())
+    finally:
+        kernel.close()
+        temp.cleanup()
+
+
+@pytest.mark.parametrize("version", [131, 132])
+def test_topic_migration_rollback_and_retry(tmp_path: Path, version: int) -> None:
+    from unittest.mock import patch
+
+    from noyra.core import database
+    from noyra.core.database import Database
+    from noyra.core.identity import IdentityStore
+
+    path = tmp_path / "upgrade.db"
+    with patch.object(database, "CURRENT_SCHEMA_VERSION", version):
+        old = Database(path, strict_schema_contract=True)
+        IdentityStore(old).ensure("topic-test", content_hash("topic"))
+        if version == 132:
+            from noyra.cognition.topic_system import ensure_topic_connection
+
+            with old.transaction() as conn:
+                before = ensure_topic_connection(
+                    conn,
+                    "topic-test",
+                    "What changes ocean salinity?",
+                    now="2026-01-01T00:00:00+00:00",
+                )
+    execute = Database._execute_sql_script
+
+    def interrupt(c: sqlite3.Connection, script: str) -> None:
+        execute(c, script)
+        if script == database.MIGRATIONS[version + 1]:
+            raise RuntimeError("interrupted upgrade")
+
+    with (
+        patch.object(Database, "_execute_sql_script", side_effect=interrupt),
+        pytest.raises(RuntimeError, match="interrupted upgrade"),
+    ):
+        Database(path)
+    old.assert_schema_contract()
+    upgraded = Database(path, strict_schema_contract=True)
+    topics = ResearchTopicStore(upgraded, "topic-test")
+    assert topics.verify_integrity() == int(version == 132)
+    if version == 132:
+        assert topics.list() == [before]
+    children = topics.split("What changes ocean salinity? Why do river gauges drift?")
+    assert len(children) == 2
+    reopened = ResearchTopicStore(Database(path, strict_schema_contract=True), "topic-test")
+    assert reopened.verify_integrity() == 3
+    assert reopened.list() == topics.list()

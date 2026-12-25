@@ -812,7 +812,10 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
 
             store = ResearchTopicStore(db, self.subject_id)
             (topic,) = store.list()
-            self.assertEqual(topic.current_revision, epoch + 2)
+            # Reopening invalidates prior eligibility before another review is committed.
+            self.assertEqual(topic.current_revision, 2 * epoch + 2)
+            self.assertAlmostEqual(topic.resource_cost, 0.10 + 450 / 32000)
+            self.assertGreater(topic.information_gain, topic.resource_cost)
             self.assertEqual(topic.conflict_score, 0.5 if epoch == 1 else 0.0)
             self.assertTrue(store.candidate_ready(topic.topic_id))
             self.assertEqual(store.verify_integrity(), 1)
@@ -857,6 +860,16 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                 ],
                 0,
             )
+
+        # A reviewed candidate without a fresh pair must not remain eligible forever.
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=7)
+        ).isoformat()
+        thought._refresh_agenda()
+        (parked,) = store.list()
+        self.assertEqual(parked.status, "deferred")
+        self.assertFalse(store.candidate_ready(parked.topic_id))
+        self.assertEqual(store.verify_integrity(), 1)
 
     async def test_notebook_recovery_does_not_apply_superseded_claims(self: Self) -> None:
         from noyra.world import ClaimProposal, WorldClaimStore
@@ -952,6 +965,117 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(review["states"]["A"], "untested")
         self.assertEqual(len(provider.requests), 3)
         self.assertEqual(thought.verify_integrity()["thought_episodes"], 2)
+
+    async def test_topic_budget_and_expensive_review_never_activate_a_goal(self: Self) -> None:
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        pair = [
+            self.inquiry_claim("alpha", "Bench evidence"),
+            self.inquiry_claim("beta", "Field evidence"),
+        ]
+        gateway, provider = self.gateway(
+            [
+                self.proposal(ids, next_question=question),
+                self.compare_claims(ids, pair, ("support", "counter")),
+            ]
+        )
+        db = self.kernel.database
+
+        def reopen(budget: int) -> IntrinsicThought:
+            return IntrinsicThought(
+                db,
+                self.subject_id,
+                gateway,
+                self.settings(max_thought_model_calls_per_day=budget),
+                clock=lambda: self.clock_value,
+            )
+
+        worker = reopen(8)
+        self.assertEqual(await worker.run_due(), "intrinsic_thought_reflect")
+        worker._refresh_agenda()
+        (agenda,) = [a for a in worker.agenda() if a.topic == question]
+        self.assertEqual(
+            await reopen(0).run_due(agenda_id=agenda.agenda_id), "intrinsic_thought_target_waiting"
+        )
+        self.assertEqual(len(provider.requests), 1)
+        with patch("noyra.cognition.topic_policy.effort", return_value=0.95):
+            self.assertEqual(
+                await worker.run_due(agenda_id=agenda.agenda_id), "intrinsic_thought_resolve"
+            )
+        store = ResearchTopicStore(db, self.subject_id)
+        (topic,) = store.list()
+        self.assertEqual(topic.status, "deferred")
+        self.assertGreater(topic.resource_cost, topic.information_gain)
+        self.assertFalse(store.candidate_ready(topic.topic_id))
+        self.assertEqual(store.verify_integrity(), 1)
+        with db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM actions").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM goals").fetchone()[0], 1)
+        self.assertEqual(len(provider.requests), 2)
+
+    async def test_topic_sixty_days_split_idle_cooldown_and_evidence_wake(self: Self) -> None:
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        ids = self.establish_goal_and_affect()
+        first = "How do tidal gauges drift?"
+        second = "What changes ocean salinity?"
+        gateway, provider = self.gateway([self.proposal(ids, next_question=first + " " + second)])
+        db = self.kernel.database
+
+        def reopen() -> IntrinsicThought:
+            return IntrinsicThought(
+                db, self.subject_id, gateway, self.settings(), clock=lambda: self.clock_value
+            )
+
+        thought = reopen()
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        self.record_reading("lab", "tidal gauges reading one")
+        self.record_reading("field", "tidal gauges reading two")
+        thought._refresh_agenda()
+        (agenda,) = [a for a in thought.agenda() if a.topic == first]
+        self.assertFalse(any(a.topic == second for a in thought.agenda()))
+        start = datetime.fromisoformat(self.clock_value)
+        for day in range(1, 61):
+            self.clock_value = (start + timedelta(days=day)).isoformat()
+            if day == 8:
+                self.record_reading("lab", "tidal gauges reading new")
+                self.record_reading("field", "tidal gauges corroboration new")
+            if day == 20:
+                self.record_reading("third", "ocean salinity differs")
+                self.record_reading("fourth", "ocean salinity controls")
+            if day == 35:
+                self.record_reading("fifth", "tidal gauges reading one")
+                self.record_reading("sixth", "tidal gauges reading two")
+            if day == 40:
+                self.record_reading("seventh", "tidal gauges anomaly")
+            if day == 45:
+                self.record_reading("eighth", "tidal gauges anomaly independent")
+            if day == 55:
+                self.record_reading("ninth", "tidal gauges after limit")
+                self.record_reading("tenth", "tidal gauges followup after limit")
+            thought = reopen()
+            thought._refresh_agenda()
+            topics = ResearchTopicStore(db, self.subject_id, clock=lambda: self.clock_value)
+            rows = topics.list()
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(topics.verify_integrity(), 3)
+            by_name = {r.question: r for r in rows}
+            active = day < 7 or 9 <= day < 16 or 45 <= day < 52
+            self.assertEqual(by_name[first].status, "gathering" if active else "deferred", day)
+            (current,) = [a for a in thought.agenda() if a.topic == first]
+            self.assertEqual(current.agenda_id, agenda.agenda_id)
+            self.assertEqual(current.status, "open" if active else "resolved", day)
+            if day >= 20:
+                (other,) = [a for a in thought.agenda() if a.topic == second]
+                self.assertEqual(other.status, "open" if day < 27 else "resolved", day)
+            self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(current.recurrence_count, 3)
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 1)
+        with db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM actions").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM goals").fetchone()[0], 1)
 
     async def test_inquiry_three_weeks_of_restarts_and_new_evidence(self: Self) -> None:
         from noyra.cognition.research_topics import PREFIX
@@ -1094,14 +1218,22 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
         thought._refresh_agenda()
         (item,) = [a for a in thought.agenda() if a.topic == "海洋温度为何变化?"]
-        for result in ("rejected", "rejected", "reflect", "rejected"):
+        for result in ("rejected", "rejected", "reflect", "target_expired"):
             self.clock_value = (
                 datetime.fromisoformat(self.clock_value) + timedelta(days=1)
             ).isoformat()
             self.assertEqual(
                 await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_" + result
             )
-        self.assertEqual(len(provider.requests), 5)
+        self.assertEqual(len(provider.requests), 4)
+        from noyra.cognition.research_topics import duplicate_goal
+
+        with self.kernel.database.connection() as conn:
+            self.assertTrue(
+                duplicate_goal(
+                    conn, self.subject_id, "MEASURE ocean temperature!", "Compare two stations."
+                )
+            )
         from noyra.cognition.topic_system import ResearchTopicStore
 
         (topic,) = ResearchTopicStore(self.kernel.database, self.subject_id).list()
@@ -1115,7 +1247,7 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                 )
             )
         self.assertEqual(
-            links, dict(agenda=1, claim=2, observation=2, hypothesis=2, thought=1, goal=1)
+            links, dict(agenda=1, claim=2, observation=2, hypothesis=2, thought=2, goal=1)
         )
         episode = thought.latest()
         assert episode is not None and episode.created_goal_id is not None

@@ -34,6 +34,30 @@ MIGRATIONS: dict[int, str] = {
     **MIGRATIONS_V055_V069,
     **MIGRATIONS_V070_V107,
     132: RESEARCH_TOPIC_SCHEMA,
+    133: r"""
+CREATE TABLE IF NOT EXISTS research_topic_edges (
+    subject_id TEXT NOT NULL REFERENCES subject_identity(subject_id),
+    source_id TEXT NOT NULL REFERENCES research_topics(topic_id),
+    target_id TEXT NOT NULL REFERENCES research_topics(topic_id),
+    kind TEXT NOT NULL CHECK(kind IN ('split','merge','related')),
+    reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 1000),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(subject_id,source_id,kind,target_id),
+    CHECK(source_id<>target_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_topic_single_merge
+ ON research_topic_edges(source_id) WHERE kind='merge';
+CREATE INDEX IF NOT EXISTS idx_topic_edge_target ON research_topic_edges(subject_id,target_id,kind);
+CREATE TRIGGER IF NOT EXISTS check_topic_edge_subject BEFORE INSERT ON research_topic_edges
+WHEN NOT EXISTS (SELECT 1 FROM research_topics WHERE topic_id=NEW.source_id
+    AND subject_id=NEW.subject_id) OR NOT EXISTS (SELECT 1 FROM research_topics
+    WHERE topic_id=NEW.target_id AND subject_id=NEW.subject_id)
+BEGIN SELECT RAISE(ABORT,'invalid research topic edge'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_topic_edge_update BEFORE UPDATE ON research_topic_edges
+BEGIN SELECT RAISE(ABORT,'research topic edges are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_topic_edge_delete BEFORE DELETE ON research_topic_edges
+BEGIN SELECT RAISE(ABORT,'research topic edges are append-only'); END;
+""",
     108: WORLD_POLL_SCHEMA,
     # v108 stays immutable: old installations must receive this guard through
     # a real additive migration, not a silently changed historical contract.

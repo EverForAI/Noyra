@@ -406,7 +406,13 @@ class IntrinsicThought:
             return AgendaExecutionCheck(agenda_id, "eligible", agenda)
         if agenda.source_id.startswith(research_topics.PREFIX):
             with self.database.read_transaction() as connection:
-                if len(research_topics.anchors(connection, self.subject_id, agenda_id)) != 2:
+                topics = topic_system.ResearchTopicStore(
+                    self.database, self.subject_id, clock=self.clock
+                )
+                if (
+                    topics.stale(connection, agenda_id)
+                    or len(research_topics.anchors(connection, self.subject_id, agenda_id)) != 2
+                ):
                     return AgendaExecutionCheck(agenda_id, "source_terminal", agenda)
         if allow_new_calls is None:
             allow_new_calls = self._calls_today() < self.settings.max_thought_model_calls_per_day
@@ -571,11 +577,11 @@ class IntrinsicThought:
             # snapshot. No provider/model/advisory calls occur in discovery.
             self._retire_terminal_goal_agendas(connection, now)
             self._retire_stale_inquiries(connection, now)
-            candidates = self._agenda_candidates(connection=connection)
             topics = topic_system.ResearchTopicStore(
                 self.database, self.subject_id, clock=lambda: now
             )
             topics.sync_goals(connection)
+            candidates = self._agenda_candidates(connection=connection)
             unique: dict[tuple[str, str], dict[str, Any]] = {}
             for candidate in candidates:
                 unique.setdefault((candidate["source_type"], candidate["source_id"]), candidate)
@@ -602,9 +608,7 @@ class IntrinsicThought:
                 existing = existing_agendas.get((candidate["source_type"], candidate["source_id"]))
                 topic = None
                 if candidate.get("inquiry_receipt") and candidate["source_type"] == "question":
-                    topic = topic_system.ensure_topic_connection(
-                        connection, self.subject_id, str(candidate["topic"]), now=now
-                    )
+                    topic = topics.discover(connection, candidate)
                     if existing is not None:
                         topics._link(
                             connection,
@@ -751,6 +755,8 @@ class IntrinsicThought:
                     created_at=now,
                 )
 
+            topics.park_inactive_candidates(connection)
+
     def _absence_source_id(self) -> str:
         return content_hash(
             {
@@ -766,14 +772,20 @@ class IntrinsicThought:
             "AND status IN ('open','cooling') AND source_type='question' AND source_id GLOB ?",
             (self.subject_id, research_topics.PREFIX + "*"),
         ).fetchall()
+        topics = topic_system.ResearchTopicStore(self.database, self.subject_id, clock=lambda: now)
         for agenda_id, source_id in rows:
-            if len(research_topics.anchors(connection, self.subject_id, agenda_id)) == 2:
+            if len(
+                research_topics.anchors(connection, self.subject_id, agenda_id)
+            ) == 2 and not topics.stale(connection, agenda_id):
                 continue
             # Never close over an unsettled model call or a prepared recovery.
             number, _ = self.rounds._current(connection, agenda_id)
             calls, blocked = self.rounds._calls(connection, agenda_id, number)
             if not calls and not blocked:
-                self._resolve_question(connection, source_id, now, "inquiry evidence withdrawn")
+                topics.park_agenda(connection, agenda_id)
+                self._resolve_question(
+                    connection, source_id, now, "inquiry stale or evidence withdrawn"
+                )
 
     def _resolve_question(self, connection: Any, source_id: str, now: str, reason: str) -> None:
         row = connection.execute(
@@ -1427,9 +1439,7 @@ class IntrinsicThought:
             qualified = False
             if context.agenda.source_id.startswith(research_topics.PREFIX):
                 # Bind pre-migration agendas lazily, without inventing evidence.
-                topic_id = topic_system.ensure_topic_connection(
-                    connection, self.subject_id, context.agenda.topic, now=now
-                ).topic_id
+                topic_id = topics._register(connection, context.agenda.topic).topic_id
                 topics._link(
                     connection, topic_id, "agenda", context.agenda.agenda_id, "topic_agenda"
                 )
@@ -1447,6 +1457,7 @@ class IntrinsicThought:
                         qualified = topics._review(
                             connection,
                             topic_id,
+                            call_id,
                             proposal,
                             json.loads(context.serialized)["inquiry_comparison"],
                         )
@@ -1629,6 +1640,10 @@ class IntrinsicThought:
             )
             if topic_id is not None:
                 topics._link(connection, topic_id, "thought", thought_id, "episode")
+                if status == "abandoned":
+                    topics.abandon(connection, topic_id)
+                elif status == "resolved" and not qualified:
+                    topics.defer(connection, topic_id, "resolved without a qualifying comparison")
                 if isinstance(proposal, inquiry.InquiryProposal):
                     for h in proposal.hypotheses:
                         topics._link(connection, topic_id, "hypothesis", thought_id, h.slot)
