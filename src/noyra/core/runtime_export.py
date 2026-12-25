@@ -200,6 +200,7 @@ _PARENT_TABLES_V33 = {
     ),
     "world_claim_revisions": _parent_rule("world_claims", "claim_id", "claim_id"),
     "world_source_revisions": _parent_rule("world_sources", "source_id", "source_id"),
+    "research_topic_revisions": _subject_rule(),
 }
 
 _DERIVED_FTS_TABLES_V33 = frozenset(
@@ -827,6 +828,13 @@ _OWNERSHIP_GRAPHS[131] = {
     ),
 }
 
+_OWNERSHIP_GRAPHS[132] = {
+    **_OWNERSHIP_GRAPHS[131],
+    "research_topics": _subject_rule(),
+    "research_topic_revisions": _subject_rule(),
+    "research_topic_links": _subject_rule(),
+}
+
 
 @dataclass(frozen=True)
 class RuntimeExportArtifact:
@@ -1361,3 +1369,4 @@ class RuntimeLogExporter:
         if isinstance(value, bytes):
             return {"binary_bytes": len(value), "sha256": hashlib.sha256(value).hexdigest()}
         return value
+
