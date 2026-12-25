@@ -200,7 +200,6 @@ _PARENT_TABLES_V33 = {
     ),
     "world_claim_revisions": _parent_rule("world_claims", "claim_id", "claim_id"),
     "world_source_revisions": _parent_rule("world_sources", "source_id", "source_id"),
-    "research_topic_revisions": _subject_rule(),
 }
 
 _DERIVED_FTS_TABLES_V33 = frozenset(
@@ -1369,4 +1368,3 @@ class RuntimeLogExporter:
         if isinstance(value, bytes):
             return {"binary_bytes": len(value), "sha256": hashlib.sha256(value).hexdigest()}
         return value
-

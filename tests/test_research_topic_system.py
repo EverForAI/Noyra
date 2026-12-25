@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -20,30 +21,26 @@ def case() -> tuple[tempfile.TemporaryDirectory[str], SubjectKernel]:
     return temp, kernel
 
 
-def test_topic_is_durable_deduplicated_and_matured() -> None:
+def test_topic_is_deduplicated_and_rejects_missing_or_foreign_targets() -> None:
     temp, kernel = case()
     try:
         store = ResearchTopicStore(
             kernel.database, "topic-test", clock=lambda: "2026-12-25T00:00:00+00:00"
         )
-        first = store.ensure_from_question("  Why do readings drift? ", source_ids=("agenda-1",))
-        second = store.ensure_from_question("Why do readings drift?", source_ids=("agenda-2",))
+        first = store.ensure_from_question("  Why do readings drift? ")
+        second = store.ensure_from_question("WHY do readings drift。")
         assert first.topic_id == second.topic_id
-        store.link(first.topic_id, "observation", "obs-1")
-        store.advance(
-            first.topic_id,
-            status="candidate",
-            source_count=2,
-            hypothesis_count=2,
-            conflict_score=0.5,
-            testability=0.8,
-            information_gain=0.8,
-            resource_cost=0.3,
-            reason="two independent observations and competing explanations",
-        )
-        assert store.candidate_ready(first.topic_id)
-        record = store.list()[0]
-        assert record.status == "candidate" and record.current_revision == 2
+        assert not store.candidate_ready(first.topic_id)
+        with pytest.raises(ValueError):
+            store.ensure_from_question(" ?!")
+        with pytest.raises(IntegrityError):
+            ResearchTopicStore(kernel.database, "other").withdraw(first.topic_id, "wrong subject")
+        with kernel.database.transaction() as db:
+            with pytest.raises(IntegrityError):
+                store._link(db, first.topic_id, "observation", "missing", "reviewed")
+            with pytest.raises(IntegrityError):
+                store.bind_goal(db, first.topic_id, "missing")
+        assert store.list() == [first]
         assert store.verify_integrity() == 1
     finally:
         kernel.close()
@@ -55,10 +52,15 @@ def test_topic_lifecycle_does_not_reopen_terminal_or_mutate_history() -> None:
     try:
         store = ResearchTopicStore(kernel.database, "topic-test")
         record = store.ensure_from_question("Is this testable?")
-        store.advance(record.topic_id, status="withdrawn", reason="insufficient evidence")
+        store.withdraw(record.topic_id, "insufficient evidence")
         with pytest.raises(IntegrityError):
-            store.advance(record.topic_id, status="candidate", reason="silent reopening")
-        assert store.verify_integrity() == 1
+            store.withdraw(record.topic_id, "duplicate withdrawal")
+        assert store.ensure_from_question(record.question).status == "withdrawn"
+        with (
+            pytest.raises(sqlite3.IntegrityError, match="append-only"),
+            kernel.database.transaction() as db,
+        ):
+            db.execute("UPDATE research_topic_revisions SET reason='rewritten'")
         assert store.verify_integrity() == 1
     finally:
         kernel.close()

@@ -808,6 +808,14 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                     context["previous"][0]["state"], ("provisional", "contested")[epoch - 1]
                 )
             report = thought.inquiry_notebook(item.agenda_id)
+            from noyra.cognition.topic_system import ResearchTopicStore
+
+            store = ResearchTopicStore(db, self.subject_id)
+            (topic,) = store.list()
+            self.assertEqual(topic.current_revision, epoch + 2)
+            self.assertEqual(topic.conflict_score, 0.5 if epoch == 1 else 0.0)
+            self.assertTrue(store.candidate_ready(topic.topic_id))
+            self.assertEqual(store.verify_integrity(), 1)
             self.assertEqual(len(report["reviews"]), epoch + 1)
             self.assertEqual(report["reviews"][-1]["states"], {"A": expected, "B": "untested"})
             self.assertEqual(thought.verify_integrity()["thought_episodes"], epoch + 2)
@@ -935,6 +943,12 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         )
         (review,) = thought.inquiry_notebook(item.agenda_id)["reviews"]
         self.assertTrue(review["shared_origin_signal"])
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        (topic,) = ResearchTopicStore(self.kernel.database, self.subject_id).list()
+        self.assertEqual(
+            (topic.status, topic.source_count, topic.conflict_score), ("deferred", 1, 0.0)
+        )
         self.assertEqual(review["states"]["A"], "untested")
         self.assertEqual(len(provider.requests), 3)
         self.assertEqual(thought.verify_integrity()["thought_episodes"], 2)
@@ -1041,9 +1055,11 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def test_inquiry_requires_cited_lead_and_does_not_duplicate_goal(self: Self) -> None:
         ids = self.establish_goal_and_affect()
-        event = self.record_reading("one", "海洋温度变化和洋流速度")
-        self.record_reading("two", "海洋温度观测数据")
-        cited = dict(ids, event_id=event)
+        pair = [
+            self.inquiry_claim("one", "海洋温度变化和洋流速度"),
+            self.inquiry_claim("two", "海洋温度观测数据"),
+        ]
+        cited = dict(ids, event_id=pair[0]["event_id"])
         goal: dict[str, object] = dict(
             title="Measure ocean temperature",
             description="Compare two stations.",
@@ -1053,11 +1069,14 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             motive_target_type="world",
             motive_target_id=None,
         )
+        compared = self.compare_claims(ids, pair, ("support", "counter"))
+        compared.update(disposition="reflect", goal_candidate=goal)
         gateway, provider = self.gateway(
             [
                 self.proposal(ids, next_question="海洋温度为何变化?"),
-                self.proposal(ids, goal_candidate=goal),
-                self.proposal(cited, goal_candidate=goal),
+                dict(self.proposal(ids, goal_candidate=goal), hypotheses=[]),
+                dict(self.proposal(cited, goal_candidate=goal), hypotheses=[]),
+                compared,
                 self.proposal(
                     cited,
                     insight="Another phrasing.",
@@ -1075,14 +1094,29 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
         thought._refresh_agenda()
         (item,) = [a for a in thought.agenda() if a.topic == "海洋温度为何变化?"]
-        for result in ("rejected", "reflect", "rejected"):
+        for result in ("rejected", "rejected", "reflect", "rejected"):
             self.clock_value = (
                 datetime.fromisoformat(self.clock_value) + timedelta(days=1)
             ).isoformat()
             self.assertEqual(
                 await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_" + result
             )
-        self.assertEqual(len(provider.requests), 4)
+        self.assertEqual(len(provider.requests), 5)
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        (topic,) = ResearchTopicStore(self.kernel.database, self.subject_id).list()
+        self.assertEqual(topic.status, "proposed")
+        with self.kernel.database.connection() as conn:
+            links = dict(
+                conn.execute(
+                    "SELECT link_type,count(*) FROM research_topic_links "
+                    "WHERE topic_id=? GROUP BY link_type",
+                    (topic.topic_id,),
+                )
+            )
+        self.assertEqual(
+            links, dict(agenda=1, claim=2, observation=2, hypothesis=2, thought=1, goal=1)
+        )
         episode = thought.latest()
         assert episode is not None and episode.created_goal_id is not None
         self.assertEqual(
@@ -1092,6 +1126,30 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         with self.kernel.database.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM actions").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM goals").fetchone()[0], 2)
+
+        topics = ResearchTopicStore(self.kernel.database, self.subject_id)
+        for new_status, expected in [
+            ("active", "active"),
+            ("paused", "paused"),
+            ("active", "active"),
+            ("achieved", "completed"),
+        ]:
+            GoalStore(self.kernel.database).revise(
+                episode.created_goal_id,
+                status=new_status,
+                priority=0.65,
+                commitment=0.55,
+                progress=float(new_status == "achieved"),
+                emotional_pressure=0.0,
+                reason="governance fixture",
+                causal_source_ids=(ids["event_id"],),
+            )
+            thought._refresh_agenda()
+            (current,) = topics.list()
+            self.assertEqual(current.status, expected)
+            thought._refresh_agenda()
+            self.assertEqual(topics.list(), [current])
+            self.assertEqual(topics.verify_integrity(), 1)
 
     def test_unresolved_sleep_question_becomes_agenda(self: Self) -> None:
         event = self.events.append(self.subject_id, "experience", "test", {"question": True})

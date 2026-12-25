@@ -6,16 +6,15 @@ capability, activates a goal, or turns a score into a conclusion.
 
 from __future__ import annotations
 
-import re
-import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash, new_id, utc_now
 
-TOPIC_PREFIX = "topic-v1:"
+from . import inquiry, research_topics
+
 ACTIVE_STATUSES = frozenset(
     {"discovered", "gathering", "candidate", "proposed", "deferred", "evolving"}
 )
@@ -23,9 +22,7 @@ TERMINAL_STATUSES = frozenset({"completed", "withdrawn"})
 
 
 def normalize_question(text: str) -> str:
-    value = unicodedata.normalize("NFKC", text).casefold()
-    value = re.sub(r"\s+", " ", value).strip(" .!?")
-    return value
+    return research_topics.identity(text)
 
 
 def fingerprint(subject: str, question: str) -> str:
@@ -88,185 +85,90 @@ class ResearchTopicStore:
         self.subject_id = subject_id
         self.clock = clock
 
-    def ensure_from_question(
-        self,
-        question: str,
-        *,
-        source_ids: Iterable[str] = (),
-        source_type: str = "agenda",
-        initial_status: str = "gathering",
-        novelty: float = 0.65,
-        testability: float = 0.5,
-        information_gain: float = 0.55,
-        resource_cost: float = 0.35,
-    ) -> TopicRecord:
-        clean = question.strip()
-        if not clean or len(clean) > 2_000:
-            raise ValueError("research topic question is invalid")
-        if initial_status not in ACTIVE_STATUSES:
-            raise ValueError("research topic initial status is invalid")
-        now = self.clock()
-        normalized = normalize_question(clean)
-        fp = fingerprint(self.subject_id, clean)
-        ids = tuple(dict.fromkeys(str(value) for value in source_ids if str(value)))
+    def ensure_from_question(self, question: str) -> TopicRecord:
         with self.database.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM research_topics WHERE subject_id=? AND fingerprint=?",
-                (self.subject_id, fp),
-            ).fetchone()
-            if row is None:
-                topic_id = new_id("topic")
-                values = {
-                    "topic_id": topic_id,
-                    "subject_id": self.subject_id,
-                    "fingerprint": fp,
-                    "question": clean,
-                    "normalized_question": normalized,
-                    "status": initial_status,
-                    "maturity": 0.18,
-                    "novelty": _clamp(novelty),
-                    "testability": _clamp(testability),
-                    "information_gain": _clamp(information_gain),
-                    "resource_cost": _clamp(resource_cost),
-                    "conflict_score": 0.0,
-                    "source_count": 0,
-                    "hypothesis_count": 0,
-                    "current_revision": 1,
-                    "created_at": now,
-                    "updated_at": now,
-                }
-                values["state_hash"] = _state_hash(values)
-                connection.execute(
-                    "INSERT INTO research_topics("
-                    "topic_id,subject_id,fingerprint,question,normalized_question,status,"
-                    "maturity,novelty,testability,information_gain,resource_cost,conflict_score,"
-                    "source_count,hypothesis_count,current_revision,state_hash,created_at,updated_at) "  # noqa: E501
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    tuple(
-                        values[key]
-                        for key in (
-                            "topic_id",
-                            "subject_id",
-                            "fingerprint",
-                            "question",
-                            "normalized_question",
-                            "status",
-                            "maturity",
-                            "novelty",
-                            "testability",
-                            "information_gain",
-                            "resource_cost",
-                            "conflict_score",
-                            "source_count",
-                            "hypothesis_count",
-                            "current_revision",
-                            "state_hash",
-                            "created_at",
-                            "updated_at",
-                        )
-                    ),
-                )
-                self._revision(connection, values, "topic discovered")
-                row = connection.execute(
-                    "SELECT * FROM research_topics WHERE topic_id=?", (topic_id,)
-                ).fetchone()
-            topic = self._record(row)
-            for target in ids:
-                self._link(connection, topic.topic_id, source_type, target, "supports_topic", now)
-            return topic
+            return ensure_topic_connection(connection, self.subject_id, question, now=self.clock())
 
-    def link(
-        self, topic_id: str, link_type: str, target_id: str, relation: str = "supports_topic"
-    ) -> None:
-        if link_type not in {"agenda", "observation", "claim", "hypothesis", "goal", "thought"}:
-            raise ValueError("research topic link type is invalid")
-        with self.database.transaction() as connection:
-            self._get(connection, topic_id)
-            self._link(connection, topic_id, link_type, target_id, relation, self.clock())
-
-    def advance(
-        self,
-        topic_id: str,
-        *,
-        status: str | None = None,
-        source_count: int | None = None,
-        hypothesis_count: int | None = None,
-        conflict_score: float | None = None,
-        testability: float | None = None,
-        information_gain: float | None = None,
-        resource_cost: float | None = None,
-        reason: str,
-    ) -> TopicRecord:
-        if not reason.strip() or len(reason) > 2_000:
-            raise ValueError("research topic reason is invalid")
+    def withdraw(self, topic_id: str, reason: str) -> TopicRecord:
+        if not reason.strip() or len(reason) > 2000:
+            raise ValueError("invalid withdrawal reason")
         with self.database.transaction() as connection:
             row = dict(self._get(connection, topic_id))
-            target_status = status or str(row["status"])
-            if target_status not in ACTIVE_STATUSES | TERMINAL_STATUSES | {
-                "accepted",
-                "active",
-                "paused",
-            }:
-                raise ValueError("research topic status is invalid")
-            if str(row["status"]) in TERMINAL_STATUSES and target_status not in TERMINAL_STATUSES:
-                raise IntegrityError("terminal research topic cannot reopen silently")
-            row.update(
-                status=target_status,
-                source_count=int(row["source_count"] if source_count is None else source_count),
-                hypothesis_count=int(
-                    row["hypothesis_count"] if hypothesis_count is None else hypothesis_count
-                ),
-                conflict_score=_clamp(
-                    row["conflict_score"] if conflict_score is None else conflict_score
-                ),
-                testability=_clamp(row["testability"] if testability is None else testability),
-                information_gain=_clamp(
-                    row["information_gain"] if information_gain is None else information_gain
-                ),
-                resource_cost=_clamp(
-                    row["resource_cost"] if resource_cost is None else resource_cost
-                ),
-                current_revision=int(row["current_revision"]) + 1,
-                updated_at=self.clock(),
-            )
-            row["maturity"] = self._maturity(row)
-            row["state_hash"] = _state_hash(row)
-            connection.execute(
-                "UPDATE research_topics SET status=?,maturity=?,testability=?,information_gain=?,resource_cost=?,"  # noqa: E501
-                "conflict_score=?,source_count=?,hypothesis_count=?,current_revision=?,state_hash=?,updated_at=? WHERE topic_id=?",  # noqa: E501
-                (
-                    row["status"],
-                    row["maturity"],
-                    row["testability"],
-                    row["information_gain"],
-                    row["resource_cost"],
-                    row["conflict_score"],
-                    row["source_count"],
-                    row["hypothesis_count"],
-                    row["current_revision"],
-                    row["state_hash"],
-                    row["updated_at"],
-                    topic_id,
-                ),
-            )
-            self._revision(connection, row, reason)
-            return self._record(
-                connection.execute(
-                    "SELECT * FROM research_topics WHERE topic_id=?", (topic_id,)
-                ).fetchone()
-            )
+            if row["status"] not in {"gathering", "candidate", "deferred"}:
+                raise IntegrityError("topic is terminal or governed by an existing goal")
+            row["status"] = "withdrawn"
+            return self._save(connection, row, reason)
+
+    def _save(self, connection: Any, row: dict[str, Any], reason: str) -> TopicRecord:
+        topic_id = row["topic_id"]
+        row.update(current_revision=row["current_revision"] + 1, updated_at=self.clock())
+        row["maturity"] = self._maturity(row)
+        row["state_hash"] = _state_hash(row)
+        connection.execute(
+            "UPDATE research_topics SET status=?,maturity=?,testability=?,information_gain=?,resource_cost=?,"  # noqa: E501
+            "conflict_score=?,source_count=?,hypothesis_count=?,current_revision=?,state_hash=?,updated_at=? WHERE topic_id=?",  # noqa: E501
+            (
+                row["status"],
+                row["maturity"],
+                row["testability"],
+                row["information_gain"],
+                row["resource_cost"],
+                row["conflict_score"],
+                row["source_count"],
+                row["hypothesis_count"],
+                row["current_revision"],
+                row["state_hash"],
+                row["updated_at"],
+                topic_id,
+            ),
+        )
+        self._revision(connection, row, reason)
+        return self._record(row)
+
+    def sync_goals(self, db: Any) -> None:
+        """Project governance outcomes at agenda refresh; never change a goal."""
+        # Historical databases can discover ordinary agendas during migration.
+        # Do not suppress missing-table errors on a current schema.
+        version = db.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
+        if version and int(version[0]) < 132:
+            return
+        states = {
+            "candidate": "proposed",
+            "proposed": "proposed",
+            "active": "active",
+            "paused": "paused",
+            "reconsidering": "paused",
+            "abandoned": "withdrawn",
+            "achieved": "completed",
+        }
+        rows = db.execute(
+            "SELECT t.topic_id,g.status FROM research_topics t "
+            "JOIN research_topic_links l ON l.topic_id=t.topic_id AND l.subject_id=t.subject_id "
+            "JOIN goals g ON g.goal_id=l.target_id AND g.subject_id=t.subject_id "
+            "WHERE t.subject_id=? AND t.status IN ('proposed','active','paused') "
+            "AND l.link_type='goal' AND l.relation='candidate_goal'",
+            (self.subject_id,),
+        ).fetchall()
+        for topic_id, goal_status in rows:
+            row = dict(self._get(db, topic_id))
+            if row["status"] != states[goal_status]:
+                row["status"] = states[goal_status]
+                self._save(db, row, f"linked goal status: {goal_status}")
 
     def candidate_ready(self, topic_id: str) -> bool:
         with self.database.connection() as connection:
-            row = self._get(connection, topic_id)
-            return (
-                row["status"] in {"candidate", "proposed"}
-                and float(row["maturity"]) >= 0.58
-                and int(row["source_count"]) >= 2
-                and int(row["hypothesis_count"]) >= 2
-                and float(row["testability"]) >= 0.35
-                and float(row["information_gain"]) >= float(row["resource_cost"])
-            )
+            return self._ready(self._get(connection, topic_id))
+
+    @staticmethod
+    def _ready(row: Any) -> bool:
+        return (
+            row["status"] == "candidate"
+            and float(row["maturity"]) >= 0.58
+            and int(row["source_count"]) >= 2
+            and int(row["hypothesis_count"]) >= 2
+            and float(row["testability"]) >= 0.35
+            and float(row["information_gain"]) >= float(row["resource_cost"])
+        )
 
     def list(self, *, statuses: tuple[str, ...] = ()) -> list[TopicRecord]:
         with self.database.connection() as connection:
@@ -298,6 +200,15 @@ class ResearchTopicStore:
                 ).fetchall()
                 if len(revisions) != int(row["current_revision"]):
                     raise IntegrityError("research topic revision count mismatch")
+                for number, revision in enumerate(revisions, 1):
+                    snapshot = dict(row)
+                    snapshot.update(dict(revision), current_revision=number)
+                    if (
+                        revision["revision_number"] != number
+                        or revision["subject_id"] != self.subject_id
+                        or revision["state_hash"] != _state_hash(snapshot)
+                    ):
+                        raise IntegrityError("research topic revision mismatch")
                 if not revisions or revisions[-1]["state_hash"] != row["state_hash"]:
                     raise IntegrityError("research topic latest revision mismatch")
             return len(rows)
@@ -339,24 +250,94 @@ class ResearchTopicStore:
             row["updated_at"],
         )
 
-    @staticmethod
-    def _get(connection: Any, topic_id: str) -> Any:
+    def _get(self, connection: Any, topic_id: str) -> Any:
         row = connection.execute(
-            "SELECT * FROM research_topics WHERE topic_id=?", (topic_id,)
+            "SELECT * FROM research_topics WHERE subject_id=? AND topic_id=?",
+            (self.subject_id, topic_id),
         ).fetchone()
-        if row is None:
-            raise IntegrityError("research topic is missing")
+        if row is None or row["state_hash"] != _state_hash(dict(row)):
+            raise IntegrityError("research topic missing or inconsistent")
         return row
 
-    @staticmethod
-    def _link(
-        connection: Any, topic_id: str, link_type: str, target_id: str, relation: str, now: str
-    ) -> None:
-        connection.execute(
-            "INSERT OR IGNORE INTO research_topic_links(link_id,topic_id,subject_id,link_type,target_id,relation,created_at) "  # noqa: E501
-            "SELECT ?,topic_id,subject_id,?,?,?,? FROM research_topics WHERE topic_id=?",
-            (new_id("tlink"), link_type, target_id, relation, now, topic_id),
+    def _link(self, db: Any, topic_id: str, kind: str, target: str, relation: str) -> None:
+        self._get(db, topic_id)
+        queries = {
+            "agenda": "SELECT 1 FROM thought_agenda_items WHERE subject_id=? AND agenda_id=?",
+            "goal": "SELECT 1 FROM goals WHERE subject_id=? AND goal_id=?",
+            "thought": "SELECT 1 FROM thought_episodes WHERE subject_id=? AND thought_id=?",
+            "observation": "SELECT 1 FROM observations WHERE subject_id=? AND observation_id=?",
+            "claim": (
+                "SELECT 1 FROM world_claims w JOIN world_claim_revisions r "
+                "ON w.claim_id=r.claim_id WHERE w.subject_id=? AND r.revision_id=?"
+            ),
+            "hypothesis": (
+                "SELECT 1 FROM thought_episodes t,"
+                "json_each(t.proposal_json,'$.hypotheses') h WHERE t.subject_id=? "
+                "AND t.thought_id=? AND json_extract(h.value,'$.slot')=?"
+            ),
+        }
+        if (
+            kind not in queries
+            or not db.execute(
+                queries[kind],
+                (self.subject_id, target, relation)
+                if kind == "hypothesis"
+                else (self.subject_id, target),
+            ).fetchone()
+        ):
+            raise IntegrityError("invalid topic link target")
+        db.execute(
+            "INSERT INTO research_topic_links(link_id,topic_id,subject_id,link_type,"
+            "target_id,relation,created_at) VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(topic_id,link_type,target_id,relation) DO NOTHING",
+            (new_id("tlink"), topic_id, self.subject_id, kind, target, relation, self.clock()),
         )
+
+    def _review(
+        self, db: Any, topic_id: str, proposal: inquiry.InquiryProposal, comparison: dict[str, Any]
+    ) -> bool:
+        """Called in the same transaction immediately after inquiry.adjudicate."""
+        row = dict(self._get(db, topic_id))
+        if row["status"] not in {"gathering", "candidate", "deferred"}:
+            return False
+        observations = set()
+        for item in comparison["claims"]:
+            observation = db.execute(
+                "SELECT observation_id FROM observations WHERE subject_id=? AND event_id=?",
+                (self.subject_id, item["event_id"]),
+            ).fetchone()
+            if observation is None:
+                raise IntegrityError("missing inquiry observation")
+            observations.add(observation[0])
+            self._link(db, topic_id, "observation", observation[0], "reviewed")
+            self._link(db, topic_id, "claim", item["revision_id"], "reviewed_revision")
+        signals = [{e.relation for e in h.evidence} for h in proposal.hypotheses]
+        conflicts = sum({"support", "counter"} <= pair for pair in signals)
+        informative = sum(bool(pair & {"support", "counter"}) for pair in signals)
+        independent = not comparison["shared_origin_signal"]
+        row.update(
+            status="candidate",
+            source_count=len(observations) if independent else 1,
+            hypothesis_count=len(signals),
+            conflict_score=conflicts / len(signals),
+            testability=informative / len(signals),
+            information_gain=0.0
+            if comparison["repeated_origin_signal"]
+            else informative / len(signals),
+        )
+        row["maturity"] = self._maturity(row)
+        if not self._ready(row):
+            row["status"] = "deferred"
+        self._save(db, row, "hypothesis comparison completed")
+        return self._ready(row)
+
+    def bind_goal(self, db: Any, topic_id: str, goal_id: str) -> None:
+        row = dict(self._get(db, topic_id))
+        if not self._ready(row):
+            raise IntegrityError("unqualified topic cannot propose a goal")
+        self._link(db, topic_id, "goal", goal_id, "candidate_goal")
+        row["status"] = "proposed"
+        self._save(db, row, "submitted for independent goal governance")
 
     @staticmethod
     def _revision(connection: Any, row: dict[str, Any], reason: str) -> None:
@@ -387,10 +368,12 @@ class ResearchTopicStore:
 
 
 def ensure_topic_connection(
-    connection: Any, subject_id: str, question: str, *, now: str, source_ids: Iterable[str] = ()
+    connection: Any, subject_id: str, question: str, *, now: str
 ) -> TopicRecord:
     """Transaction-local registration used by agenda discovery."""
     clean = question.strip()
+    if not normalize_question(clean) or len(clean) > 2000:
+        raise ValueError("invalid research question")
     fp = fingerprint(subject_id, clean)
     row = connection.execute(
         "SELECT * FROM research_topics WHERE subject_id=? AND fingerprint=?", (subject_id, fp)
@@ -447,9 +430,4 @@ def ensure_topic_connection(
         row = connection.execute(
             "SELECT * FROM research_topics WHERE topic_id=?", (topic_id,)
         ).fetchone()
-    topic = ResearchTopicStore._record(row)
-    for target in dict.fromkeys(str(v) for v in source_ids if str(v)):
-        ResearchTopicStore._link(
-            connection, topic.topic_id, "observation", target, "supports_topic", now
-        )
-    return topic
+    return ResearchTopicStore._record(row)
