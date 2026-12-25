@@ -473,6 +473,17 @@ class AutonomousResearch:
         ]
         # The ledger pins the lead across restarts. Do not substitute another
         # candidate after a withdrawal, nor spend project or unknown-call work.
+        with self.database.connection() as replay_db:
+            replay_targets = {
+                str(row[0])
+                for row in replay_db.execute(
+                    "SELECT target FROM actions WHERE subject_id=? AND idempotency_key LIKE ? "
+                    "AND status='succeeded'",
+                    (self.subject_id, f"research-trial:{planner_call_id}:%"),
+                )
+            }
+        if replay_targets:
+            sources = [source for source in sources if source.url in replay_targets]
         lead_key = key.partition(":lead:")[2]
         pinned_lead_id: str | None = None
         if (
@@ -493,7 +504,14 @@ class AutonomousResearch:
                             f"research-trial:{planner_call_id}:" + content_hash(source.url),
                         ),
                     ).fetchone()
-                    if previous or still_unread(db, self.subject_id, sid):
+                    run_has_reads = db.execute(
+                        "SELECT 1 FROM actions WHERE subject_id=? AND idempotency_key LIKE ? "
+                        "LIMIT 1",
+                        (self.subject_id, f"research-trial:{planner_call_id}:%"),
+                    ).fetchone()
+                    if (run_has_reads is None and previous) or (
+                        run_has_reads is None and still_unread(db, self.subject_id, sid)
+                    ):
                         # Preserve the pinned lead across replay. If the lead is
                         # active, do not let already-observed fallback pages
                         # refill the same budget after an interrupted run.
@@ -534,7 +552,7 @@ class AutonomousResearch:
                 "read_attempts": attempts,
             }
         )
-        if accepted:
+        if accepted or replay_targets:
             status = "accepted"
         elif attempts and all(item["status"] in {"cooldown", "unchanged"} for item in attempts):
             status = "waited"
