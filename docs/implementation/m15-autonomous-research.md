@@ -214,6 +214,40 @@ multiple domains, a failed read and later syndication. It uses synthetic pages, 
 model replies and explicit observation marking. Separate tests exercise real governance,
 question formation and comparison recovery. None simulates a month of live provider uptime.
 
+## Fourth stage: autonomous research topic formation
+
+The fourth-stage topic layer is a durable candidate notebook between private questions and goals.
+It is intentionally not another goal table. A topic has a stable normalized-question fingerprint,
+its own lifecycle, maturity dimensions and append-only revisions. Agenda, observation, hypothesis,
+thought and candidate-goal links retain provenance without copying private page bodies.
+
+A topic starts at `gathering` when a private follow-up question becomes eligible. It can mature to
+`candidate` only after evidence and hypothesis links are recorded. The readiness gate requires at
+least two linked sources, two hypotheses, minimum testability, and expected information gain no
+lower than resource cost. The score orders candidates; it never activates a goal. Existing goal
+governance, capability grants, research budgets and daily limits remain the only activation and
+execution boundaries. Candidate goals are linked back to the topic after a thought commit, and
+later governance can accept, defer, pause, evolve, complete or withdraw the topic explicitly.
+
+The persisted lifecycle is:
+
+```text
+discovered -> gathering -> candidate -> proposed -> accepted/active
+                         \-> deferred/evolving -> paused/completed/withdrawn
+```
+
+Terminal topics cannot silently reopen. A later investigation must create a new evidence epoch or
+an explicitly governed evolution. Text normalization removes whitespace and terminal punctuation
+for duplicate detection, but does not claim semantic equivalence. Different wording remains a
+different candidate until the evidence and hypothesis links converge. Revision and link tables are
+append-only and protected by database triggers; every current row has a state hash and its revision
+count is checked during integrity verification.
+
+The topic system does not perform a model call, search, web read, permission grant, public post or
+belief update while registering a question. Its transaction-local agenda integration is bounded
+and idempotent. A malformed or missing topic row fails closed rather than creating a goal. This
+keeps topic formation autonomous while preserving the separation `topic maturity != goal activation`.
+
 ## Verification boundary
 
 The B1 regression suite uses a fixed synthetic web world to exercise no-API search, cross-domain

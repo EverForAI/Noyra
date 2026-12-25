@@ -17,6 +17,7 @@ from .migrations_v043_v052 import MIGRATIONS_V043_V052
 from .migrations_v053_v054 import MIGRATIONS_V053_V054
 from .migrations_v055_v069 import MIGRATIONS_V055_V069
 from .migrations_v070_v107 import MIGRATIONS_V070_V107
+from .migrations_v132 import RESEARCH_TOPIC_SCHEMA
 from .workflow_exports import WORKFLOW_EXPORT_SCHEMA
 from .workflow_increments import WORKFLOW_INCREMENT_SCHEMA
 from .workflow_publication_guards import WORKFLOW_PUBLICATION_GUARDS_SCHEMA
@@ -32,6 +33,7 @@ MIGRATIONS: dict[int, str] = {
     **MIGRATIONS_V053_V054,
     **MIGRATIONS_V055_V069,
     **MIGRATIONS_V070_V107,
+    132: RESEARCH_TOPIC_SCHEMA,
     108: WORLD_POLL_SCHEMA,
     # v108 stays immutable: old installations must receive this guard through
     # a real additive migration, not a silently changed historical contract.

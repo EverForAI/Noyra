@@ -29,7 +29,7 @@ from noyra.model.errors import (
 )
 from noyra.sleep import FatigueTracker
 
-from . import inquiry, research_topics
+from . import inquiry, research_topics, topic_system
 from ._integrity import (
     durable_bool,
     durable_boundary,
@@ -572,6 +572,13 @@ class IntrinsicThought:
             self._retire_terminal_goal_agendas(connection, now)
             self._retire_stale_inquiries(connection, now)
             candidates = self._agenda_candidates(connection=connection)
+            for candidate in candidates:
+                receipt = candidate.get("inquiry_receipt")
+                if receipt and candidate.get("source_type") == "question":
+                    topic = topic_system.ensure_topic_connection(
+                        connection, self.subject_id, str(candidate["topic"]), now=now
+                    )
+                    candidate["topic_id"] = topic.topic_id
             unique: dict[tuple[str, str], dict[str, Any]] = {}
             for candidate in candidates:
                 unique.setdefault((candidate["source_type"], candidate["source_id"]), candidate)
@@ -630,6 +637,15 @@ class IntrinsicThought:
                             now,
                         ),
                     )
+                    if candidate.get("topic_id"):
+                        topic_system.ResearchTopicStore._link(
+                            connection,
+                            candidate["topic_id"],
+                            "agenda",
+                            agenda_id,
+                            "topic_agenda",
+                            now,
+                        )
                     self._insert_agenda_revision(
                         connection,
                         agenda_id,
@@ -1407,6 +1423,53 @@ class IntrinsicThought:
                         proposal,
                         json.loads(context.serialized).get("inquiry_comparison", {}),
                     )
+                    topic_row = connection.execute(
+                        "SELECT topic_id FROM research_topic_links WHERE subject_id=? "
+                        "AND link_type='agenda' AND target_id=? LIMIT 1",
+                        (self.subject_id, context.agenda.agenda_id),
+                    ).fetchone()
+                    if topic_row is not None:
+                        topic_id = str(topic_row["topic_id"])
+                        topic_data = dict(
+                            connection.execute(
+                                "SELECT * FROM research_topics WHERE topic_id=?", (topic_id,)
+                            ).fetchone()
+                        )
+                        topic_data.update(
+                            status="candidate",
+                            source_count=2,
+                            hypothesis_count=len(proposal.hypotheses),
+                            conflict_score=float(
+                                json.loads(context.serialized)
+                                .get("inquiry_comparison", {})
+                                .get("shared_origin_signal", False)
+                            ),
+                            current_revision=int(topic_data["current_revision"]) + 1,
+                            updated_at=now,
+                        )
+                        topic_data["maturity"] = topic_system.ResearchTopicStore._maturity(
+                            topic_data
+                        )
+                        topic_data["state_hash"] = topic_system._state_hash(topic_data)
+                        connection.execute(
+                            "UPDATE research_topics SET status=?,maturity=?,conflict_score=?,"
+                            "source_count=?,hypothesis_count=?,current_revision=?,state_hash=?,"
+                            "updated_at=? WHERE topic_id=?",
+                            (
+                                topic_data["status"],
+                                topic_data["maturity"],
+                                topic_data["conflict_score"],
+                                topic_data["source_count"],
+                                topic_data["hypothesis_count"],
+                                topic_data["current_revision"],
+                                topic_data["state_hash"],
+                                topic_data["updated_at"],
+                                topic_id,
+                            ),
+                        )
+                        topic_system.ResearchTopicStore._revision(
+                            connection, topic_data, "hypothesis comparison completed"
+                        )
                 except inquiry.ReviewConflict as exc:
                     raise IntrinsicThoughtValidationError(
                         "thought inquiry review mismatch"
@@ -1480,6 +1543,20 @@ class IntrinsicThought:
                     reason="intrinsic thought generated a candidate goal",
                 )
                 created_goal_id = goal.goal_id
+                topic_row = connection.execute(
+                    "SELECT topic_id FROM research_topic_links WHERE subject_id=? "
+                    "AND link_type='agenda' AND target_id=? LIMIT 1",
+                    (self.subject_id, context.agenda.agenda_id),
+                ).fetchone()
+                if topic_row is not None:
+                    topic_system.ResearchTopicStore._link(
+                        connection,
+                        str(topic_row["topic_id"]),
+                        "goal",
+                        goal.goal_id,
+                        "candidate_goal",
+                        now,
+                    )
             old_status = str(agenda_row["status"])
             old_no_change = int(agenda_row["consecutive_no_change"])
             no_change = 0 if changed else old_no_change + 1
