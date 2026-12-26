@@ -129,10 +129,16 @@ outcomes, strategy feedback, and prediction review/calibration evidence. The pro
 to the current subject and returns no raw model response or full motivation proposal/evidence
 chain.
 
-Search result rows and accepted source IDs are reported separately from evidence-backed reading:
-only accepted source counts recorded in outcome evaluations contribute to the latter. No search
-count is called a completed research result. Missing outcome records remain `insufficient_evidence`;
-no-action is explicitly not treated as disinterest. Model trajectory explanations are shown as
-interpretations and do not establish actual behavior or cause topic state transitions. Cost per
-effective result is explicitly unavailable until persisted token/currency usage supports a valid
+Search result rows and accepted source IDs are reported separately from evidence-backed reading.
+The follow-up behavior projection compares each integrity-checked committed/no-change interest
+interpretation with later research runs connected through subject-owned topic-to-goal links. Runs
+with the same timestamp as the review are excluded because their ordering cannot be established.
+The projection reuses the research integrity and reading-receipt verifier; rejected motivation
+proposals, foreign/unlinked topics, ambiguous multi-topic goal links, invalid run records and
+unverified reading claims are not promoted as behavior evidence. It distinguishes an integrity-
+verified run, an actual verified reading receipt, and a recorded outcome evaluation. No search
+count is called a completed research result. Missing links or outcome records remain insufficient
+evidence; no-action is explicitly not treated as disinterest. The comparison is descriptive, does
+not claim that an interpretation caused an action, and does not cause topic state transitions. Cost
+per effective result is unavailable until persisted token/currency usage supports a valid
 calculation; this projection does not invent cost estimates.

@@ -4,6 +4,8 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+from noyra.cognition.motivation import MotivationDevelopment
+from noyra.cognition.types import MotivationDevelopmentProposal
 from noyra.core import SubjectKernel
 from noyra.core.types import canonical_json, content_hash, new_id
 from noyra.interaction import PublicProjection
@@ -13,8 +15,43 @@ def test_cognitive_activity_summary_is_evidence_backed_and_subject_scoped(tmp_pa
     kernel = SubjectKernel(tmp_path / "noyra.sqlite3", "activity-subject", content_hash("activity"))
     try:
         now = datetime(2026, 12, 20, tzinfo=UTC)
+        call_id = new_id("model-call")
+        proposal = MotivationDevelopmentProposal.model_validate(
+            {
+                "summary": "fixture interpretation",
+                "values": (),
+                "mission": {
+                    "disposition": "none",
+                    "horizon": "open",
+                    "commitment": 0.0,
+                    "confidence": 0.0,
+                },
+                "interest_trajectories": (
+                    {
+                        "topic_id": "topic-a",
+                        "disposition": "sustain",
+                        "interpretation": "The question remains unresolved.",
+                        "what_would_change": "Independent evidence contradicts it.",
+                        "confidence": 0.8,
+                    },
+                ),
+            }
+        )
+        proposal_payload = proposal.model_dump(mode="json")
+        proposal_json = canonical_json(proposal_payload)
+        proposal_hash = content_hash(proposal_payload)
+        review_created_at = "2026-12-19T00:00:00+00:00"
+        review_state_hash = MotivationDevelopment._review_hash(
+            call_id,
+            "committed",
+            proposal.summary,
+            "source",
+            proposal_hash,
+            (),
+            (),
+            review_created_at,
+        )
         with kernel.database.transaction() as connection:
-            call_id = new_id("model-call")
             connection.execute(
                 "INSERT INTO model_calls("
                 "call_id, subject_id, provider, model, purpose, request_hash, "
@@ -30,7 +67,7 @@ def test_cognitive_activity_summary_is_evidence_backed_and_subject_scoped(tmp_pa
                     call_id,
                     "succeeded",
                     1,
-                    "2026-12-19T00:00:00+00:00",
+                    review_created_at,
                 ),
             )
             connection.execute(
@@ -38,8 +75,7 @@ def test_cognitive_activity_summary_is_evidence_backed_and_subject_scoped(tmp_pa
                 "topic_id, subject_id, fingerprint, question, normalized_question, "
                 "status, maturity, novelty, testability, information_gain, resource_cost, "
                 "conflict_score, source_count, hypothesis_count, current_revision, "
-                "state_hash, created_at, updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "state_hash, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     "topic-a",
                     kernel.subject_id,
@@ -58,7 +94,7 @@ def test_cognitive_activity_summary_is_evidence_backed_and_subject_scoped(tmp_pa
                     1,
                     "state",
                     "2026-12-18T00:00:00+00:00",
-                    "2026-12-19T00:00:00+00:00",
+                    review_created_at,
                 ),
             )
             connection.execute(
@@ -84,7 +120,7 @@ def test_cognitive_activity_summary_is_evidence_backed_and_subject_scoped(tmp_pa
                     "{}",
                     "plan",
                     "state",
-                    "2026-12-19T00:00:00+00:00",
+                    review_created_at,
                     "2026-12-19T00:01:00+00:00",
                 ),
             )
@@ -100,21 +136,21 @@ def test_cognitive_activity_summary_is_evidence_backed_and_subject_scoped(tmp_pa
                     call_id,
                     "review-a",
                     "committed",
-                    "summary",
+                    proposal.summary,
                     "source",
-                    canonical_json(
-                        {
-                            "interest_trajectories": [
-                                {"topic_id": "topic-a", "disposition": "sustain", "confidence": 0.8}
-                            ]
-                        }
-                    ),
-                    "proposal",
+                    proposal_json,
+                    proposal_hash,
                     "[]",
                     "[]",
-                    "state",
-                    "2026-12-19T00:00:00+00:00",
+                    review_state_hash,
+                    review_created_at,
                 ),
+            )
+        response = {"content": proposal_json}
+        with kernel.database.transaction() as connection:
+            connection.execute(
+                "UPDATE model_calls SET response_json=?, response_hash=? WHERE call_id=?",
+                (canonical_json(response), content_hash(response), call_id),
             )
         summary = PublicProjection(kernel.database).cognitive_activity_summary(
             kernel.subject_id, window_days=30, now=now
@@ -124,20 +160,32 @@ def test_cognitive_activity_summary_is_evidence_backed_and_subject_scoped(tmp_pa
         assert summary["research_activity"]["accepted_source_count"] == 2
         assert summary["research_activity"]["analyzed_observations"] == 0
         assert summary["recent_interest_changes"][0]["disposition"] == "sustain"
+        assert summary["interest_behavior_feedback"][0]["behavior_state"] == (
+            "insufficient_linked_goal_evidence"
+        )
         assert summary["topic_lifecycle"]["evidence_state"] == "sufficient"
         assert summary["interpretation_policy"]["non_action_is_not_disinterest"] is True
         assert "proposal_json" not in json.dumps(summary)
+        with kernel.database.transaction() as connection:
+            connection.execute(
+                "UPDATE model_calls SET response_hash=? WHERE call_id=?",
+                ("tampered-response-hash", call_id),
+            )
+        tampered = PublicProjection(kernel.database).cognitive_activity_summary(
+            kernel.subject_id, window_days=30, now=now
+        )
+        assert tampered["recent_interest_changes"] == []
+        assert tampered["interest_behavior_feedback"] == []
     finally:
         kernel.close()
 
 
-def test_cognitive_activity_summary_rejects_invalid_window_and_clamps_projection(
+def test_cognitive_activity_summary_reports_missing_evidence_and_bounds_window(
     tmp_path: Path,
 ) -> None:
     kernel = SubjectKernel(tmp_path / "noyra.sqlite3", "activity-window", content_hash("window"))
     try:
-        projection = PublicProjection(kernel.database)
-        summary = projection.cognitive_activity_summary(
+        summary = PublicProjection(kernel.database).cognitive_activity_summary(
             kernel.subject_id, window_days=999, now=datetime(2026, 12, 20, tzinfo=UTC)
         )
         assert summary["window_days"] == 365

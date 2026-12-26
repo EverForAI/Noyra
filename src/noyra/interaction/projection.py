@@ -891,12 +891,6 @@ class PublicProjection:
                        updated_at DESC, topic_id LIMIT 20""",
                 (subject_id,),
             ).fetchall()
-            owned_topic_ids = {
-                str(row["topic_id"])
-                for row in connection.execute(
-                    "SELECT topic_id FROM research_topics WHERE subject_id=?", (subject_id,)
-                ).fetchall()
-            }
             recent_topics = connection.execute(
                 """SELECT topic_id, question, status, maturity, information_gain,
                           source_count, hypothesis_count, updated_at
@@ -948,9 +942,9 @@ class PublicProjection:
                 (subject_id, cutoff_iso, cutoff_iso),
             ).fetchall()
             reviews = connection.execute(
-                """SELECT review_id, status, proposal_json, created_at
-                   FROM motivation_reviews WHERE subject_id=? AND created_at>=?
-                   ORDER BY created_at DESC, review_id DESC LIMIT 20""",
+                """SELECT * FROM motivation_reviews
+                   WHERE subject_id=? AND status IN ('committed','no_change') AND created_at>=?
+                   ORDER BY created_at DESC, rowid DESC LIMIT 16""",
                 (subject_id, cutoff_iso),
             ).fetchall()
 
@@ -977,36 +971,156 @@ class PublicProjection:
                 confidence_revisions += 1
 
         interest_changes: list[dict[str, Any]] = []
-        for row in reviews:
-            try:
-                payload = json.loads(str(row["proposal_json"]))
-            except (TypeError, ValueError):
-                payload = {}
-            trajectories = (
-                payload.get("interest_trajectories", []) if isinstance(payload, dict) else []
-            )
-            if not isinstance(trajectories, list):
-                continue
-            for trajectory in trajectories[:6]:
-                if not isinstance(trajectory, dict):
+        behavior_feedback: list[dict[str, Any]] = []
+        from noyra.cognition.motivation import MotivationDevelopment
+        from noyra.cognition.research import AutonomousResearch
+        from noyra.core.errors import IntegrityError
+
+        with self.database.read_transaction() as connection:
+            for review in reviews:
+                try:
+                    MotivationDevelopment._review_from_row(review)
+                    MotivationDevelopment.verify_review_call(connection, subject_id, review)
+                    payload = json.loads(str(review["proposal_json"]))
+                except (IntegrityError, TypeError, ValueError):
                     continue
-                topic_id = trajectory.get("topic_id")
-                disposition = trajectory.get("disposition")
-                if (
-                    not isinstance(topic_id, str)
-                    or topic_id not in owned_topic_ids
-                    or not isinstance(disposition, str)
-                ):
-                    continue
-                interest_changes.append(
-                    {
-                        "topic_id": topic_id,
-                        "disposition": disposition,
-                        "confidence": trajectory.get("confidence"),
-                        "review_status": str(row["status"]),
-                        "reviewed_at": str(row["created_at"]),
-                    }
+                trajectories = (
+                    payload.get("interest_trajectories", []) if isinstance(payload, dict) else []
                 )
+                if not isinstance(trajectories, list):
+                    continue
+                for trajectory in trajectories[:6]:
+                    if not isinstance(trajectory, dict):
+                        continue
+                    topic_id = trajectory.get("topic_id")
+                    disposition = trajectory.get("disposition")
+                    if not isinstance(topic_id, str) or not isinstance(disposition, str):
+                        continue
+                    topic_owned = connection.execute(
+                        "SELECT 1 FROM research_topics WHERE subject_id=? AND topic_id=?",
+                        (subject_id, topic_id),
+                    ).fetchone()
+                    if topic_owned is None:
+                        continue
+                    review_at = str(review["created_at"])
+                    interest_changes.append(
+                        {
+                            "topic_id": topic_id,
+                            "disposition": disposition,
+                            "confidence": trajectory.get("confidence"),
+                            "review_status": str(review["status"]),
+                            "reviewed_at": review_at,
+                        }
+                    )
+                    goals = connection.execute(
+                        """SELECT DISTINCT g.goal_id,
+                                  (SELECT COUNT(DISTINCT other.topic_id)
+                                   FROM research_topic_links other
+                                   WHERE other.subject_id=l.subject_id
+                                     AND other.target_id=l.target_id
+                                     AND other.link_type='goal'
+                                     AND other.relation='candidate_goal') AS linked_topic_count
+                           FROM research_topic_links l
+                           JOIN goals g ON g.subject_id=l.subject_id AND g.goal_id=l.target_id
+                           WHERE l.subject_id=? AND l.topic_id=? AND l.link_type='goal'
+                             AND l.relation='candidate_goal'
+                             AND g.status IN ('active','paused','reconsidering','completed')
+                           ORDER BY g.goal_id LIMIT 12""",
+                        (subject_id, topic_id),
+                    ).fetchall()
+                    if not goals:
+                        behavior_feedback.append(
+                            {
+                                "topic_id": topic_id,
+                                "reviewed_at": review_at,
+                                "disposition": disposition,
+                                "behavior_state": "insufficient_linked_goal_evidence",
+                                "research_run_count": 0,
+                                "verified_reading_count": 0,
+                                "evaluated_run_count": 0,
+                            }
+                        )
+                        continue
+                    uniquely_linked_goals = [
+                        goal for goal in goals if int(goal["linked_topic_count"]) == 1
+                    ]
+                    if not uniquely_linked_goals:
+                        behavior_feedback.append(
+                            {
+                                "topic_id": topic_id,
+                                "reviewed_at": review_at,
+                                "disposition": disposition,
+                                "behavior_state": "insufficient_topic_specific_run_evidence",
+                                "linked_goal_count": len(goals),
+                                "research_run_count": 0,
+                                "verified_reading_count": 0,
+                                "evaluated_run_count": 0,
+                            }
+                        )
+                        continue
+                    goal_ids = [str(goal["goal_id"]) for goal in uniquely_linked_goals]
+                    placeholders = ",".join("?" for _ in goal_ids)
+                    run_rows = connection.execute(
+                        f"""SELECT * FROM research_search_runs WHERE subject_id=?
+                            AND goal_id IN ({placeholders}) AND created_at>?
+                            ORDER BY created_at, research_id LIMIT 24""",
+                        (subject_id, *goal_ids, review_at),
+                    ).fetchall()
+                    verified_reading_count = 0
+                    reading_receipt_run_count = 0
+                    verified_run_ids: list[str] = []
+                    unverified_run_count = 0
+                    for run in run_rows:
+                        try:
+                            readings = AutonomousResearch.verified_readings(
+                                connection, subject_id, run
+                            )
+                        except (IntegrityError, KeyError, TypeError, ValueError):
+                            unverified_run_count += 1
+                            continue
+                        verified_run_ids.append(str(run["research_id"]))
+                        if readings is not None:
+                            reading_receipt_run_count += 1
+                            verified_reading_count += len(readings)
+                    evaluated_run_count = 0
+                    if verified_run_ids:
+                        run_marks = ",".join("?" for _ in verified_run_ids)
+                        evaluated_run_count = int(
+                            connection.execute(
+                                """SELECT COUNT(*) FROM outcome_evaluations
+                                   WHERE subject_id=? AND source_type='research'
+                                     AND source_id IN ("""
+                                + run_marks
+                                + ")",
+                                (subject_id, *verified_run_ids),
+                            ).fetchone()[0]
+                        )
+                    if evaluated_run_count:
+                        behavior_state = "research_outcome_evaluated"
+                    elif verified_reading_count:
+                        behavior_state = "verified_reading_observed"
+                    elif verified_run_ids:
+                        behavior_state = "integrity_verified_without_reading_evidence"
+                    elif run_rows:
+                        behavior_state = "research_records_unverified"
+                    else:
+                        behavior_state = "no_post_review_research_observed"
+                    behavior_feedback.append(
+                        {
+                            "topic_id": topic_id,
+                            "reviewed_at": review_at,
+                            "disposition": disposition,
+                            "behavior_state": behavior_state,
+                            "research_run_count": len(run_rows),
+                            "integrity_verified_run_count": len(verified_run_ids),
+                            "unverified_run_count": unverified_run_count,
+                            "reading_receipt_run_count": reading_receipt_run_count,
+                            "verified_reading_count": verified_reading_count,
+                            "evaluated_run_count": evaluated_run_count,
+                            "no_action_is_not_disinterest": behavior_state
+                            == "no_post_review_research_observed",
+                        }
+                    )
 
         source_distribution: dict[str, dict[str, int]] = {}
         analyzed_observations = 0
@@ -1037,6 +1151,7 @@ class PublicProjection:
             "current_research_topics": [dict(row) for row in topics],
             "recent_topic_changes": [dict(row) for row in recent_topics],
             "recent_interest_changes": interest_changes[:30],
+            "interest_behavior_feedback": behavior_feedback[:30],
             "research_activity": {
                 "search_runs": len(searches),
                 "status_counts": status_counts,

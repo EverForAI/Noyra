@@ -74,7 +74,7 @@ def _motivation_trajectory(db: Any, subject_id: str, goal_id: str) -> dict[str, 
     rows = db.execute(
         "SELECT * FROM motivation_reviews "
         "WHERE subject_id=? AND status IN ('committed','no_change') "
-        "ORDER BY created_at DESC,review_id DESC LIMIT 16",
+        "ORDER BY created_at DESC,rowid DESC LIMIT 16",
         (subject_id,),
     ).fetchall()
     for row in rows:

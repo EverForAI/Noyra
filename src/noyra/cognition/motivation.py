@@ -261,7 +261,7 @@ class MotivationDevelopment:
         with self.database.connection() as connection:
             row = connection.execute(
                 "SELECT * FROM motivation_reviews WHERE subject_id = ? "
-                "ORDER BY created_at DESC, review_id DESC LIMIT 1",
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (self.subject_id,),
             ).fetchone()
         return None if row is None else self._review_from_row(row)
