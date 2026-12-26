@@ -919,6 +919,111 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("stranger", second_data_message.content)
         self.assertIn("founder", second_data_message.content)
 
+    async def test_resume_prepared_world_request_preserves_old_and_new_contracts(
+        self: Self,
+    ) -> None:
+        from noyra.cognitive_wait_maintenance import world_output_summary
+
+        for routine in (False, True):
+            provider = FakeProvider([ProviderResponse(self.proposal(), ModelUsage(50, 20))])
+            cycle = self.cycle(provider)
+            cycle.bootstrap()
+            source = cycle.sources.active(self.subject_id)[0]
+            self.web_text = f"Independent sample {routine}"
+            obs, _ = cycle.observations.record(
+                self.subject_id, source.source_id, await self.reader.fetch(source)
+            )
+            assert obs is not None
+            with (
+                patch.object(
+                    cycle.gateway.ledger, "authorize_attempt", side_effect=SimulatedProcessExit
+                ),
+                self.assertRaises(SimulatedProcessExit),
+            ):
+                await cycle._proposal_for(source, obs, routine=routine)
+            self.assertFalse(provider.requests)
+            restarted = self.cycle(provider)
+            resumed = await restarted._proposal_for(source, obs, routine=True)
+            self.assertNotIsInstance(resumed, str)
+            self.assertEqual(len(provider.requests), 1)
+            self.assertEqual(
+                provider.requests[0].schema_name,
+                "ReadingProposal" if routine else "CognitionProposal",
+            )
+        with self.kernel.database.connection() as db:
+            totals = world_output_summary(db, self.subject_id)
+            self.assertEqual(
+                (
+                    totals["calls"],
+                    totals["succeeded"],
+                    totals["unverified_receipts"],
+                    totals["committed"],
+                ),
+                (2, 2, 2, 0),
+            )
+
+    async def test_routine_reading_without_forecast_commits_and_replays(self: Self) -> None:
+        from dataclasses import replace
+
+        from noyra.core.admission import bind_lease
+
+        data = json.loads(self.proposal())
+        data.update(predictions=[], goals=[], affect_impulses=[])
+        provider = FakeProvider([ProviderResponse(json.dumps(data), ModelUsage(100, 30))])
+        cycle = self.cycle(provider)
+        cycle.bootstrap()
+        source = cycle.sources.active(self.subject_id)[0]
+        obs, _ = cycle.observations.record(
+            self.subject_id, source.source_id, await self.reader.fetch(source)
+        )
+        assert obs is not None
+        run = cycle.genesis.start(self.subject_id, minimum_cycles=2)
+        lease = self.kernel.admission.begin("cognition")
+        try:
+            with bind_lease(lease):
+                result = await cycle._proposal_for(source, obs, routine=True)
+                assert not isinstance(result, str)
+                self.assertEqual(result[0].predictions, ())
+                self.assertEqual(
+                    await cycle._run_world(replace(run, status="complete"), mode="cognition"),
+                    "cognition_committed",
+                )
+        finally:
+            self.kernel.admission.finish(lease)
+        self.assertEqual(len(provider.requests), 1)
+        from noyra.cognitive_wait_maintenance import world_output_summary
+
+        with self.kernel.database.connection() as db:
+            metrics = world_output_summary(db, self.subject_id)
+            self.assertEqual(
+                metrics,
+                dict(
+                    calls=1,
+                    attempts=1,
+                    succeeded=1,
+                    invalid=0,
+                    unknown=0,
+                    committed=1,
+                    analyzed=1,
+                    with_claims=1,
+                    unverified_receipts=0,
+                ),
+            )
+            self.assertEqual(world_output_summary(db, "other")["calls"], 0)
+        self.assertEqual(provider.requests[0].schema_name, "ReadingProposal")
+        self.assertEqual(self.world_commit_counts()["predictions"], 0)
+        self.assertEqual(self.world_commit_counts()["claims"], 1)
+        self.assertIsNone(cycle._pending_observation())
+
+    async def test_genesis_still_requires_prediction(self: Self) -> None:
+        data = json.loads(self.proposal())
+        data["predictions"] = []
+        provider = FakeProvider([ProviderResponse(json.dumps(data), ModelUsage(100, 30))])
+        cycle = self.cycle(provider)
+        self.assertEqual(await cycle.run_once(), "model_call_failed")
+        self.assertEqual(provider.requests[0].schema_name, "CognitionProposal")
+        self.assertEqual(self.world_commit_counts()["claims"], 0)
+
     async def test_budget_denials_do_not_reject_observation_after_restart(self: Self) -> None:
         provider = FakeProvider(
             [ProviderResponse(content=self.proposal(), usage=ModelUsage(100, 10))]

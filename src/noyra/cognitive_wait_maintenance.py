@@ -315,6 +315,60 @@ def exploration_summary(connection: sqlite3.Connection, subject_id: str) -> dict
     }
 
 
+def world_output_summary(connection: sqlite3.Connection, subject_id: str) -> dict[str, int]:
+    """Last 100 world calls, not all-time or page totals. Count each receipt once."""
+    calls = connection.execute(
+        "SELECT call_id,purpose,status,error_code FROM model_calls WHERE subject_id=? "
+        "AND purpose GLOB 'world_cognition:*' ORDER BY rowid DESC LIMIT 100",
+        (subject_id,),
+    ).fetchall()
+    result = dict(
+        calls=len(calls),
+        attempts=0,
+        succeeded=0,
+        invalid=0,
+        unknown=0,
+        committed=0,
+        analyzed=0,
+        with_claims=0,
+        unverified_receipts=0,
+    )
+    for call_id, purpose, status, error in calls:
+        result["attempts"] += connection.execute(
+            "SELECT count(*) FROM model_attempts WHERE subject_id=? AND call_id=?",
+            (subject_id, call_id),
+        ).fetchone()[0]
+        result["invalid"] += int(status == "failed" and error == "structured_output_invalid")
+        result["unknown"] += int(status == "unknown")
+        if status != "succeeded":
+            continue
+        result["succeeded"] += 1
+        oid = purpose.partition(":")[2]
+        receipt = "evt_world_commit_" + content_hash([subject_id, oid])
+        row = connection.execute(
+            "SELECT o.status, CASE WHEN e.payload_archive_key IS NULL AND "
+            "length(CAST(e.payload_json AS BLOB)) <= 16384 THEN e.payload_json END, "
+            "e.payload_hash FROM events e JOIN observations o "
+            "ON o.subject_id=e.subject_id AND o.observation_id=? WHERE e.event_id=? "
+            "AND e.subject_id=? AND e.event_type='cognition_committed' "
+            "AND e.source='cognition_supervisor'",
+            (oid, receipt, subject_id),
+        ).fetchone()
+        if row is None or row[1] is None:
+            result["unverified_receipts"] += 1
+            continue
+        payload = json.loads(row[1])
+        if not isinstance(payload, dict) or content_hash(payload) != row[2]:
+            raise IntegrityError("world receipt mismatch")
+        if payload.get("model_call_id") != call_id or payload.get("observation_id") != oid:
+            result["unverified_receipts"] += 1
+            continue
+        result["committed"] += 1
+        result["analyzed"] += int(row[0] == "analyzed")
+        result["with_claims"] += int(bool(payload.get("claim_ids")))
+    return result
+
+
 def diagnose_waits(
     connection: sqlite3.Connection,
     path: Path,
@@ -358,6 +412,7 @@ def diagnose_waits(
     )
     return {
         "mode": "diagnose",
+        "recent_world_calls": world_output_summary(connection, subject_id),
         "scanned": plan["scanned"],
         "next_cursor": plan["next_cursor"],
         "wait_categories": dict(categories),

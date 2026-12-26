@@ -646,19 +646,24 @@ async def test_gateway_state_race_cannot_turn_an_unknown_call_into_a_new_retry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "created_at", "expected"),
+    ("status", "ownership", "expected"),
     [
-        ("rejected", "2026-08-14T13:00:00+00:00", False),
-        ("no_results", "2026-08-13T13:00:00+00:00", False),
-        ("no_results", "2026-08-14T13:00:00+00:00", True),
+        ("rejected", "legacy", False),
+        ("no_results", "before", False),
+        ("no_results", "legacy", True),
+        ("no_results", "independent", False),
+        ("no_results", "phase", True),
     ],
 )
-async def test_legacy_research_dependency_matches_evaluator_scope(
+async def test_research_dependency_requires_project_ownership(
     case: helpers.AutonomousProjectsTestCase,
     status: str,
-    created_at: str,
+    ownership: str,
     expected: bool,
 ) -> None:
+    created_at = (
+        "2026-08-13T13:00:00+00:00" if ownership == "before" else "2026-08-14T13:00:00+00:00"
+    )
     from noyra.core.types import content_hash
 
     manager = await active(case)
@@ -671,9 +676,9 @@ async def test_legacy_research_dependency_matches_evaluator_scope(
             "INSERT INTO research_search_runs(research_id,subject_id,planner_call_id,goal_id,"
             "idempotency_key,status,initial_method,final_method,query_hash,result_count,"
             "accepted_source_ids_json,rounds_json,plan_json,plan_hash,state_hash,"
-            "created_at,completed_at) "
+            "created_at,completed_at,project_id,phase_id) "
             "VALUES ('fixture-dependency',?,?,?,'fixture-dependency',?,'browser','browser',?,0,"
-            "'[]','[]','{}',?,?,?,?)",
+            "'[]','[]','{}',?,?,?,?,?,?)",
             (
                 case.subject_id,
                 planner,
@@ -684,9 +689,68 @@ async def test_legacy_research_dependency_matches_evaluator_scope(
                 content_hash({}),
                 created_at,
                 created_at,
+                project.project_id if ownership == "phase" else None,
+                project.current_phase_id if ownership == "phase" else None,
             ),
         )
+        if ownership in {"legacy", "before"}:
+            manager._record_resource_use_connection(
+                c,
+                project.project_id,
+                "search",
+                1,
+                "research_run",
+                "fixture-dependency",
+                case.clock_value,
+            )
+    manager._sync_resource_usage(project)
+    manager._sync_resource_usage(project)
+    with case.kernel.database.connection() as db:
+        assert manager._usage_connection(db, project.project_id)["search"] == int(
+            ownership != "independent"
+        )
     assert manager.pending_dependencies(project) is expected
+
+
+@pytest.mark.asyncio
+async def test_only_bound_actions_charge_project_even_after_pause(
+    case: helpers.AutonomousProjectsTestCase,
+) -> None:
+    from noyra.core import ActionLedger
+
+    manager = await active(case)
+    project = manager.projects()[0]
+    ledger = ActionLedger(case.kernel.database)
+
+    def prepare(key: str, bound: bool) -> None:
+        ledger.prepare(
+            case.subject_id,
+            "web_read",
+            "web_read",
+            "https://example.com/page",
+            {},
+            goal_id=project.goal_id,
+            project_id=project.project_id if bound else None,
+            phase_id=project.current_phase_id if bound else None,
+            idempotency_key=key,
+        )
+
+    prepare("independent", False)
+    prepare("project", True)
+    manager._sync_resource_usage(project)
+    manager._apply_local_transition(project, "paused", "pause fixture", reason_code="fixture_pause")
+    prepare("after-pause", False)
+    paused = manager.get(project.project_id)
+    manager._sync_resource_usage(paused)
+    with case.kernel.database.connection() as db:
+        assert manager._usage_connection(db, project.project_id)["external_action"] == 1
+        assert (
+            db.execute(
+                "SELECT count(*) FROM actions WHERE goal_id=?", (project.goal_id,)
+            ).fetchone()[0]
+            == 3
+        )
+    manager.verify_integrity()
 
 
 @pytest.mark.asyncio

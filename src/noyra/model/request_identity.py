@@ -105,7 +105,9 @@ def logical_key_from_route(physical_key: str, pool: str) -> str:
     return head
 
 
-def business_request_key(database: Database, subject_id: str, purpose: str) -> str:
+def business_request_key(
+    database: Database, subject_id: str, purpose: str, *, routine_reading: bool = False
+) -> str:
     """Continue unresolved requests; only settled attempts advance a generation.
 
     Existing keys are read from the durable ledger, including pre-upgrade keys.
@@ -130,4 +132,7 @@ def business_request_key(database: Database, subject_id: str, purpose: str) -> s
             "AND status IN ('succeeded','failed')",
             (subject_id, purpose),
         ).fetchone()[0]
-    return f"business-round-v1:{purpose}:{int(settled) + 1}"
+    key = f"business-round-v1:{purpose}:{int(settled) + 1}"
+    if routine_reading and purpose.startswith("world_cognition:"):
+        return key + ":reading-v1"
+    return key

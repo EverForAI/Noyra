@@ -20,6 +20,7 @@ from noyra.cognition.types import (
     InteractionCognitionProposal,
     IntrinsicThoughtProposal,
     MotivationDevelopmentProposal,
+    ReadingProposal,
     RelationshipSocialProposal,
     SelfModelProposal,
     SemanticMemoryIntegrationProposal,
@@ -51,6 +52,7 @@ def assert_strict_schema(value: Any) -> None:
     "output",
     [
         CognitionProposal,
+        ReadingProposal,
         ActionDeliberationProposal,
         EpistemicReviewProposal,
         SoftwarePrototypeProposal,
