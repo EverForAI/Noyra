@@ -721,8 +721,10 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             store.mark(observation.observation_id, "analyzed", subject_id=self.subject_id)
         return observation.event_id
 
-    def inquiry_claim(self: Self, host: str, text: str, doi: str = "") -> dict[str, str]:
-        from noyra.world import ClaimProposal, WorldClaimStore
+    def inquiry_claim(
+        self: Self, host: str, text: str, doi: str = "", *, freshness: str = "unknown"
+    ) -> dict[str, str]:
+        from noyra.world import ClaimEvidenceAssessment, ClaimProposal, WorldClaimStore
 
         event = self.record_reading(host, "tidal gauges drift " + text + doi)
         with self.kernel.database.connection() as db:
@@ -733,6 +735,15 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             self.subject_id,
             ClaimProposal(proposition=text, confidence=0.6),
             evidence_observation_ids=(observation,),
+            evidence_assessments=(
+                ClaimEvidenceAssessment(
+                    observation_id=observation,
+                    stance="supports",
+                    basis="unknown",
+                    freshness=freshness,
+                    reason="Test fixture evidence freshness assessment.",
+                ),
+            ),
         )
         with self.kernel.database.connection() as db:
             revision = db.execute(
@@ -807,11 +818,108 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             (parent.topic_id, "related", derived.topic_id), store.lineage(parent.topic_id)
         )
+        from noyra.cognition import inquiry
+        from noyra.cognition.topic_evidence import latest_agenda
+
+        with self.kernel.database.connection() as db:
+            derived_agenda = latest_agenda(db, self.subject_id, derived.topic_id)
+            assert derived_agenda is not None
+            recalled = inquiry.related_materials(db, self.subject_id, derived_agenda[0])
+        self.assertEqual([item["topic_id"] for item in recalled], [parent.topic_id])
+        self.assertEqual(len(recalled[0]["claims"]), 2)
         self.assertEqual(store.verify_integrity(), 2)
         self.assertEqual(
             store.dossier(parent.topic_id, self.settings())["follow_on_topics"], [derived.topic_id]
         )
         self.assertEqual(len(provider.requests), 2)
+
+    async def test_related_topic_recall_is_context_and_shared_origin_only(self: Self) -> None:
+        from noyra.cognition.inquiry import _comparison
+        from noyra.core.types import content_hash
+
+        shared = content_hash(["host", "example.test"])
+        left = dict(
+            event_id="event-left",
+            revision_id="revision-left",
+            proposition="Current claim A",
+            origins=[shared, "current-a"],
+            evidence_stance="supports",
+            evidence_basis="direct",
+            evidence_freshness="current",
+        )
+        right = dict(
+            event_id="event-right",
+            revision_id="revision-right",
+            proposition="Current claim B",
+            origins=["other-host", "current-b"],
+            evidence_stance="counters",
+            evidence_basis="indirect",
+            evidence_freshness="unknown",
+        )
+        linked_memory = [
+            dict(
+                topic_id="related-topic",
+                question="A neighboring research question",
+                claims=[
+                    dict(
+                        event_id="old-event",
+                        revision_id="old-revision",
+                        proposition="A prior claim",
+                        origins=[shared, "old-origin"],
+                    )
+                ],
+            )
+        ]
+        compared = _comparison({"event-left": left, "event-right": right}, [], linked_memory)
+        assert compared is not None
+        self.assertTrue(compared["related_origin_signal"])
+        self.assertTrue(compared["repeated_origin_signal"])
+        self.assertEqual(compared["claims"][0]["evidence_stance"], "supports")
+        self.assertEqual(compared["claims"][1]["evidence_freshness"], "unknown")
+
+        unrelated = [
+            dict(
+                topic_id="related-topic",
+                question="A neighboring research question",
+                claims=[
+                    dict(
+                        event_id="old-event",
+                        revision_id="old-revision",
+                        proposition="A prior claim",
+                        origins=["independent-old-origin"],
+                    )
+                ],
+            )
+        ]
+        compared = _comparison({"event-left": left, "event-right": right}, [], unrelated)
+        assert compared is not None
+        self.assertFalse(compared["related_origin_signal"])
+        self.assertFalse(compared["repeated_origin_signal"])
+
+    async def test_inquiry_excludes_explicitly_stale_claim_evidence(self: Self) -> None:
+        from noyra.cognition import inquiry
+        from noyra.cognition.research_topics import anchors
+
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        gateway, _ = self.gateway([self.proposal(ids, next_question=question)])
+        thought = IntrinsicThought(
+            self.kernel.database,
+            self.subject_id,
+            gateway,
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        stale = self.inquiry_claim("old-report", "Older calibration", freshness="stale")
+        current = self.inquiry_claim("new-report", "Current calibration", freshness="current")
+        thought._refresh_agenda()
+        (agenda,) = [item for item in thought.agenda() if item.topic == question]
+        with self.kernel.database.connection() as db:
+            self.assertEqual(len(anchors(db, self.subject_id, agenda.agenda_id)), 2)
+            material = inquiry.materials(db, self.subject_id, agenda.agenda_id)
+        self.assertEqual(set(material), {current["event_id"]})
+        self.assertNotIn(stale["event_id"], material)
 
     async def test_notebook_three_epochs_replay_contest_and_withdraw(self: Self) -> None:
         ids = self.establish_goal_and_affect()

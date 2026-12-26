@@ -26,7 +26,19 @@ def current_review(db: Any, subject: str, agenda: str) -> dict[str, Any] | None:
     if not history:
         return None
     material = inquiry.materials(db, subject, agenda)
-    if history[-1]["revisions"] != {e: v["revision_id"] for e, v in material.items()}:
+    related_revisions = sorted(
+        {
+            claim["revision_id"]
+            for topic in inquiry.related_materials(db, subject, agenda)
+            for claim in topic["claims"]
+        }
+    )
+    if (
+        history[-1]["revisions"] != {e: v["revision_id"] for e, v in material.items()}
+        or history[-1].get("related_revisions", []) != related_revisions
+        or history[-1].get("related_context_hash", content_hash([]))
+        != inquiry.related_context_hash(db, subject, agenda)
+    ):
         return None
     return history[-1]
 

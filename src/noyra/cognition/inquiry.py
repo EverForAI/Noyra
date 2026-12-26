@@ -98,6 +98,19 @@ def history(db: Any, subject: str, agenda: str) -> list[dict[str, Any]]:
                 or not all(isinstance(v, str) for v in record["origins"])
                 or not isinstance(record["shared_origin_signal"], bool)
                 or not isinstance(record["repeated_origin_signal"], bool)
+                or not isinstance(record.get("related_origin_signal", False), bool)
+                or not isinstance(record.get("related_revisions", []), list)
+                or len(record.get("related_revisions", [])) > 9
+                or not all(isinstance(v, str) for v in record.get("related_revisions", []))
+                or record.get("related_revisions", [])
+                != sorted(set(record.get("related_revisions", [])))
+                or (
+                    "related_context_hash" in record
+                    and (
+                        not isinstance(record["related_context_hash"], str)
+                        or re.fullmatch(r"[0-9a-f]{64}", record["related_context_hash"]) is None
+                    )
+                )
                 or not proposal.hypotheses
                 or _states(proposal, refs, {**record, "previous": _previous(result)})
                 != record["states"]
@@ -116,23 +129,26 @@ def history(db: Any, subject: str, agenda: str) -> list[dict[str, Any]]:
 
 
 def materials(db: Any, subject: str, agenda: str) -> dict[str, dict[str, Any]]:
-    """Use short, single-observation claims. Never copy page bodies into private thought."""
+    """Load exact current claim evidence and exclude explicitly stale observations."""
     result = {}
     for anchor in research_topics.anchors(db, subject, agenda):
         event = anchor["event_id"]
         row = db.execute(
             """SELECT r.revision_id,r.proposition,o.content_hash,s.url,
-            substr(o.content,1,4096)
+            substr(o.content,1,4096),coalesce(a.stance,'unclassified'),
+            coalesce(a.basis,'unknown'),coalesce(a.freshness,'unknown')
             FROM observations o JOIN world_sources s ON s.source_id=o.source_id
-            JOIN causal_links l ON l.source_type='observation' AND l.source_id=o.observation_id
-            AND l.subject_id=o.subject_id AND l.target_type='world_claim' AND l.relation='supports'
-            JOIN world_claims w ON w.claim_id=l.target_id AND w.subject_id=o.subject_id
+            JOIN world_claims w ON w.subject_id=o.subject_id
             JOIN world_claim_revisions r ON r.claim_id=w.claim_id
-            AND r.revision_number=w.current_revision
+              AND r.revision_number=w.current_revision
+            LEFT JOIN world_claim_revision_evidence a ON a.subject_id=o.subject_id
+              AND a.claim_id=w.claim_id AND a.revision_id=r.revision_id
+              AND a.observation_id=o.observation_id
             WHERE o.subject_id=? AND o.event_id=? AND w.status='active' AND r.status='active'
             AND o.content_archive_key IS NULL AND s.subject_id=o.subject_id
             AND length(r.proposition)<=320 AND json_array_length(r.evidence_observation_ids_json)=1
             AND json_extract(r.evidence_observation_ids_json,'$[0]')=o.observation_id
+            AND coalesce(a.freshness,'unknown')!='stale'
             ORDER BY w.updated_at DESC,w.claim_id LIMIT 1""",
             (subject, event),
         ).fetchone()
@@ -147,8 +163,77 @@ def materials(db: Any, subject: str, agenda: str) -> dict[str, dict[str, Any]]:
             if len(dois) > 16:
                 return {}
             keys.update(content_hash(["doi", doi]) for doi in dois)
-            result[event] = dict(revision_id=row[0], proposition=row[1], origins=sorted(keys))
+            result[event] = dict(
+                revision_id=row[0],
+                proposition=row[1],
+                origins=sorted(keys),
+                evidence_stance=row[5],
+                evidence_basis=row[6],
+                evidence_freshness=row[7],
+            )
     return result
+
+
+def related_materials(db: Any, subject: str, agenda: str) -> list[dict[str, Any]]:
+    """Recall a small, explicit related-topic sample as context, never as current proof."""
+    linked = db.execute(
+        """SELECT topic_id FROM research_topic_links WHERE subject_id=?
+        AND link_type='agenda' AND target_id=? AND relation='topic_agenda' LIMIT 2""",
+        (subject, agenda),
+    ).fetchall()
+    if len(linked) != 1:
+        return []
+    topic_id = linked[0][0]
+    neighbors = db.execute(
+        """SELECT DISTINCT CASE WHEN source_id=? THEN target_id ELSE source_id END AS topic_id
+        FROM research_topic_edges WHERE subject_id=? AND kind='related'
+        AND (source_id=? OR target_id=?) ORDER BY topic_id LIMIT 3""",
+        (topic_id, subject, topic_id, topic_id),
+    ).fetchall()
+    result: list[dict[str, Any]] = []
+    for (related_id,) in neighbors:
+        topic = db.execute(
+            "SELECT question FROM research_topics WHERE subject_id=? AND topic_id=?",
+            (subject, related_id),
+        ).fetchone()
+        prior_agenda = db.execute(
+            """SELECT target_id FROM research_topic_links WHERE subject_id=? AND topic_id=?
+            AND link_type='agenda' AND relation='topic_agenda' ORDER BY rowid DESC LIMIT 1""",
+            (subject, related_id),
+        ).fetchone()
+        if topic is None or prior_agenda is None:
+            continue
+        prior = materials(db, subject, prior_agenda[0])
+        claims = [
+            dict(
+                event_id=event,
+                revision_id=value["revision_id"],
+                proposition=value["proposition"][:320],
+                origins=value["origins"],
+            )
+            for event, value in prior.items()
+        ][:3]
+        if claims:
+            result.append(dict(topic_id=related_id, question=topic[0][:320], claims=claims))
+    return result
+
+
+def _public_related_materials(related: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        dict(
+            topic_id=topic["topic_id"],
+            question=topic["question"],
+            claims=[
+                {key: value for key, value in claim.items() if key != "origins"}
+                for claim in topic["claims"]
+            ],
+        )
+        for topic in related
+    ]
+
+
+def related_context_hash(db: Any, subject: str, agenda: str) -> str:
+    return content_hash(_public_related_materials(related_materials(db, subject, agenda)))
 
 
 def comparison(db: Any, subject: str, agenda: str) -> dict[str, Any] | None:
@@ -158,7 +243,14 @@ def comparison(db: Any, subject: str, agenda: str) -> dict[str, Any] | None:
 def _compare_cycle(
     db: Any, subject: str, agenda: str, sources: dict[str, dict[str, Any]]
 ) -> dict[str, Any] | None:
-    result = _comparison(sources, history(db, subject, agenda))
+    related = related_materials(db, subject, agenda)
+    result = _comparison(sources, history(db, subject, agenda), related)
+    if result is not None:
+        result["related_prior_topics"] = _public_related_materials(related)
+        result["related_revisions"] = sorted(
+            {claim["revision_id"] for topic in related for claim in topic["claims"]}
+        )
+        result["related_context_hash"] = content_hash(result["related_prior_topics"])
     if result is not None and topic_policy.available(db):
         # Start new hypotheses, not a clean provenance slate.
         past = db.execute(
@@ -190,7 +282,9 @@ def _previous(prior: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 
 def _comparison(
-    sources: dict[str, dict[str, Any]], prior: list[dict[str, Any]]
+    sources: dict[str, dict[str, Any]],
+    prior: list[dict[str, Any]],
+    related: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     if len(sources) != 2:
         return None
@@ -199,13 +293,28 @@ def _comparison(
     left, right = sources.values()
     groups = set(left["origins"]) & set(right["origins"])
     previous = {key for r in prior for key in r["origins"]}
+    related_origins = {
+        key for topic in (related or []) for claim in topic["claims"] for key in claim["origins"]
+    }
+    current_origins = {key for source in sources.values() for key in source["origins"]}
+    related_overlap = bool(current_origins.intersection(related_origins))
     return dict(
         claims=[
-            dict(event_id=e, revision_id=v["revision_id"], proposition=v["proposition"])
+            dict(
+                event_id=e,
+                revision_id=v["revision_id"],
+                proposition=v["proposition"],
+                evidence_stance=v["evidence_stance"],
+                evidence_basis=v["evidence_basis"],
+                evidence_freshness=v["evidence_freshness"],
+            )
             for e, v in sources.items()
         ],
         shared_origin_signal=bool(groups),
-        repeated_origin_signal=any(previous.intersection(v["origins"]) for v in sources.values()),
+        repeated_origin_signal=(
+            any(previous.intersection(v["origins"]) for v in sources.values()) or related_overlap
+        ),
+        related_origin_signal=related_overlap,
         previous=_previous(prior),
     )
 
@@ -235,6 +344,9 @@ def adjudicate(
             states=states,
             shared_origin_signal=current["shared_origin_signal"],
             repeated_origin_signal=current["repeated_origin_signal"],
+            related_revisions=current.get("related_revisions", []),
+            related_origin_signal=current.get("related_origin_signal", False),
+            related_context_hash=current.get("related_context_hash", content_hash([])),
         )
     )
 
@@ -266,6 +378,10 @@ def _states(
                 and not current["repeated_origin_signal"]
             ):
                 state = "withdrawn"
+        elif "uncertain" in signals:
+            state = (
+                "contested" if old and old["state"] in {"provisional", "contested"} else "untested"
+            )
         elif (
             signals.count("support") == 2
             and not current["shared_origin_signal"]

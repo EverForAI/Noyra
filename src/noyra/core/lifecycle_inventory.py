@@ -120,7 +120,8 @@ _GROUPS: dict[str, str] = {
     observation_status_transitions observations research_search_runs
     search_provider_configs search_provider_controls search_provider_revisions
     search_provider_routing search_provider_uses search_routing_settings
-    world_claim_revisions world_claims world_feed_seen world_poll_state
+    world_claim_revision_evidence world_claim_revisions world_claims
+    world_feed_seen world_poll_state
     world_source_revisions world_sources
     """,
     "sleep": """

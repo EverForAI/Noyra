@@ -111,6 +111,7 @@ _UNREVIEWED_DOMAINS = (
     "causal_links",
     "event_payload_segments",
     "world_claims",
+    "world_claim_revision_evidence",
     "predictions",
 )
 

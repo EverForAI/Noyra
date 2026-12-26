@@ -261,4 +261,42 @@ CREATE TRIGGER memory_fts_delete BEFORE DELETE ON memories BEGIN
         WHERE memory_id=OLD.memory_id) AND memory_id=OLD.memory_id;
 END;
 """,
+    134: r"""
+CREATE TABLE IF NOT EXISTS world_claim_revision_evidence (
+    assessment_id TEXT PRIMARY KEY,
+    subject_id TEXT NOT NULL REFERENCES subject_identity(subject_id),
+    claim_id TEXT NOT NULL REFERENCES world_claims(claim_id),
+    revision_id TEXT NOT NULL REFERENCES world_claim_revisions(revision_id),
+    observation_id TEXT NOT NULL REFERENCES observations(observation_id),
+    stance TEXT NOT NULL CHECK(stance IN ('supports','counters','uncertain')),
+    basis TEXT NOT NULL CHECK(basis IN ('direct','indirect','unknown')),
+    freshness TEXT NOT NULL CHECK(freshness IN ('current','stale','unknown')),
+    reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 2000),
+    state_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(revision_id,observation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_claim_revision_evidence_claim
+ ON world_claim_revision_evidence(subject_id,claim_id,revision_id,stance);
+CREATE INDEX IF NOT EXISTS idx_claim_revision_evidence_observation
+ ON world_claim_revision_evidence(subject_id,observation_id);
+CREATE TRIGGER IF NOT EXISTS validate_claim_revision_evidence_insert
+BEFORE INSERT ON world_claim_revision_evidence BEGIN
+    SELECT CASE WHEN NOT EXISTS(
+        SELECT 1 FROM world_claims c JOIN world_claim_revisions r ON r.claim_id=c.claim_id
+        JOIN observations o ON o.subject_id=c.subject_id
+        WHERE c.claim_id=NEW.claim_id AND c.subject_id=NEW.subject_id
+          AND r.revision_id=NEW.revision_id AND o.observation_id=NEW.observation_id
+          AND o.subject_id=NEW.subject_id
+          AND EXISTS(SELECT 1 FROM json_each(r.evidence_observation_ids_json) j
+                     WHERE j.type='text' AND j.value=NEW.observation_id)
+    ) THEN RAISE(ABORT,'claim evidence subject or revision mismatch') END;
+END;
+CREATE TRIGGER IF NOT EXISTS prevent_claim_revision_evidence_update
+BEFORE UPDATE ON world_claim_revision_evidence BEGIN
+ SELECT RAISE(ABORT,'claim revision evidence is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_claim_revision_evidence_delete
+BEFORE DELETE ON world_claim_revision_evidence BEGIN
+ SELECT RAISE(ABORT,'claim revision evidence is append-only'); END;
+""",
 }

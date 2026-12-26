@@ -838,6 +838,10 @@ _OWNERSHIP_GRAPHS[133] = {
     **_OWNERSHIP_GRAPHS[132],
     "research_topic_edges": _subject_rule(),
 }
+_OWNERSHIP_GRAPHS[134] = {
+    **_OWNERSHIP_GRAPHS[133],
+    "world_claim_revision_evidence": _subject_rule(),
+}
 
 
 @dataclass(frozen=True)

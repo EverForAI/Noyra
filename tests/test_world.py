@@ -18,11 +18,12 @@ from noyra.core import (
     StorageLifecycleManager,
     StorageQuota,
 )
-from noyra.core.database import CURRENT_SCHEMA_VERSION
+from noyra.core.database import _SCHEMA_DDL_FINGERPRINTS, CURRENT_SCHEMA_VERSION
 from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash
 from noyra.mind import AppraisalInput, MindEngine
 from noyra.world import (
+    ClaimEvidenceAssessment,
     ClaimProposal,
     FetchedDocument,
     GenesisProtocol,
@@ -359,6 +360,223 @@ class WorldTestCase(unittest.IsolatedAsyncioTestCase):
             ).fetchone()[0]
         self.assertEqual(links, 2)
         self.assertEqual(WorldIntegrity(self.database).verify(self.subject_id)["world_claims"], 1)
+
+    def test_claim_evidence_revisions_preserve_mixed_stances_and_lineage(self: Self) -> None:
+        first = self.record_observation("duplicate body")
+        mirror = self.registry.register(
+            self.subject_id,
+            "Mirror Publisher",
+            "https://mirror.example.test/report",
+            "web",
+            trust_score=0.5,
+            status="active",
+            reason="independent registered source for evidence test",
+        )
+        body = first.content
+        mirrored = FetchedDocument(
+            url=mirror.url,
+            title="Syndicated copy",
+            content=body,
+            content_hash=first.content_hash,
+            media_type="text/html",
+            injection_signals=(),
+            etag=None,
+            last_modified=None,
+            fetched_at=self.clock_value,
+        )
+        second = ObservationStore(self.database).record(
+            self.subject_id, mirror.source_id, mirrored
+        )[0]
+        store = WorldClaimStore(self.database)
+        claim = store.create(
+            self.subject_id,
+            ClaimProposal(proposition="A claim with mixed evidence.", confidence=0.6),
+            evidence_observation_ids=(first.observation_id, second.observation_id),
+            evidence_assessments=(
+                ClaimEvidenceAssessment(
+                    observation_id=first.observation_id,
+                    stance="supports",
+                    basis="direct",
+                    freshness="current",
+                    reason="The observation explicitly reports the measured value.",
+                ),
+                ClaimEvidenceAssessment(
+                    observation_id=second.observation_id,
+                    stance="counters",
+                    basis="indirect",
+                    freshness="stale",
+                    reason="The syndicated copy reports an incompatible value and is marked stale.",
+                ),
+            ),
+        )
+        summary = store.evidence_summary(claim.claim_id, subject_id=self.subject_id)
+        self.assertEqual(summary.independent_origin_count, 1)
+        self.assertEqual(
+            summary.duplicate_content_groups,
+            (tuple(sorted((first.observation_id, second.observation_id))),),
+        )
+        self.assertEqual(summary.stale_observation_ids, (second.observation_id,))
+        with self.database.connection() as connection:
+            relations = connection.execute(
+                "SELECT relation,strength FROM causal_links WHERE target_id=? ORDER BY rowid",
+                (claim.claim_id,),
+            ).fetchall()
+        self.assertEqual([row["relation"] for row in relations], ["supports", "contests"])
+        self.assertGreater(relations[0]["strength"], 0)
+        self.assertLess(relations[1]["strength"], 0)
+
+        revised = store.revise(
+            claim.claim_id,
+            ClaimProposal(
+                proposition="The sources disagree about the measured value.", confidence=0.4
+            ),
+            subject_id=self.subject_id,
+            status="contested",
+            evidence_observation_ids=(first.observation_id, second.observation_id),
+            evidence_assessments=(
+                ClaimEvidenceAssessment(
+                    observation_id=first.observation_id,
+                    stance="uncertain",
+                    basis="direct",
+                    freshness="current",
+                    reason="The newer review found the reported value does not settle the claim.",
+                ),
+                ClaimEvidenceAssessment(
+                    observation_id=second.observation_id,
+                    stance="counters",
+                    basis="indirect",
+                    freshness="stale",
+                    reason="The older report remains counterevidence but requires refresh.",
+                ),
+            ),
+            reason="A comparison exposed conflicting values and reduced confidence.",
+            expected_revision=1,
+        )
+        history = store.evidence_history(claim.claim_id, subject_id=self.subject_id)
+        self.assertEqual(revised.current_revision, 2)
+        self.assertEqual([item.revision_number for item in history], [1, 1, 2, 2])
+        self.assertEqual(
+            next(
+                item
+                for item in history
+                if item.revision_number == 1 and item.observation_id == first.observation_id
+            ).stance,
+            "supports",
+        )
+        self.assertEqual(
+            next(
+                item
+                for item in history
+                if item.revision_number == 2 and item.observation_id == first.observation_id
+            ).stance,
+            "uncertain",
+        )
+        self.assertEqual(WorldIntegrity(self.database).verify(self.subject_id)["world_claims"], 1)
+
+    def test_claim_evidence_assessments_must_exactly_match_revision_evidence(self: Self) -> None:
+        first = self.record_observation("first")
+        second = self.record_observation("second")
+        store = WorldClaimStore(self.database)
+        with self.assertRaises(ValueError):
+            store.create(
+                self.subject_id,
+                ClaimProposal(proposition="Incomplete evidence assessment.", confidence=0.5),
+                evidence_observation_ids=(first.observation_id, second.observation_id),
+                evidence_assessments=(
+                    ClaimEvidenceAssessment(
+                        observation_id=first.observation_id,
+                        stance="supports",
+                        reason="Only one observation was classified.",
+                    ),
+                ),
+            )
+        with self.database.connection() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM world_claims").fetchone()[0], 0
+            )
+
+    def test_integrity_detects_cross_subject_claim_evidence_tampering(self: Self) -> None:
+        from noyra.world.store import WorldClaimStore
+
+        observation = self.record_observation()
+        claim = WorldClaimStore(self.database).create(
+            self.subject_id,
+            ClaimProposal(proposition="Subject-bound evidence.", confidence=0.5),
+            evidence_observation_ids=(observation.observation_id,),
+        )
+        with self.database.connection() as connection:
+            revision_id = connection.execute(
+                "SELECT revision_id FROM world_claim_revisions WHERE claim_id=?",
+                (claim.claim_id,),
+            ).fetchone()[0]
+        foreign_subject = "Noyra-world-foreign-evidence"
+        IdentityStore(self.database).ensure(
+            foreign_subject, content_hash({"seed": foreign_subject})
+        )
+        assessment = ClaimEvidenceAssessment(
+            observation_id=observation.observation_id,
+            stance="supports",
+            basis="direct",
+            freshness="current",
+            reason="Tamper fixture only.",
+        )
+        with self.database.transaction() as connection:
+            connection.execute("DROP TRIGGER prevent_claim_revision_evidence_update")
+            connection.execute(
+                """UPDATE world_claim_revision_evidence
+                SET subject_id=?,state_hash=? WHERE revision_id=? AND observation_id=?""",
+                (
+                    foreign_subject,
+                    WorldClaimStore._evidence_state_hash(
+                        foreign_subject, claim.claim_id, revision_id, assessment
+                    ),
+                    revision_id,
+                    observation.observation_id,
+                ),
+            )
+        with self.assertRaises(IntegrityError):
+            WorldIntegrity(self.database).verify(self.subject_id)
+
+    def test_legacy_claim_evidence_is_reported_as_unclassified_not_invented(self: Self) -> None:
+        observation = self.record_observation()
+        claim = WorldClaimStore(self.database).create(
+            self.subject_id,
+            ClaimProposal(proposition="Legacy-shaped evidence.", confidence=0.5),
+            evidence_observation_ids=(observation.observation_id,),
+        )
+        summary = WorldClaimStore(self.database).evidence_summary(
+            claim.claim_id, subject_id=self.subject_id
+        )
+        self.assertEqual(summary.evidence[0].stance, "supports")
+        self.assertEqual(summary.evidence[0].basis, "unknown")
+        self.assertEqual(summary.evidence[0].freshness, "unknown")
+        self.assertEqual(
+            summary.incomplete_assessment_observation_ids, (observation.observation_id,)
+        )
+
+    def test_schema_133_upgrade_preserves_legacy_claim_evidence_as_unclassified(self: Self) -> None:
+        observation = self.record_observation()
+        claim = WorldClaimStore(self.database).create(
+            self.subject_id,
+            ClaimProposal(proposition="A historical claim.", confidence=0.6),
+            evidence_observation_ids=(observation.observation_id,),
+        )
+        with self.database.transaction() as connection:
+            connection.execute("DROP TABLE world_claim_revision_evidence")
+            connection.execute("UPDATE schema_meta SET value='133' WHERE key='schema_version'")
+            connection.execute(
+                "UPDATE schema_meta SET value=? WHERE key='schema_ddl_contract'",
+                (f"133:{_SCHEMA_DDL_FINGERPRINTS[133]}",),
+            )
+        upgraded = Database(self.database.path, strict_schema_contract=True)
+        history = WorldClaimStore(upgraded).evidence_history(
+            claim.claim_id, subject_id=self.subject_id
+        )
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0].stance, "unclassified")
+        self.assertEqual(history[0].basis, "unknown")
+        self.assertEqual(history[0].freshness, "unknown")
+        self.assertEqual(WorldIntegrity(upgraded).verify(self.subject_id)["world_claims"], 1)
 
     def test_prediction_is_precommitted_due_and_scored(self: Self) -> None:
         observation = self.record_observation()

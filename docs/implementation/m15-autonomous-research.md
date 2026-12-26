@@ -339,3 +339,46 @@ history, sustained cross-domain exploration, useful discovery frequency, product
 model success rates, and research correctness still require separate, read-only
 production observation and adequate real samples. No deployed instance is upgraded
 by this work.
+
+## Fifth stage: cross-validation, correction and growth
+
+Schema 134 adds an append-only, per-observation evidence assessment attached to the exact
+immutable world-claim revision. Each assessment records whether that observation supports,
+counters or leaves the claim uncertain, whether the path is direct, indirect or unknown, and
+whether freshness is current, stale or unknown, together with a bounded reason. A revision
+may contain mixed evidence; causal links now preserve each item's own stance rather than
+mapping the entire revision to one relation. The claim's overall status and confidence remain
+a separate judgment and are never mechanically inferred from a row count.
+
+Existing revisions are not backfilled with invented epistemic labels. Their original
+observation IDs remain readable and appear as `unclassified` with unknown basis/freshness.
+The older create/revise API remains compatible; it records only the stance implied by its
+existing contract, while leaving basis and freshness explicitly unknown. New callers can
+supply a complete assessment set, and writes reject duplicates, missing observations, extra
+observations or cross-subject evidence. Revision and assessment rows are append-only, bound
+to the same subject and revision, and checked by startup integrity verification.
+
+`WorldClaimStore.evidence_history()` exposes the chronological revision trail and the stated
+reason for each change. `evidence_summary()` reports per-current-revision stale/unclassified
+items, identical-content groups, and a conservative independent-origin count. Evidence from
+the same host or with an identical body is grouped, including transitive overlap. This is a
+heuristic, not proof of common authorship: mirrors on other hosts and subtler publisher
+relationships may remain undetected. No claim is treated as independent merely because it
+has a different URL. Freshness is not inferred from age; it is an explicit assessment, with
+rejected observations also surfaced as unusable.
+
+Private inquiry comparisons now receive each current claim's recorded stance, basis and
+freshness, exclude explicitly stale evidence, and retain the existing requirement for two
+current claim revisions. A bounded, one-hop sample of explicitly related topics can bring
+prior claim revisions into model context. Those revisions are labeled as memory context, not
+current evidence and not a substitute for either cited claim. Shared provenance across a
+related topic sets the same conservative repeated-origin signal used to prevent false
+independence. Their exact revision IDs are pinned in the replay record; if a related topic's
+current claim set changes, the prior review is no longer presented as current.
+
+This stage supplies durable correction and provenance primitives; it does not claim that the
+model has autonomously resolved a real-world dispute, that a directness label is objectively
+true, or that explicit `related` links provide general semantic retrieval. It adds no forced
+counter-search, model call, goal transition, resource increase or belief write. Production
+knowledge quality and live-instance historical outcomes still require separate operational
+evidence.
