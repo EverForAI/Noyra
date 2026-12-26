@@ -139,9 +139,18 @@ unverified reading claims are not promoted as behavior evidence. It distinguishe
 verified run, an actual verified reading receipt, and a recorded outcome evaluation. No search
 count is called a completed research result. Missing links or outcome records remain insufficient
 evidence; no-action is explicitly not treated as disinterest. The comparison is descriptive, does
-not claim that an interpretation caused an action, and does not cause topic state transitions. Cost
-per effective result is unavailable until persisted token/currency usage supports a valid
-calculation; this projection does not invent cost estimates.
+not claim that an interpretation caused an action, and does not cause topic state transitions.
+
+The private motivation context also supplies bounded, per-topic behavior windows between available
+successive reviews. Each run is counted only in the strict interval after one review and before the
+next; a timestamp equal to either boundary is excluded because its causal order cannot be
+established. This supports comparison over time without reusing a run as evidence for multiple
+reviews. Retained review history is bounded, so these windows do not claim lifetime coverage. Each
+interval also reports when its research-run sample is capped; counters then describe a bounded
+sample rather than a complete total. Ambiguous or excessive goal links fail closed instead of
+attributing only a convenient subset. Missing activity remains an observation gap, not evidence of
+disinterest. Cost per effective result is unavailable until persisted token/currency usage supports
+a valid calculation; this projection does not invent cost estimates.
 
 
 ### Append-only interest interpretation reassessment

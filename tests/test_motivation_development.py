@@ -204,7 +204,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         if context is None:
             self.fail("motivation context unexpectedly unavailable")
         payload = json.loads(context.serialized)
-        self.assertEqual(payload["context_version"], "motivation-context/v8")
+        self.assertEqual(payload["context_version"], "motivation-context/v9")
         records = {item["memory_id"]: item for item in payload["memories"]}
         self.assertEqual(
             records[str(ids["memory_id"])]["source_provenance"]["status"],
@@ -552,7 +552,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(context)
         assert context is not None
         context_payload = json.loads(context.serialized)
-        self.assertEqual(context_payload["context_version"], "motivation-context/v8")
+        self.assertEqual(context_payload["context_version"], "motivation-context/v9")
         self.assertEqual(
             context_payload["unresolved_and_recent_research_topics"][0]["topic_id"],
             topic.topic_id,

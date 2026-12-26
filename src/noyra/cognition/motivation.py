@@ -48,7 +48,7 @@ from .types import (
     ValueDevelopmentProposal,
 )
 
-_CONTEXT_VERSION = "motivation-context/v8"
+_CONTEXT_VERSION = "motivation-context/v9"
 
 
 def _source_description(provenance: SourceProvenance) -> dict[str, Any]:
@@ -668,31 +668,57 @@ class MotivationDevelopment:
                             "trajectories": bounded_trajectories,
                         }
                     )
-            latest_interest_review_details: dict[str, dict[str, str]] = {}
+            reviews_by_topic: dict[str, list[dict[str, str]]] = {}
             for review in interest_history:
                 for trajectory in review["trajectories"]:
-                    latest_interest_review_details.setdefault(
-                        str(trajectory["topic_id"]),
+                    topic_id = str(trajectory["topic_id"])
+                    reviews_by_topic.setdefault(topic_id, []).append(
                         {
-                            "topic_id": str(trajectory["topic_id"]),
-                            "review_id": str(trajectory["review_id"]),
+                            "topic_id": topic_id,
+                            "review_id": str(review["review_id"]),
                             "reviewed_at": str(review["created_at"]),
-                        },
+                        }
                     )
+            latest_interest_review_details = {
+                topic_id: reviews[0] for topic_id, reviews in reviews_by_topic.items()
+            }
             from .research import AutonomousResearch
             from .research_behavior import interest_behavior_since_review
 
             interest_behavior = []
-            for detail in latest_interest_review_details.values():
+            prior_interest_behavior: list[dict[str, Any]] = []
+            for topic_id, reviews in sorted(reviews_by_topic.items()):
+                latest = reviews[0]
                 behavior = interest_behavior_since_review(
                     connection,
                     self.subject_id,
-                    detail["topic_id"],
-                    detail["reviewed_at"],
+                    topic_id,
+                    latest["reviewed_at"],
                     AutonomousResearch.verified_readings,
                 )
-                behavior["latest_review_id"] = detail["review_id"]
+                behavior["latest_review_id"] = latest["review_id"]
                 interest_behavior.append(behavior)
+                # reviews are already newest-first; each older interval ends at the
+                # immediately newer available review so a run cannot support two reviews.
+                for index in range(1, len(reviews)):
+                    older = reviews[index]
+                    newer = reviews[index - 1]
+                    prior = interest_behavior_since_review(
+                        connection,
+                        self.subject_id,
+                        topic_id,
+                        older["reviewed_at"],
+                        AutonomousResearch.verified_readings,
+                        observed_until=newer["reviewed_at"],
+                    )
+                    prior["review_id"] = older["review_id"]
+                    prior["next_available_review_id"] = newer["review_id"]
+                    prior_interest_behavior.append(prior)
+            prior_interest_behavior.sort(
+                key=lambda item: (str(item["reviewed_at"]), str(item["topic_id"])),
+                reverse=True,
+            )
+            prior_interest_behavior = prior_interest_behavior[:24]
             thought_rows = connection.execute(
                 "SELECT disposition, summary, changed_state, created_goal_id, created_at "
                 "FROM thought_episodes WHERE subject_id = ? "
@@ -725,6 +751,7 @@ class MotivationDevelopment:
             "interest_behavior_since_latest_review": sorted(
                 interest_behavior, key=lambda item: item["topic_id"]
             ),
+            "prior_interest_behavior_history": prior_interest_behavior,
             "resource_state": {
                 "motivation_model_calls_today": calls_today,
                 "motivation_model_calls_remaining_today": max(
@@ -747,6 +774,7 @@ class MotivationDevelopment:
             "observed_strategy_performance",
             "interest_trajectory_history",
             "interest_behavior_since_latest_review",
+            "prior_interest_behavior_history",
             "thoughts",
         )
         while len(canonical_json(payload)) > self.settings.max_motivation_context_chars:
@@ -853,8 +881,10 @@ class MotivationDevelopment:
             "not worth. Cite only supplied topic, event, outcome and "
             "prediction IDs. For a topic with a prior trajectory, link the newest prior entry by "
             "review_of_review_id. Assess its interpretation as supported, weakened, refuted, or "
-            "insufficient_evidence and explain the evidence basis. A search, reading, continued "
-            "research, or lack of action alone never proves or disproves an internal motive; use "
+            "insufficient_evidence and explain the evidence basis. Prior behavior windows are "
+            "bounded between available reviews, not a complete lifetime record or proof of "
+            "causality. A search, reading, continued research, or lack of action alone never "
+            "proves or disproves an internal motive; use "
             "insufficient_evidence unless the cited evidence bears on the interpretation. "
             "Keep the subject's interests separate from operator requests. "
             "Resource state is a constraint, not an instruction to prefer a topic. "
