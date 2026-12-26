@@ -48,7 +48,7 @@ from .types import (
     ValueDevelopmentProposal,
 )
 
-_CONTEXT_VERSION = "motivation-context/v7"
+_CONTEXT_VERSION = "motivation-context/v8"
 
 
 def _source_description(provenance: SourceProvenance) -> dict[str, Any]:
@@ -668,12 +668,31 @@ class MotivationDevelopment:
                             "trajectories": bounded_trajectories,
                         }
                     )
-            latest_interest_reviews: dict[str, str] = {}
+            latest_interest_review_details: dict[str, dict[str, str]] = {}
             for review in interest_history:
                 for trajectory in review["trajectories"]:
-                    latest_interest_reviews.setdefault(
-                        str(trajectory["topic_id"]), str(trajectory["review_id"])
+                    latest_interest_review_details.setdefault(
+                        str(trajectory["topic_id"]),
+                        {
+                            "topic_id": str(trajectory["topic_id"]),
+                            "review_id": str(trajectory["review_id"]),
+                            "reviewed_at": str(review["created_at"]),
+                        },
                     )
+            from .research import AutonomousResearch
+            from .research_behavior import interest_behavior_since_review
+
+            interest_behavior = []
+            for detail in latest_interest_review_details.values():
+                behavior = interest_behavior_since_review(
+                    connection,
+                    self.subject_id,
+                    detail["topic_id"],
+                    detail["reviewed_at"],
+                    AutonomousResearch.verified_readings,
+                )
+                behavior["latest_review_id"] = detail["review_id"]
+                interest_behavior.append(behavior)
             thought_rows = connection.execute(
                 "SELECT disposition, summary, changed_state, created_goal_id, created_at "
                 "FROM thought_episodes WHERE subject_id = ? "
@@ -700,9 +719,12 @@ class MotivationDevelopment:
             "observed_strategy_performance": [dict(row) for row in strategy_rows],
             "interest_trajectory_history": interest_history,
             "latest_interest_reviews": [
-                {"topic_id": topic_id, "review_id": review_id}
-                for topic_id, review_id in sorted(latest_interest_reviews.items())
+                {"topic_id": detail["topic_id"], "review_id": detail["review_id"]}
+                for _, detail in sorted(latest_interest_review_details.items())
             ],
+            "interest_behavior_since_latest_review": sorted(
+                interest_behavior, key=lambda item: item["topic_id"]
+            ),
             "resource_state": {
                 "motivation_model_calls_today": calls_today,
                 "motivation_model_calls_remaining_today": max(
@@ -724,6 +746,7 @@ class MotivationDevelopment:
             "prediction_history",
             "observed_strategy_performance",
             "interest_trajectory_history",
+            "interest_behavior_since_latest_review",
             "thoughts",
         )
         while len(canonical_json(payload)) > self.settings.max_motivation_context_chars:

@@ -564,6 +564,7 @@ src/noyra/cognition/projects.py
 src/noyra/cognition/recovery.py
 src/noyra/cognition/reflection.py
 src/noyra/cognition/research.py
+src/noyra/cognition/research_behavior.py
 src/noyra/cognition/research_reading.py
 src/noyra/cognition/research_topics.py
 src/noyra/cognition/result_kinds.py
@@ -1301,6 +1302,7 @@ tests/test_release_source_and_rotation.py
 tests/test_release_workflow_contract.py
 tests/test_remote_acceptance.py
 tests/test_research.py
+tests/test_research_behavior.py
 tests/test_research_planning_recovery.py
 tests/test_research_topic_system.py
 tests/test_resilience.py

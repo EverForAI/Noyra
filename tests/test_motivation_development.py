@@ -204,7 +204,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         if context is None:
             self.fail("motivation context unexpectedly unavailable")
         payload = json.loads(context.serialized)
-        self.assertEqual(payload["context_version"], "motivation-context/v7")
+        self.assertEqual(payload["context_version"], "motivation-context/v8")
         records = {item["memory_id"]: item for item in payload["memories"]}
         self.assertEqual(
             records[str(ids["memory_id"])]["source_provenance"]["status"],
@@ -552,7 +552,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(context)
         assert context is not None
         context_payload = json.loads(context.serialized)
-        self.assertEqual(context_payload["context_version"], "motivation-context/v7")
+        self.assertEqual(context_payload["context_version"], "motivation-context/v8")
         self.assertEqual(
             context_payload["unresolved_and_recent_research_topics"][0]["topic_id"],
             topic.topic_id,
@@ -632,6 +632,11 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(prior_context)
         assert prior_context is not None
         prior_payload = json.loads(prior_context.serialized)
+        behavior = prior_payload["interest_behavior_since_latest_review"][0]
+        self.assertEqual(behavior["behavior_state"], "insufficient_linked_goal_evidence")
+        self.assertEqual(
+            behavior["latest_review_id"], prior_payload["latest_interest_reviews"][0]["review_id"]
+        )
         prior_trajectory = prior_payload["interest_trajectory_history"][0]["trajectories"][0]
         self.assertEqual(prior_trajectory["disposition"], "sustain")
         self.assertEqual(prior_trajectory["review_id"], first_review_id)
