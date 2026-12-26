@@ -128,6 +128,29 @@ def runtime_logs_admin_activity_logs(
     return False
 
 
+def admin_cognitive_activity(
+    self: RequestHandler, owner: NoyraHTTPServer, parsed: SplitResult
+) -> bool:
+    if not self._authorized("read"):
+        self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        return True
+    try:
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        if set(params) - {"days"} or any(len(value) != 1 for value in params.values()):
+            raise ValueError("invalid cognitive activity query")
+        days = int(params.get("days", ["30"])[0])
+        if days < 1 or days > 365:
+            raise ValueError("invalid cognitive activity window")
+        result = owner.projection.cognitive_activity_summary(
+            owner.kernel.subject_id, window_days=days
+        )
+    except (ValueError, TypeError, UnicodeError):
+        self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_cognitive_activity_query"})
+        return True
+    self._json(HTTPStatus.OK, result)
+    return False
+
+
 def admin_lifecycle_summary(self: RequestHandler, owner: NoyraHTTPServer) -> bool:
     if not self._authorized("read"):
         self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})

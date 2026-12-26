@@ -1067,6 +1067,7 @@ tests/test_ci_test_runner.py
 tests/test_cloud_ci_contract.py
 tests/test_cloud_dependency_compatibility.py
 tests/test_cognition.py
+tests/test_cognitive_activity_projection.py
 tests/test_cognitive_limit_policy.py
 tests/test_cognitive_waits.py
 tests/test_committed_verification.py

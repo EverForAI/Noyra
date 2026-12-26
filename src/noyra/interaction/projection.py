@@ -857,6 +857,237 @@ class PublicProjection:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def cognitive_activity_summary(
+        self,
+        subject_id: str,
+        *,
+        window_days: int = 30,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Return an evidence-backed, read-only cognitive activity projection."""
+        bounded_days = max(1, min(int(window_days), 365))
+        current = now or datetime.now(UTC)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=UTC)
+        current = current.astimezone(UTC)
+        cutoff_iso = datetime.fromtimestamp(
+            current.timestamp() - bounded_days * 86400, UTC
+        ).isoformat()
+
+        def json_list(value: Any) -> list[Any]:
+            try:
+                parsed = json.loads(str(value))
+            except (TypeError, ValueError):
+                return []
+            return parsed if isinstance(parsed, list) else []
+
+        with self.database.connection() as connection:
+            topics = connection.execute(
+                """SELECT topic_id, question, status, maturity, information_gain,
+                          source_count, hypothesis_count, created_at, updated_at
+                   FROM research_topics WHERE subject_id=?
+                   ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'accepted' THEN 1
+                       WHEN 'candidate' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END,
+                       updated_at DESC, topic_id LIMIT 20""",
+                (subject_id,),
+            ).fetchall()
+            owned_topic_ids = {
+                str(row["topic_id"])
+                for row in connection.execute(
+                    "SELECT topic_id FROM research_topics WHERE subject_id=?", (subject_id,)
+                ).fetchall()
+            }
+            recent_topics = connection.execute(
+                """SELECT topic_id, question, status, maturity, information_gain,
+                          source_count, hypothesis_count, updated_at
+                   FROM research_topics WHERE subject_id=? AND updated_at>=?
+                   ORDER BY updated_at DESC, topic_id LIMIT 20""",
+                (subject_id, cutoff_iso),
+            ).fetchall()
+            searches = connection.execute(
+                """SELECT status, final_method, result_count,
+                          accepted_source_ids_json, created_at, completed_at
+                   FROM research_search_runs
+                   WHERE subject_id=? AND created_at>=?
+                   ORDER BY created_at DESC""",
+                (subject_id, cutoff_iso),
+            ).fetchall()
+            observations = connection.execute(
+                """SELECT s.source_type, o.status, COUNT(*) AS observation_count,
+                          COUNT(DISTINCT o.source_id) AS source_count
+                   FROM observations o JOIN world_sources s ON s.source_id=o.source_id
+                   WHERE o.subject_id=? AND o.fetched_at>=?
+                   GROUP BY s.source_type, o.status
+                   ORDER BY s.source_type, o.status""",
+                (subject_id, cutoff_iso),
+            ).fetchall()
+            outcomes = connection.execute(
+                """SELECT strategy_kind, source_type, outcome,
+                          result_count, accepted_source_count, confidence_before,
+                          confidence_after, created_at
+                   FROM outcome_evaluations
+                   WHERE subject_id=? AND created_at>=?
+                   ORDER BY created_at DESC""",
+                (subject_id, cutoff_iso),
+            ).fetchall()
+            strategies = connection.execute(
+                """SELECT strategy_kind, method, attempts, successes, failures,
+                          inconclusive, confidence, last_outcome, updated_at
+                   FROM strategy_profiles WHERE subject_id=?
+                   ORDER BY updated_at DESC, profile_id LIMIT 100""",
+                (subject_id,),
+            ).fetchall()
+            predictions = connection.execute(
+                """SELECT p.prediction_id, p.status, p.outcome, p.brier_score,
+                          p.created_at, p.resolved_at,
+                          (SELECT COUNT(*) FROM prediction_reviews r
+                           WHERE r.prediction_id=p.prediction_id) AS review_count
+                   FROM predictions p WHERE p.subject_id=? AND
+                       (p.created_at>=? OR p.resolved_at>=?)
+                   ORDER BY COALESCE(p.resolved_at,p.created_at) DESC LIMIT 100""",
+                (subject_id, cutoff_iso, cutoff_iso),
+            ).fetchall()
+            reviews = connection.execute(
+                """SELECT review_id, status, proposal_json, created_at
+                   FROM motivation_reviews WHERE subject_id=? AND created_at>=?
+                   ORDER BY created_at DESC, review_id DESC LIMIT 20""",
+                (subject_id, cutoff_iso),
+            ).fetchall()
+
+        status_counts: dict[str, int] = {}
+        method_counts: dict[str, int] = {}
+        accepted_sources = 0
+        result_rows = 0
+        for row in searches:
+            status = str(row["status"])
+            method = str(row["final_method"])
+            status_counts[status] = status_counts.get(status, 0) + 1
+            method_counts[method] = method_counts.get(method, 0) + 1
+            accepted_sources += len(json_list(row["accepted_source_ids_json"]))
+            result_rows += max(0, int(row["result_count"]))
+
+        outcome_counts: dict[str, int] = {}
+        verified_results = 0
+        confidence_revisions = 0
+        for row in outcomes:
+            outcome = str(row["outcome"])
+            outcome_counts[outcome] = outcome_counts.get(outcome, 0) + 1
+            verified_results += max(0, int(row["accepted_source_count"]))
+            if float(row["confidence_before"]) != float(row["confidence_after"]):
+                confidence_revisions += 1
+
+        interest_changes: list[dict[str, Any]] = []
+        for row in reviews:
+            try:
+                payload = json.loads(str(row["proposal_json"]))
+            except (TypeError, ValueError):
+                payload = {}
+            trajectories = (
+                payload.get("interest_trajectories", []) if isinstance(payload, dict) else []
+            )
+            if not isinstance(trajectories, list):
+                continue
+            for trajectory in trajectories[:6]:
+                if not isinstance(trajectory, dict):
+                    continue
+                topic_id = trajectory.get("topic_id")
+                disposition = trajectory.get("disposition")
+                if (
+                    not isinstance(topic_id, str)
+                    or topic_id not in owned_topic_ids
+                    or not isinstance(disposition, str)
+                ):
+                    continue
+                interest_changes.append(
+                    {
+                        "topic_id": topic_id,
+                        "disposition": disposition,
+                        "confidence": trajectory.get("confidence"),
+                        "review_status": str(row["status"]),
+                        "reviewed_at": str(row["created_at"]),
+                    }
+                )
+
+        source_distribution: dict[str, dict[str, int]] = {}
+        analyzed_observations = 0
+        for row in observations:
+            source_type = str(row["source_type"])
+            bucket = source_distribution.setdefault(
+                source_type, {"new": 0, "analyzed": 0, "rejected": 0, "total": 0}
+            )
+            status = str(row["status"])
+            bucket[status] = int(bucket.get(status, 0)) + int(row["observation_count"])
+            bucket["total"] += int(row["observation_count"])
+            if status == "analyzed":
+                analyzed_observations += int(row["observation_count"])
+
+        resolved_scores = [
+            float(row["brier_score"])
+            for row in predictions
+            if row["status"] == "resolved" and row["brier_score"] is not None
+        ]
+        active_statuses = {"active", "accepted", "gathering", "proposed", "evolving"}
+        return {
+            "schema": "CognitiveActivitySummaryV1",
+            "schema_version": 1,
+            "subject_id": subject_id,
+            "window_days": bounded_days,
+            "window_started_at": cutoff_iso,
+            "generated_at": current.isoformat(),
+            "current_research_topics": [dict(row) for row in topics],
+            "recent_topic_changes": [dict(row) for row in recent_topics],
+            "recent_interest_changes": interest_changes[:30],
+            "research_activity": {
+                "search_runs": len(searches),
+                "status_counts": status_counts,
+                "method_counts": method_counts,
+                "reported_result_rows": result_rows,
+                "accepted_source_count": accepted_sources,
+                "observations": analyzed_observations,
+                "analyzed_observations": analyzed_observations,
+                "observed_source_count": sum(
+                    int(row["source_count"]) for row in observations if row["status"] == "analyzed"
+                ),
+                "source_type_distribution": source_distribution,
+                "evidence_backed_outcome_source_count": verified_results,
+            },
+            "research_outcomes": {
+                "evaluation_count": len(outcomes),
+                "outcome_counts": outcome_counts,
+                "confidence_revision_count": confidence_revisions,
+                "unknown_evidence_count": outcome_counts.get("unknown", 0),
+            },
+            "knowledge_revision": {
+                "prediction_count": len(predictions),
+                "resolved_prediction_count": sum(
+                    row["status"] == "resolved" for row in predictions
+                ),
+                "reviewed_prediction_count": sum(
+                    int(row["review_count"]) > 0 for row in predictions
+                ),
+                "mean_resolved_brier_score": (
+                    sum(resolved_scores) / len(resolved_scores) if resolved_scores else None
+                ),
+            },
+            "strategy_feedback": [dict(row) for row in strategies[:20]],
+            "topic_lifecycle": {
+                "active_or_committed_count": sum(
+                    row["status"] in active_statuses for row in topics
+                ),
+                "paused_count": sum(row["status"] == "paused" for row in topics),
+                "completed_count": sum(row["status"] == "completed" for row in topics),
+                "released_or_withdrawn_count": sum(
+                    row["status"] in {"withdrawn", "deferred"} for row in topics
+                ),
+                "evidence_state": "sufficient" if outcomes or searches else "insufficient_evidence",
+            },
+            "interpretation_policy": {
+                "non_action_is_not_disinterest": True,
+                "model_explanations_are_not_behavior_evidence": True,
+                "cost_metric": "unavailable_without_token_or_currency_usage",
+            },
+        }
+
     def projects_view(self, subject_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
         bounded = max(1, min(limit, 1_000))
         with self.database.connection() as connection:

@@ -81,7 +81,11 @@ def test_operator_log_routes_require_auth_and_keep_private_content_out(tmp_path:
     http.start()
     try:
         address = f"http://127.0.0.1:{http.address[1]}"
-        for path in ("/api/admin/activity-logs", "/api/admin/lifecycle-summary"):
+        for path in (
+            "/api/admin/activity-logs",
+            "/api/admin/lifecycle-summary",
+            "/api/admin/cognitive-activity?days=30",
+        ):
             with pytest.raises(HTTPError) as failure:
                 urlopen(address + path, timeout=10)
             assert failure.value.code == 401
@@ -100,6 +104,25 @@ def test_operator_log_routes_require_auth_and_keep_private_content_out(tmp_path:
             assert "payload_json" not in json.dumps(payload)
             if path.endswith("lifecycle-summary"):
                 assert payload["state_elapsed_seconds"] >= 0
+            if "/cognitive-activity" in path:
+                assert payload["schema"] == "CognitiveActivitySummaryV1"
+                assert payload["window_days"] == 30
+        for invalid_path in (
+            "/api/admin/cognitive-activity?days=0",
+            "/api/admin/cognitive-activity?days=366",
+            "/api/admin/cognitive-activity?days=30&unexpected=1",
+        ):
+            with pytest.raises(HTTPError) as failure:
+                urlopen(
+                    Request(
+                        address + invalid_path,
+                        headers={
+                            "Authorization": "Bearer test-token-sufficient-entropy-for-preview"
+                        },
+                    ),
+                    timeout=10,
+                )
+            assert failure.value.code == 400
     finally:
         http.close()
         kernel.close()

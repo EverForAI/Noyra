@@ -117,3 +117,22 @@ a different implementation/policy is reported as unavailable. Historical reviews
 original validation snapshot report `historical_evidence_insufficient`, even if a response remains.
 No reason is invented and no old paid call is replayed. Private receipts follow the existing event
 export and archival boundary; operators should keep diagnostic exports private.
+
+
+## Cognitive activity summary (stage six feedback loop)
+
+The authenticated read-only endpoint `GET /api/admin/cognitive-activity?days=30` provides a
+bounded, database-derived projection for the management activity panel. The window accepts 1–365
+days. It summarizes research topic lifecycle, recent topic updates and recorded interest
+interpretations, search-run outcomes/methods, accepted source references, evaluated research
+outcomes, strategy feedback, and prediction review/calibration evidence. The projection is scoped
+to the current subject and returns no raw model response or full motivation proposal/evidence
+chain.
+
+Search result rows and accepted source IDs are reported separately from evidence-backed reading:
+only accepted source counts recorded in outcome evaluations contribute to the latter. No search
+count is called a completed research result. Missing outcome records remain `insufficient_evidence`;
+no-action is explicitly not treated as disinterest. Model trajectory explanations are shown as
+interpretations and do not establish actual behavior or cause topic state transitions. Cost per
+effective result is explicitly unavailable until persisted token/currency usage supports a valid
+calculation; this projection does not invent cost estimates.
