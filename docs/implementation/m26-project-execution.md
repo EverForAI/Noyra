@@ -25,8 +25,16 @@ pools and retain their existing authorization and rate limits.
 
 The model cannot complete a phase by assertion. A successful research execution
 requires a durable accepted research record with at least one result and an
-accepted source. Empty, rejected, unavailable, or unknown outcomes are stored
-as failed or blocked execution states and are not retried blindly.
+accepted source. For modern runs with verified reading receipts, the execution
+artifact also contains a deterministic `noyra-research-evidence/v1` archive:
+source and observation IDs, canonical URLs, content hashes, fetch times, bounded
+excerpts, and separate accepted/usable flags. Search results and accepted
+sources are not represented as actual readings. The archive explicitly states
+that it is evidence collection, not a synthesized or independently validated
+research conclusion. Historical executions without the modern reading marker
+retain their prior evidence contract. Empty, rejected, unavailable, or unknown
+outcomes are stored as failed or blocked execution states and are not retried
+blindly.
 
 ## Recovery and visibility
 

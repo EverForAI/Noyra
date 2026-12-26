@@ -33,6 +33,7 @@ from noyra.model import ModelLedger, ModelMessage
 from noyra.model.errors import BudgetExhaustedError, ModelCallStateError, ProviderCallError
 from noyra.research.exploration import verify_reading_evidence
 from noyra.world import PredictionStore
+from noyra.world.store import ObservationStore
 from noyra.world.types import PredictionProposal
 
 from ._integrity import durable_boundary, durable_json
@@ -97,6 +98,67 @@ def _require_substantive_text(value: object, context: str) -> str:
     if not isinstance(value, str) or not value.strip() or _PLACEHOLDER_PATTERN.search(value):
         raise ProjectExecutionValidationError(f"{context} is empty or placeholder content")
     return value
+
+
+def _research_reading_archive(
+    connection: Any,
+    database: Database,
+    subject_id: str,
+    rounds: list[dict[str, Any]],
+    accepted: list[str],
+    *,
+    goal_id: str | None,
+    project_id: str,
+    phase_id: str,
+) -> dict[str, Any] | None:
+    """Build a deterministic archive from verified, actually-read observations."""
+    receipts_present = verify_reading_evidence(
+        connection,
+        subject_id,
+        rounds,
+        accepted,
+        goal_id=goal_id,
+        project_id=project_id,
+        phase_id=phase_id,
+    )
+    if not receipts_present:
+        return None
+    receipts = rounds[-1]["readings"]
+    observations = ObservationStore(database)
+    entries: list[dict[str, Any]] = []
+    for receipt in receipts:
+        observation = observations.get(receipt["observation_id"], subject_id=subject_id)
+        if (
+            observation.source_id != receipt["source_id"]
+            or observation.content_hash != receipt["content_hash"]
+        ):
+            raise IntegrityError("research archive observation binding changed")
+        excerpt = observation.content[:1200]
+        entries.append(
+            {
+                "source_id": observation.source_id,
+                "observation_id": observation.observation_id,
+                "url": observation.canonical_url,
+                "title": observation.title,
+                "content_hash": observation.content_hash,
+                "fetched_at": observation.fetched_at,
+                "accepted_for_research": observation.source_id in accepted,
+                "usable_for_research": not observation.injection_signals,
+                "excerpt": excerpt,
+                "excerpt_truncated": len(observation.content) > len(excerpt),
+            }
+        )
+    return {
+        "format": "noyra-research-evidence/v1",
+        "kind": "verified_reading_archive",
+        "interpretation": (
+            "Source observations and bounded excerpts; not a synthesized or independently "
+            "validated research conclusion. Search-result counts are not reading counts."
+        ),
+        "accepted_source_count": len(accepted),
+        "verified_reading_count": len(entries),
+        "entries": entries,
+    }
 
 
 class _PrototypeHTMLValidator(HTMLParser):
@@ -308,7 +370,7 @@ class ProjectExecutionRecord:
 class ProjectExecutionLedger:
     """Append-only execution identity and acceptance evidence for project phases."""
 
-    CONTRACT_VERSION = "project-execution/v2"
+    CONTRACT_VERSION = "project-execution/v3"
     VALIDATOR_VERSION = 1
 
     def __init__(
@@ -634,7 +696,10 @@ class ProjectExecutionLedger:
         )
         if not isinstance(criteria, list) or record.acceptance.get("phase_criteria") != criteria:
             raise IntegrityError("project execution acceptance criteria mismatch")
-        if record.acceptance.get("contract_version") != self.CONTRACT_VERSION:
+        if record.acceptance.get("contract_version") not in {
+            "project-execution/v2",
+            self.CONTRACT_VERSION,
+        }:
             raise IntegrityError("project execution contract version mismatch")
         evidence = record.acceptance.get("evidence")
         if not isinstance(evidence, dict) or record.acceptance.get("evidence_hash") != content_hash(
@@ -880,6 +945,9 @@ class ProjectExecutionLedger:
                     evidence,
                     research_id=research_id,
                     model_call_id=model_call_id,
+                    require_reading_archive=(
+                        acceptance.get("contract_version") == self.CONTRACT_VERSION
+                    ),
                 )
             )
         elif execution.execution_type == "software_prototype":
@@ -959,6 +1027,7 @@ class ProjectExecutionLedger:
         *,
         research_id: str | None,
         model_call_id: str | None,
+        require_reading_archive: bool,
     ) -> builtins.list[str]:
         if research_id is None or model_call_id is None:
             raise ProjectExecutionValidationError("research output lacks durable source links")
@@ -1034,17 +1103,36 @@ class ProjectExecutionLedger:
             "result_count": record.result_count,
             "accepted_source_ids": accepted,
         }
+        if require_reading_archive:
+            archive = _research_reading_archive(
+                connection,
+                self.database,
+                execution.subject_id,
+                rounds,
+                accepted,
+                goal_id=row["goal_id"],
+                project_id=execution.project_id,
+                phase_id=execution.phase_id,
+            )
+            if archive is None:
+                raise ProjectExecutionValidationError(
+                    "new research execution lacks verified reading evidence"
+                )
+            expected_evidence["reading_archive"] = archive
+        else:
+            # Keep the full v2 receipt validation while preserving its historic
+            # no-archive evidence shape.
+            verify_reading_evidence(
+                connection,
+                execution.subject_id,
+                rounds,
+                accepted,
+                goal_id=row["goal_id"],
+                project_id=execution.project_id,
+                phase_id=execution.phase_id,
+            )
         if evidence != expected_evidence:
-            raise ProjectExecutionValidationError("research acceptance evidence was forged")
-        verify_reading_evidence(
-            connection,
-            execution.subject_id,
-            rounds,
-            accepted,
-            goal_id=row["goal_id"],
-            project_id=execution.project_id,
-            phase_id=execution.phase_id,
-        )
+            raise ProjectExecutionValidationError("research evidence archive was forged")
         return ["research_state", "research_sources", "research_model_call"]
 
     def _validate_software_connection(
@@ -2812,12 +2900,47 @@ class ProjectPhaseExecutor:
             and int(record["result_count"]) > 0
             and bool(record["accepted_source_ids_json"])
         )
+        accepted_source_ids = json.loads(record["accepted_source_ids_json"])
         evidence = {
             "research_id": record["research_id"],
             "status": record["status"],
             "result_count": int(record["result_count"]),
-            "accepted_source_ids": json.loads(record["accepted_source_ids_json"]),
+            "accepted_source_ids": accepted_source_ids,
         }
+        if success:
+            try:
+                with self.database.connection() as connection:
+                    archive = _research_reading_archive(
+                        connection,
+                        self.database,
+                        self.subject_id,
+                        json.loads(record["rounds_json"]),
+                        accepted_source_ids,
+                        goal_id=record["goal_id"],
+                        project_id=project.project_id,
+                        phase_id=phase.phase_id,
+                    )
+            except (IntegrityError, OSError, ValueError) as error:
+                return self.ledger.transition(
+                    execution.execution_id,
+                    "blocked",
+                    evidence=evidence,
+                    research_id=record["research_id"],
+                    model_call_id=record["planner_call_id"],
+                    error_code=type(error).__name__,
+                    reason="verified research evidence could not be materialized safely",
+                )
+            if archive is None:
+                return self.ledger.transition(
+                    execution.execution_id,
+                    "blocked",
+                    evidence=evidence,
+                    research_id=record["research_id"],
+                    model_call_id=record["planner_call_id"],
+                    error_code="research_reading_evidence_missing",
+                    reason="new research output lacks verified reading evidence",
+                )
+            evidence["reading_archive"] = archive
         artifact_path: str | None = None
         artifact_hash: str | None = None
         if success:

@@ -954,6 +954,21 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
                 executor = ProjectPhaseExecutor(self.kernel.database, self.subject_id, research)
                 result = await executor.run_research_phase(project, phase)
                 self.assertEqual(result.status, "succeeded")
+                archive = result.acceptance["evidence"]["reading_archive"]
+                self.assertEqual(archive["format"], "noyra-research-evidence/v1")
+                self.assertEqual(archive["kind"], "verified_reading_archive")
+                self.assertEqual(archive["verified_reading_count"], 1)
+                self.assertEqual(len(archive["entries"]), 1)
+                self.assertEqual(
+                    archive["entries"][0]["url"], "https://first.example/page"
+                )
+                self.assertIn("Actual project evidence", archive["entries"][0]["excerpt"])
+                self.assertTrue(archive["entries"][0]["accepted_for_research"])
+                self.assertIn("not a synthesized", archive["interpretation"])
+                with Path(result.artifact_path or "").open("rb") as artifact_file:
+                    self.assertEqual(
+                        json.loads(artifact_file.read()), result.acceptance["evidence"]
+                    )
                 self.assertEqual(executor.ledger.verify_integrity(), 1)
                 self.assertEqual(research.verify_integrity(), 1)
                 # One search plus one trial fills the project's two-action
@@ -968,6 +983,9 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     [item["status"] for item in attempts], ["read", "project_action_budget"]
                 )
+                Path(result.artifact_path or "").write_bytes(b"{}")
+                with self.assertRaises(IntegrityError):
+                    executor.ledger.verify_integrity()
             finally:
                 await research.aclose()
 

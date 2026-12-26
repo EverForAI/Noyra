@@ -78,7 +78,10 @@ def _milestones(
         receipt = strict_json_loads(row["body"])
         if (
             not isinstance(receipt, dict)
-            or receipt.get("contract_version") != "project-execution/v2"
+            or receipt.get("contract_version") not in {
+                "project-execution/v2",
+                "project-execution/v3",
+            }
         ):
             raise ValueError("unsupported phase receipt")
         evidence = receipt["evidence"]
