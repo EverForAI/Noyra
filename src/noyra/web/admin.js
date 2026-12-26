@@ -890,6 +890,29 @@ function milestoneRows(contract) {
   return [[`里程碑 ${contract.reference}`, `${statuses[contract.status] || "未确认"} · ${contract.criteria} 项项目条件；当前有依据 ${contract.supported}/${details.length}，已完成但暂不计入 ${contract.held}。${details.join("；")}`]];
 }
 
+function inquiryQualityRows(q) {
+  const missing = [["研究课题", "本次未核全课题记录，不按零处理"]];
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (q?.status !== "ok" || q.limit !== 8 || typeof q.truncated !== "boolean" ||
+      ![q.questions,q.with_goal,q.reviewed,q.reviews,q.counter,q.overlap,q.changes,q.withdrawals].every(count) ||
+      q.questions > 8 || (q.truncated && q.questions !== 8) || q.with_goal > q.questions || q.reviewed > q.questions ||
+      q.reviews < q.reviewed || q.reviews > q.reviewed * 3 || q.changes > q.reviews - q.reviewed ||
+      q.counter > q.reviews || q.overlap > q.reviews || q.withdrawals > q.counter) return missing;
+  if (!q.questions) return [["研究课题", "尚未记录由多来源线索形成的后续问题，不代表没有其他思考"]];
+  return [["研究课题", `最近形成的 ${q.questions} 个后续问题${q.truncated ? "（已截断）" : ""}，其中 ${q.with_goal} 个提出过候选目标，${q.reviewed} 个比较过假设。候选不等于已激活。`],
+    ["假设复核", `共 ${q.reviews} 轮，其中涉及反证 ${q.counter} 轮、来源可能重合 ${q.overlap} 轮、相对上次判断有变化 ${q.changes} 轮、新撤回假设 ${q.withdrawals} 轮。各项可重叠，不代表结论正确。`]];
+}
+
+function acquisitionRows(w, clean, rounds) {
+  if (![w.hosts,w.largest_host,w.productive,w.distinct,clean,rounds].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      w.distinct > clean || w.productive > rounds || w.productive > clean || w.hosts > clean ||
+      (clean && (!w.hosts || !w.distinct || !w.productive || !w.largest_host)) || w.hosts * w.largest_host < clean ||
+      w.largest_host > clean || (clean && w.hosts + w.largest_host - 1 > clean)) return [];
+  if (!rounds) return [];
+  const share = clean ? `，覆盖 ${w.hosts} 个主机，最大单一主机占 ${Math.round(100*w.largest_host/clean)}%，正文重复 ${clean-w.distinct}/${clean} 次` : "";
+  return [["正文获取", `非等待研究中 ${w.productive}/${rounds} 轮有无注入信号的正文${share}。不同主机不等于独立来源。`]];
+}
+
 function researchTrendRows(observation) {
   if (!observation.exploration?.truncated) return [];
   const t = observation.research_trend;
@@ -914,6 +937,7 @@ function researchTrendRows(observation) {
   const age = t.pending && first >= Date.parse(t.since) && first <= Date.parse(t.until) && first <= now
     ? `，最早待评研究距今 ${Math.floor((now-first)/60000)} 分钟` : t.pending ? "，时长未知" : "";
   return [["较长研究窗口", `最近 ${t.runs} 轮独立研究${t.truncated ? "（已截断）" : ""}，${formatTimestamp(t.since)} 至 ${formatTimestamp(t.until)}。含最近 8 轮，不重复相加。等待 ${t.waiting} 轮，待评 ${t.pending} 轮${age}；阅读未核全 ${t.unverified} 轮，已核对干净阅读 ${t.clean} 次、去重 ${t.distinct} 份，仍待分析 ${t.unprocessed} 次。`],
+    ...(!t.unverified ? acquisitionRows(t, t.clean, t.runs-t.waiting) : []),
     ["建议与选择", `窗口内仅建议未选 ${gaps.length} 个目标${gaps.length ? "：" + gaps.slice(0,4).join("、") : ""}。按目标编号统计，可能跨修订；不判断是否应当选择。`]];
 }
 
@@ -962,6 +986,15 @@ function explorationWindowRows(sample, observation) {
   const since = Date.parse(w.oldest_pending_at), observed = Date.parse(observation?.observed_at);
   const age = w.pending && Number.isFinite(since) && observed >= since ? `，最早待评研究已过去 ${Math.floor((observed-since)/60000)} 分钟` : w.pending ? "，时长未知" : "";
   const complete = runs.every(r => r.verified === true);
+  if (complete) {
+    const clean = runs.reduce((n,r) => n+r.clean,0);
+    rows.push(...acquisitionRows(w, clean, runs.length-w.waiting));
+    if (w.analyzed_distinct > 0 && typeof w.tokens_per_analyzed === "string" && /^\d{1,24}$/.test(w.tokens_per_analyzed) &&
+        runs.every(r => r.usage_complete === true && r.usage?.partial === false && r.unsettled === 0 && typeof r.tokens === "string" && /^\d{1,24}$/.test(r.tokens)) &&
+        runs.reduce((n,r) => n + BigInt(r.tokens), 0n) / BigInt(w.analyzed_distinct) === BigInt(w.tokens_per_analyzed)) {
+      rows.push(["研究投入", `本窗口每份已分析去重正文折合 ${w.tokens_per_analyzed} Tokens（向下取整，含等待轮次用量，不含后续分析及外部费用）。`]);
+    }
+  }
   const signal = !complete ? "阅读回执不完整" : !w.distinct ? "未见可核对的干净材料" :
     w.analyzed_distinct < w.distinct ? "有材料尚未确认分析" : "已见分析记录，不能据此认定目标达成";
   const repeat = complete && w.distinct > 0 && runs.filter(r => r.clean > 0).length >= 3 && w.distinct === 1 ? "；多轮仅见同一份材料，建议复核来源" : "";
@@ -1096,6 +1129,7 @@ function renderRuntimeObservation(observation,state) {
     ["临时恢复保护",observation.autonomy_observation !== "ok" ? "未取得有效恢复观测，不按正常处理" : !recovery ? "未触发，按正常资源预算运行" : recovery.active ? `恢复中：近 24 小时保守预留 ${recovery.reserved_attempts_rolling_day} 次尝试；稳定恢复后自动退出，非供应商账单` : "稳定恢复条件已满足，已自动退出临时限额"],
     ["工作流服务",observation.autonomy_observation !== "ok" || !observation.workflow_schedule ? "未取得有效调度观测" : `调度轮次 ${observation.workflow_schedule.turn}；${observation.workflow_schedule.clock_status === "wall_clock_behind_history" ? "时钟落后于历史，历史时间与预算保持原口径" : "时钟无已记录回拨"}；${Object.entries(observation.workflow_schedule.workflows || {}).map(([name,row])=>`${name}：最近考虑 ${formatTimestamp(row.last_considered_at)} / 最近有效进展 ${formatTimestamp(row.last_progress_at)}；执行 ${row.did_execute === true ? "已确认" : "未确认"}；状态变化 ${row.state_changed === true ? "是" : row.state_changed === false ? "否" : "未知"}；新增证据 ${row.evidence_gain === true ? "是" : row.evidence_gain === false ? "否" : "未知"}；目标进度指标 ${row.goal_progress === true ? "有增长信号（非目标验收）" : row.goal_progress === false ? "无增长信号" : "未知"}；可用于学习 ${row.learning_eligible === true ? "是" : row.learning_eligible === false ? "否" : "未知"}${row.wait_reason ? `；等待原因 ${row.wait_reason}` : ""}；${row.reason}${row.next_due_at ? `；下次 ${formatTimestamp(row.next_due_at)}` : ""}`).join("；") || "暂无服务样本"}；被考虑本身不代表已执行；流程状态变化不等于获得证据或目标进展`],
     ...cognitionQueueRows(observation.queue_sample),
+    ...inquiryQualityRows(observation.inquiry_quality),
     ...researchTrendRows(observation),
     ...explorationRows(observation.exploration, observation),
     ...goalShadowRows(observation.goal_shadow),

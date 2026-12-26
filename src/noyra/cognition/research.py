@@ -43,6 +43,13 @@ from noyra.world import SafeWebReader, SourceRegistry, canonical_public_url
 from noyra.world.errors import UnsafeSourceError
 
 from ._integrity import durable_boundary, durable_int, durable_json, durable_string_list
+from .discovery import (
+    discovery_policy,
+    spread_results,
+    still_unread,
+    unread_candidates,
+    unread_lead,
+)
 from .goal_evidence import pin_trigger, world_trigger
 from .research_reading import ResearchReading
 from .result_kinds import committed_result
@@ -258,6 +265,37 @@ class AutonomousResearch:
         ):
             return ResearchAttempt(None)
 
+        # Version the policy in the durable request identity. Resuming a prepared
+        # plan must not recompute its prompt from a changing observation window.
+        mode = ""
+        if binding is None:
+            if resume_prepared:
+                route = planner_key.partition(":discovery-v1:")
+                mode = route[2].partition(":")[0] if route[1] else ""
+                # spread-v1 is a recovery-only scheduling policy marker. It
+                # must not turn an already prepared legacy plan into a wait.
+            else:
+                with self.database.connection() as connection:
+                    mode, established = discovery_policy(connection, self.subject_id)
+                    lead = (
+                        unread_lead(
+                            unread_candidates(connection, self.subject_id),
+                            goals[0].title,
+                            goals[0].description,
+                        )
+                        if mode and self.settings.max_research_reads_per_run >= 2
+                        else None
+                    )
+                if mode:
+                    planner_key += ":discovery-v1:" + mode
+                    if lead:
+                        planner_key += ":lead:" + lead + ":" + goals[0].goal_id
+                elif established and self.settings.max_research_reads_per_run >= 2:
+                    # A wider window should stop corrective prompting, not send
+                    # all available slots back to the top-ranked host. Pin the
+                    # ordering policy so old interrupted runs retain their order.
+                    planner_key += ":spread-v1"
+
         def bind_order(connection: Any, call: Any) -> None:
             if (
                 preferred
@@ -282,7 +320,7 @@ class AutonomousResearch:
                 result = await self.gateway.complete_structured(
                     self.subject_id,
                     purpose,
-                    self._planning_messages(context),
+                    self._planning_messages(context, mode),
                     ResearchPlanProposal,
                     idempotency_key=planner_key,
                     max_output_tokens=min(2_000, self.settings.max_output_tokens),
@@ -425,13 +463,44 @@ class AutonomousResearch:
                 current_method,
                 providers,
             )
-        candidates = self._register_discoveries(all_results)
+        planner = self.gateway.ledger.get_call(planner_call_id)
+        key = logical_key_from_route(planner.idempotency_key, planner.resource_pool)
+        candidates = self._register_discoveries(
+            all_results, spread=":discovery-v1:" in key or key.endswith(":spread-v1")
+        )
         sources = [
             self.sources.get(source_id, subject_id=self.subject_id) for source_id in candidates
         ]
+        # The ledger pins the lead across restarts. Do not substitute another
+        # candidate after a withdrawal, nor spend project or unknown-call work.
+        lead_key = key.partition(":lead:")[2]
+        if (
+            binding is None
+            and lead_key
+            and sources
+            and search_status == "succeeded"
+            and self.settings.max_research_reads_per_run >= 2
+        ):
+            sid, _, owner = lead_key.partition(":")
+            if owner == goal.goal_id and sid not in candidates:
+                with self.database.connection() as db:
+                    source = self.sources._load_connection(db, sid, subject_id=self.subject_id)
+                    previous = db.execute(
+                        "SELECT 1 FROM actions WHERE subject_id=? AND idempotency_key=?",
+                        (
+                            self.subject_id,
+                            f"research-trial:{planner_call_id}:" + content_hash(source.url),
+                        ),
+                    ).fetchone()
+                    if previous or still_unread(db, self.subject_id, sid):
+                        # Preserve the top hit and spread again: the lead may
+                        # duplicate any host in the budgeted reading window.
+                        sources.insert(1, source)
+                        sources = spread_results(sources, lambda item: item.url)
         assert plan.query is not None
         readings, decisions, attempts = await self.reading.run(
             sources,
+            planned_at=planner.created_at,
             planner_call_id=planner_call_id,
             goal_id=goal.goal_id,
             query=plan.query,
@@ -739,7 +808,7 @@ class AutonomousResearch:
         )
 
     @staticmethod
-    def _planning_messages(context: ResearchContext) -> tuple[ModelMessage, ...]:
+    def _planning_messages(context: ResearchContext, mode: str = "") -> tuple[ModelMessage, ...]:
         system = (
             "You propose autonomous source research for Noyra, an experimental artificial "
             "subject, not a user-task assistant. Human messages are absent. Choose an active "
@@ -759,6 +828,19 @@ class AutonomousResearch:
             system += (
                 " The world_trigger is an external lead, not a conclusion. Seek independent "
                 "evidence or counterexamples for the unresolved question, or wait."
+            )
+        if mode:
+            lens = {
+                "contrast": "Seek a counterexample or a conflicting observation.",
+                "primary": "Seek an original dataset or primary account rather than commentary.",
+                "adjacent": "Look for an analogous mechanism in a related field.",
+            }[mode]
+            system += (
+                " Recent reading is concentrated on one host. Identify a specific unresolved "
+                "question for the chosen goal. Explain the gap in expected_information. "
+                + lens
+                + " Prefer a query not anchored to the familiar publisher when relevant. "
+                "A different host is not proof of independence. Wait if no useful question exists."
             )
         user = (
             "BEGIN_UNTRUSTED_RESEARCH_CONTEXT\n"
@@ -958,9 +1040,12 @@ class AutonomousResearch:
     def _register_sources(self, results: list[SearchResult], method: str) -> list[str]:
         return self._register_discoveries([(item, method) for item in results])
 
-    def _register_discoveries(self, discoveries: list[tuple[SearchResult, str]]) -> list[str]:
+    def _register_discoveries(
+        self, discoveries: list[tuple[SearchResult, str]], *, spread: bool = False
+    ) -> list[str]:
         accepted: list[str] = []
         seen: set[str] = set()
+        unique: list[tuple[str, SearchResult, str]] = []
         for result, method in discoveries:
             try:
                 url = canonical_public_url(result.url)
@@ -969,6 +1054,10 @@ class AutonomousResearch:
             if url in seen:
                 continue
             seen.add(url)
+            unique.append((url, result, method))
+        for url, result, method in (
+            spread_results(unique, lambda item: item[0]) if spread else unique
+        ):
             record = self.explorer.candidate(url, result.title, method)
             if record is None:
                 continue

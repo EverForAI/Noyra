@@ -91,7 +91,7 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         goal = goals.create_candidate(
             self.subject,
             GoalCandidate(
-                title="Investigate evidence",
+                title="Investigate marine measurements",
                 description="Compare public sources",
                 origin="self",
                 priority=0.7,
@@ -654,6 +654,317 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.verify_integrity(), 1)
         self.assertEqual(len(decision_provider.requests), 1)
 
+    async def test_forecast_gap_uses_resolved_error_not_confidence_alone(self) -> None:
+        from noyra.cognition.discovery import evidence_gaps
+        from noyra.world import PredictionProposal, PredictionStore
+
+        doc = await self.reader.fetch_trial(self.source)
+        store = ObservationStore(self.db)
+        obs, _ = store.ingest(self.subject, self.source.source_id, doc, candidate_trial=True)
+        assert obs is not None
+        store.mark(obs.observation_id, "analyzed", subject_id=self.subject)
+        predictions = PredictionStore(self.db)
+        evidence = (obs.observation_id,)
+        for probability in (0.9, 0.31, 0.3):
+            prediction = predictions.create(
+                self.subject,
+                PredictionProposal(
+                    statement=f"Gauge reading {probability}",
+                    probability=probability,
+                    target_at="2099-01-01T00:00:00+00:00",
+                    resolution_criteria="Gauge reading recorded",
+                ),
+                evidence_observation_ids=evidence,
+            )
+            with self.db.connection() as db:
+                self.assertEqual(evidence_gaps(db, self.subject), [])
+            predictions.resolve(
+                prediction.prediction_id,
+                outcome=True,
+                evidence_observation_ids=evidence,
+                rationale="Reading confirmed",
+            )
+            with self.db.connection() as db:
+                gaps = evidence_gaps(db, self.subject)
+                self.assertEqual(len(gaps), int(probability == 0.3))
+                self.assertEqual(evidence_gaps(db, "other"), [])
+        self.assertIn("Gauge reading 0.3", gaps[0]["topic"])
+
+    async def test_withdrawn_lead_is_not_replaced_on_plan_recovery(self) -> None:
+        from dataclasses import replace
+
+        self.grant()
+        worker, provider = self.researcher(reads=2)
+        lead = worker.explorer.candidate("https://older.example/item", self.goal.title, "browser")
+        assert lead is not None
+        doc = await self.reader.fetch_trial(self.source)
+        store = ObservationStore(self.db)
+        # Historical samples must already be eligible when the plan is created.
+        past = datetime.fromisoformat(doc.fetched_at) - timedelta(minutes=5)
+        doc = replace(doc, fetched_at=past.isoformat())
+        for n in range(8):
+            body = f"Previous observation {n}"
+            store.ingest(
+                self.subject,
+                self.source.source_id,
+                replace(doc, content=body, content_hash=content_hash(body)),
+                candidate_trial=True,
+            )
+        self.requests.clear()
+        with (
+            patch.object(worker, "_execute_plan", side_effect=RuntimeError("interrupt")),
+            self.assertRaises(RuntimeError),
+        ):
+            await worker.run_due()
+        with self.db.connection() as db:
+            key = db.execute(
+                "SELECT idempotency_key FROM model_calls WHERE subject_id=? "
+                "AND purpose LIKE 'research_plan:%'",
+                (self.subject,),
+            ).fetchone()[0]
+            self.assertIn(":lead:" + lead.source_id + ":", key)
+        self.sources.revise(
+            lead.source_id,
+            subject_id=self.subject,
+            trust_score=0.1,
+            status="candidate",
+            reason="autonomous reading hold; defer this source",
+        )
+        other = worker.explorer.candidate(
+            "https://replacement.example/item", self.goal.title, "api"
+        )
+        assert other is not None
+        resumed, _ = self.researcher(reads=2, provider=provider)
+        self.assertEqual(await resumed.run_due(), "research_accepted")
+        self.assertEqual(self.requests, [self.source.url])
+        self.assertEqual(len(self.search_requests), 1)
+        self.assertEqual(resumed.verify_integrity(), 1)
+
+    async def test_unread_backlog_keeps_new_leads_and_rotates_past_stale_titles(self) -> None:
+        from noyra.cognition.discovery import unread_candidates, unread_lead
+
+        self.grant()
+        worker, _ = self.researcher(reads=1)
+        for n in range(48):
+            record = worker.explorer.candidate(
+                f"https://journal.example/{n}",
+                f"Different topic {n}" if n < 47 else "Marine measurements",
+                "browser",
+            )
+            assert record is not None
+
+        def shortlist() -> list[tuple[str, str]]:
+            with self.db.connection() as conn:
+                return unread_candidates(conn, self.subject)
+
+        assert record is not None
+        first = shortlist()
+        self.assertEqual(len(first), 32)
+        self.assertEqual(first, shortlist())
+        self.assertEqual(
+            unread_lead(first, self.goal.title, self.goal.description), record.source_id
+        )
+        self.assertEqual(self.requests, [])
+        self.assertEqual(await worker.run_due(), "research_accepted")
+        second = shortlist()
+        self.assertEqual(len(second), 32)
+        self.assertEqual(len(set(first) | set(second)), 48)
+        self.assertEqual(self.requests, [self.source.url])
+
+    async def test_unread_lead_replay_and_gap(self) -> None:
+        from dataclasses import replace
+
+        from noyra.cognition.discovery import (
+            evidence_gaps,
+            low_yield_sources,
+            unread_candidates,
+            unread_lead,
+        )
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        self.grant()
+        worker, provider = self.researcher(reads=2)
+        title = "Investigate and compare marine measurements"
+        skipped = worker.explorer.candidate("https://skip.example/item", title, "browser")
+        assert skipped is not None
+        self.sources.revise(
+            skipped.source_id,
+            subject_id=self.subject,
+            trust_score=0.1,
+            status="candidate",
+            reason="autonomous reading abandon; fixture",
+        )
+        lead = worker.explorer.candidate("https://fresh.example/item", title, "api")
+        assert lead is not None
+        store = ObservationStore(self.db)
+        doc = await self.reader.fetch_trial(self.source)
+        mirror = self.sources.register(self.subject, "mirror", "https://mirror.example/item", "web")
+        for index in range(20):
+            body = f"Reading {index}"
+            for source in [self.source, mirror] if index < 4 else [self.source]:
+                obs, _ = store.ingest(
+                    self.subject,
+                    source.source_id,
+                    replace(doc, url=source.url, content=body, content_hash=content_hash(body)),
+                    candidate_trial=True,
+                )
+                assert obs is not None
+                store.mark(obs.observation_id, "analyzed", subject_id=self.subject)
+        assert obs is not None
+        claims = WorldClaimStore(self.db)
+        proposal = ClaimProposal(proposition="Test tidal observation", confidence=0.4)
+        record = claims.create(
+            self.subject, proposal, evidence_observation_ids=(obs.observation_id,)
+        )
+        claims.revise(
+            record.claim_id,
+            proposal,
+            subject_id=self.subject,
+            status="contested",
+            evidence_observation_ids=(obs.observation_id,),
+            reason="conflicting report",
+        )
+        with self.db.connection() as db:
+            shortlist = unread_candidates(db, self.subject)
+            self.assertEqual(low_yield_sources(db, self.subject), {mirror.source_id})
+            self.assertEqual(len(evidence_gaps(db, self.subject)), 1)
+            self.assertEqual(
+                unread_lead(shortlist, self.goal.title, self.goal.description),
+                lead.source_id,
+            )
+            self.assertIsNone(
+                unread_lead(shortlist, "Investigate evidence", "Compare public sources")
+            )
+        self.requests.clear()
+        stamp = doc.fetched_at
+        worker.reading.clock = lambda: stamp
+        with (
+            patch("noyra.model.ledger.utc_now", return_value=stamp),
+            patch.object(worker, "_commit", side_effect=RuntimeError("interrupt")),
+            self.assertRaises(RuntimeError),
+        ):
+            await worker.run_due()
+        self.assertEqual(self.requests, [lead.url])
+        before = list(self.requests)
+        reopened, _ = self.researcher(reads=2, provider=provider)
+        later = (datetime.fromisoformat(stamp) + timedelta(hours=1)).isoformat()
+        reopened.reading.clock = lambda: later
+        self.assertEqual(await reopened.run_due(), "research_accepted")
+        self.assertEqual(self.requests, before)
+        replayed = reopened.latest()
+        assert replayed is not None
+        self.assertEqual(replayed.accepted_source_ids, (lead.source_id,))
+        self.assertEqual(
+            [r["status"] for r in self.rounds()[-1]["read_attempts"]], ["cooldown", "read"]
+        )
+        self.assertEqual(reopened.verify_integrity(), 1)
+
+    async def test_unchanged_success_on_replay_is_not_accepted(self) -> None:
+        from dataclasses import replace
+
+        self.grant()
+        worker, provider = self.researcher(reads=1)
+        doc = await self.reader.fetch_trial(self.source)
+        past = datetime.fromisoformat(doc.fetched_at) - timedelta(minutes=5)
+        ObservationStore(self.db).ingest(
+            self.subject,
+            self.source.source_id,
+            replace(doc, fetched_at=past.isoformat()),
+            candidate_trial=True,
+        )
+        self.requests.clear()
+        with (
+            patch.object(worker, "_commit", side_effect=RuntimeError("interrupt")),
+            self.assertRaisesRegex(RuntimeError, "interrupt"),
+        ):
+            await worker.run_due()
+        self.assertEqual(self.requests, [self.source.url])
+        resumed, _ = self.researcher(reads=1, provider=provider)
+        self.assertEqual(await resumed.run_due(), "research_waited")
+        self.assertEqual(self.requests, [self.source.url])
+        record = resumed.latest()
+        assert record is not None
+        self.assertEqual(record.accepted_source_ids, ())
+        self.assertEqual(self.rounds()[-1]["read_attempts"][0]["status"], "unchanged")
+        self.assertEqual(resumed.verify_integrity(), 1)
+
+    async def test_concentrated_reading_spreads_before_cap_and_recovers(self) -> None:
+        from dataclasses import replace
+
+        from noyra.cognition.discovery import discovery_policy
+
+        self.grant()
+        store = ObservationStore(self.db)
+        doc = await self.reader.fetch_trial(self.source)
+        for n in range(8):
+            body = f"Unique sample {n}"
+            obs, _ = store.ingest(
+                self.subject,
+                self.source.source_id,
+                replace(doc, content=body, content_hash=content_hash(body)),
+                candidate_trial=True,
+            )
+            assert obs is not None
+            store.mark(obs.observation_id, "analyzed", subject_id=self.subject)
+        with self.db.connection() as db:
+            self.assertEqual(discovery_policy(db, self.subject), ("contrast", True))
+            self.assertEqual(discovery_policy(db, "other"), ("", False))
+            summary = exploration_summary(db, self.subject)["recent_observations"]
+            self.assertEqual((summary["hosts"], summary["distinct_analyzed_content"]), (1, 8))
+        self.requests.clear()
+
+        def search(request: httpx.Request) -> httpx.Response:
+            self.search_requests.append(str(request.url))
+            items = "".join(
+                f"<item><title>Report</title><link>https://{url}</link></item>"
+                for url in (
+                    "first.example/one",
+                    "first.example/two",
+                    "first.example/three",
+                    "second.example/paper",
+                )
+            )
+            return httpx.Response(200, content=f"<rss><channel>{items}</channel></rss>".encode())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(search)) as client:
+            self.browser = BrowserSearchExecutor(self.db, client=client)
+            worker, provider = self.researcher(reads=2)
+            from noyra.cognition import IntrinsicThought
+
+            same_host = worker.explorer.candidate(
+                "https://first.example/older", self.goal.title, "browser"
+            )
+            assert same_host is not None
+            thought = IntrinsicThought(
+                self.db, self.subject, worker.gateway, CognitionSettings(enabled=True)
+            )
+            thought._refresh_agenda()
+            thought._refresh_agenda()
+            questions = [
+                entry for entry in thought.agenda() if "past reading window" in entry.topic
+            ]
+            self.assertEqual(len(questions), 1)
+            self.assertEqual(provider.requests, [])
+            worker.settings = worker.settings.model_copy(
+                update={"max_discovered_sources_per_run": 2}
+            )
+            with (
+                patch.object(worker, "_commit", side_effect=RuntimeError("interrupt")),
+                self.assertRaises(RuntimeError),
+            ):
+                await worker.run_due()
+            self.assertIn("counterexample", provider.requests[0].messages[0].content)
+            self.assertEqual(
+                self.requests, ["https://first.example/one", "https://second.example/paper"]
+            )
+            resumed, _ = self.researcher(reads=2, provider=provider)
+            resumed.settings = worker.settings
+            self.assertEqual(await resumed.run_due(), "research_accepted")
+            self.assertEqual((len(self.requests), len(self.search_requests)), (2, 1))
+            self.assertEqual(resumed.verify_integrity(), 1)
+            with self.db.connection() as db:
+                self.assertEqual(discovery_policy(db, self.subject), ("primary", True))
+
     async def test_search_without_active_sources_reads_across_domains_and_follows_by_choice(
         self,
     ) -> None:
@@ -1010,6 +1321,142 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             assert degraded["exploration"] == {"status": "unavailable"}
         assert (len(self.requests), len(provider.requests)) == before
 
+    async def test_month_of_mixed_web_breaks_concentration_without_inflating_credit(self) -> None:
+        from noyra.cognition.discovery import discovery_policy, exposure
+        from noyra.cognition.exploration_trace import exploration_trace, research_trend
+        from noyra.cognition.result_kinds import track_decision
+        from noyra.core.types import utc_now
+        from noyra.learning import OutcomeEvaluator
+
+        self.capabilities.grant(
+            self.subject,
+            CapabilityGrant(
+                capability_type="web_read",
+                scope={"public_https": True},
+                issuer="operator",
+                rate_limit_per_hour=100,
+                side_effect=False,
+            ),
+            actor="operator",
+        )
+        start = datetime.fromisoformat(utc_now())
+        fields = ("ocean", "engineering", "history", "climate", "society")
+        reads = []
+        searches = []
+        store = ObservationStore(self.db)
+        modes = []
+        for day in range(31):
+            stamp = (start + timedelta(days=day)).isoformat()
+
+            def clock(value: str = stamp) -> str:
+                return value
+
+            db = Database(self.db.path, initialize=False)
+            with db.connection() as conn:
+                modes.append(discovery_policy(conn, self.subject))
+            control = MetacognitiveControl(
+                db, self.subject, CognitionSettings(enabled=False), clock=clock
+            )
+            choice = next(c for c in control._candidates()[0] if c.strategy == "research")
+            self.assertTrue(choice.eligible)
+            decision = control._commit_decision(choice, 0.5, 0.0)
+            worker, provider = self.researcher(reads=2)
+            worker.settings = worker.settings.model_copy(
+                update={"max_discovered_sources_per_run": 2}
+            )
+            worker.clock = worker.reading.clock = clock
+            provider.plan["query"] = f"measurement comparison {day}"
+            provider.plan["evidence_event_ids"] = [
+                EventStore(db)
+                .append(self.subject, "interest", "self", {"day": day}, occurred_at=stamp)
+                .event_id
+            ]
+
+            def search(request: httpx.Request, index: int = day) -> httpx.Response:
+                searches.append(index)
+                domain = fields[index % len(fields)]
+                urls = (
+                    [f"archive.example/{index}"]
+                    if index < 8
+                    else [
+                        f"{domain}.example/{index}",
+                        f"{domain}.example/copy{index}",
+                        f"lab.example/{index}",
+                    ]
+                )
+                items = "".join(
+                    f"<item><title>Results</title><link>https://{url}</link></item>" for url in urls
+                )
+                return httpx.Response(
+                    200, content=f"<rss><channel>{items}</channel></rss>".encode()
+                )
+
+            def read(request: httpx.Request, index: int = day) -> httpx.Response:
+                reads.append((index, request.url.host))
+                if index == 17 and request.url.host == "lab.example":
+                    return httpx.Response(503)
+                text = (
+                    "Syndicated old report"
+                    if index < 8 or index == 25
+                    else f"Observed {index} {request.url.host}"
+                )
+                return httpx.Response(200, headers={"content-type": "text/plain"}, text=text)
+
+            async with (
+                httpx.AsyncClient(transport=httpx.MockTransport(search)) as sc,
+                httpx.AsyncClient(transport=httpx.MockTransport(read)) as rc,
+            ):
+                worker.browser_search = BrowserSearchExecutor(db, client=sc, clock=clock)
+                worker.explorer.reader = SafeWebReader(
+                    client=rc, resolver=self.resolve, verify_peer_address=False
+                )
+                with (
+                    track_decision(decision.decision_id),
+                    patch("noyra.model.ledger.utc_now", clock),
+                ):
+                    result = await worker.run_due(suggested_goal_id=choice.target_id)
+                    assert result == "research_accepted", (day, result)
+                    control.record_result(result)
+            self.assertEqual(
+                OutcomeEvaluator(db, self.subject, clock=clock, interval_seconds=0).run_due(),
+                "outcome_informative",
+            )
+            with db.connection() as conn:
+                rows = conn.execute(
+                    "SELECT rounds_json FROM research_search_runs WHERE subject_id=? "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (self.subject,),
+                ).fetchone()
+            for receipt in json.loads(rows[0])[-1]["readings"]:
+                store.mark(receipt["observation_id"], "analyzed", subject_id=self.subject)
+            if day == 8:
+                self.assertEqual(reads[-2:], [(8, "climate.example"), (8, "lab.example")])
+            self.assertLessEqual(len(provider.requests), 3)
+        self.assertEqual(searches, list(range(31)))
+        self.assertEqual(len(reads), 54)
+        self.assertTrue(modes[8][0])
+        self.assertEqual(modes[-1], ("", True))
+        self.assertEqual(worker.verify_integrity(), 31)
+        self.assertEqual(GoalStore(db).get(self.goal.goal_id).progress, 0)
+        with db.read_transaction() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            stats = exposure(conn, self.subject)
+            self.assertEqual(stats["hosts"], 7)
+            self.assertLess(stats["largest_host"] * 2, stats["observations"])
+            trend = research_trend(conn, self.subject, float("inf"))
+            self.assertEqual(trend["runs"], 31)
+            self.assertEqual(trend["productive"], 31)
+            self.assertEqual(trend["hosts"], 7)
+            self.assertEqual(trend["clean"], 53)
+            self.assertEqual(trend["distinct"], 44)
+            self.assertEqual(trend["pending"], 0)
+            self.assertEqual(trend["unprocessed"], 0)
+            window = exploration_trace(conn, self.subject, None, float("inf"))["window"]
+            self.assertEqual(window["productive"], 8)
+            self.assertIsNotNone(window["tokens_per_analyzed"])
+            self.assertNotIn(".example", json.dumps([trend, window]))
+            self.assertEqual(conn.total_changes, 0)
+
     async def test_three_day_rotating_research_trace_with_reopens_and_repeated_material(
         self,
     ) -> None:
@@ -1105,6 +1552,17 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             assert usage and usage["actual_goal_id"] == self.goal.goal_id
             assert usage["research_benefit"] == "candidate_sources_only"
             receipts.append(usage["research_id"])
+        from noyra.cognition import IntrinsicThought
+
+        thought = IntrinsicThought(
+            db, self.subject, research.gateway, CognitionSettings(enabled=True), clock=clock
+        )
+        thought._refresh_agenda()
+        by_goal = {
+            item.source_id: item.topic for item in thought.agenda() if item.source_type == "goal"
+        }
+        self.assertIn("not confirmation", by_goal[self.goal.goal_id])
+        self.assertNotIn("not confirmation", by_goal[second.goal_id])
         assert suggestions == [self.goal.goal_id, second.goal_id] * (steps // 2)
         assert len(set(receipts)) == steps
         assert goals.get(self.goal.goal_id).progress == goals.get(second.goal_id).progress == 0

@@ -655,6 +655,444 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(IntegrityError):
             cognition.verify_integrity()
 
+    def test_no_goal_discovers_unread_question_without_sending_or_promoting(self: Self) -> None:
+        from noyra.world import SourceRegistry
+
+        registry = SourceRegistry(self.kernel.database)
+        lead = registry.register(
+            self.subject_id,
+            "Tidal gauge comparison",
+            "https://sea.example/report",
+            "web",
+            reason="autonomous browser discovery; not yet read",
+        )
+        sleep = SleepEngine(self.kernel.database, self.subject_id)
+        run = sleep.start("subject_choice", "curiosity")
+        sleep.begin_reflection(run.sleep_id)
+        sleep.commit_reflection(
+            run.sleep_id,
+            SleepReflectionPlan(
+                summary="Unresolved measurements",
+                unresolved_questions=("How reliable are tidal gauge measurements?",),
+            ),
+        )
+        gateway, provider = self.gateway([])
+        for _ in range(2):
+            thought = IntrinsicThought(
+                self.kernel.database,
+                self.subject_id,
+                gateway,
+                self.settings(),
+                clock=lambda: self.clock_value,
+            )
+            thought._refresh_agenda()
+            self.assertEqual(
+                len([a for a in thought.agenda() if "unread public lead" in a.topic]), 1
+            )
+        self.assertFalse(provider.requests)
+        self.assertEqual(
+            registry.get(lead.source_id, subject_id=self.subject_id).status, "candidate"
+        )
+        with self.kernel.database.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM goals").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
+
+    def record_reading(self: Self, host: str, body: str, *, analyzed: bool = True) -> str:
+        from noyra.world import FetchedDocument, ObservationStore, SourceRegistry
+
+        db = self.kernel.database
+        url = f"https://{host}.example/{content_hash(body)[:10]}"
+        source = SourceRegistry(db).register(self.subject_id, host, url, "web")
+        doc = FetchedDocument(
+            url, None, body, content_hash(body), "text/plain", (), None, None, self.clock_value
+        )
+        store = ObservationStore(db)
+        observation, created = store.ingest(
+            self.subject_id, source.source_id, doc, candidate_trial=True
+        )
+        assert observation is not None and created
+        if analyzed:
+            store.mark(observation.observation_id, "analyzed", subject_id=self.subject_id)
+        return observation.event_id
+
+    def inquiry_claim(self: Self, host: str, text: str, doi: str = "") -> dict[str, str]:
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        event = self.record_reading(host, "tidal gauges drift " + text + doi)
+        with self.kernel.database.connection() as db:
+            observation = db.execute(
+                "SELECT observation_id FROM observations WHERE event_id=?", (event,)
+            ).fetchone()[0]
+        claim = WorldClaimStore(self.kernel.database).create(
+            self.subject_id,
+            ClaimProposal(proposition=text, confidence=0.6),
+            evidence_observation_ids=(observation,),
+        )
+        with self.kernel.database.connection() as db:
+            revision = db.execute(
+                "SELECT revision_id FROM world_claim_revisions WHERE claim_id=?", (claim.claim_id,)
+            ).fetchone()[0]
+        return dict(event_id=event, revision_id=revision)
+
+    def compare_claims(
+        self: Self, ids: Mapping[str, str], pair: list[dict[str, str]], relations: tuple[str, str]
+    ) -> dict[str, object]:
+        result = self.proposal(ids, disposition="resolve", next_question=None)
+        result["source_event_ids"] = [item["event_id"] for item in pair]
+        result["hypotheses"] = [
+            dict(
+                slot=slot,
+                statement=statement,
+                falsifier="Run a controlled calibration without the proposed cause.",
+                rationale="Compare both measurements against the control.",
+                evidence=[
+                    dict(item, relation=relation)
+                    for item, relation in zip(pair, verdicts, strict=True)
+                ],
+            )
+            for slot, statement, verdicts in [
+                ("A", "Heating changes the gauge reading.", relations),
+                ("B", "The reference level changed.", ("unrelated", "uncertain")),
+            ]
+        ]
+        return result
+
+    async def test_notebook_three_epochs_replay_contest_and_withdraw(self: Self) -> None:
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        gateway, _ = self.gateway([self.proposal(ids, next_question=question)])
+        db = self.kernel.database
+
+        def reopen(model: ModelGateway) -> IntrinsicThought:
+            return IntrinsicThought(
+                db, self.subject_id, model, self.settings(), clock=lambda: self.clock_value
+            )
+
+        thought = reopen(gateway)
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        for epoch, (left, right, expected) in enumerate(
+            [
+                ("support", "support", "provisional"),
+                ("support", "counter", "contested"),
+                ("counter", "counter", "withdrawn"),
+            ]
+        ):
+            self.clock_value = (
+                datetime.fromisoformat(self.clock_value) + timedelta(days=7)
+            ).isoformat()
+            pair = [
+                self.inquiry_claim(f"lab{epoch}", f"Control {epoch}: {left}"),
+                self.inquiry_claim(f"station{epoch}", f"Field {epoch}: {right}"),
+            ]
+            model, provider = self.gateway([self.compare_claims(ids, pair, (left, right))])
+            thought = reopen(model)
+            thought._refresh_agenda()
+            (item,) = [a for a in thought.agenda() if a.topic == question]
+            if epoch == 1:
+                with (
+                    patch.object(thought, "_commit", side_effect=RuntimeError("power loss")),
+                    self.assertRaises(RuntimeError),
+                ):
+                    await thought.run_due(agenda_id=item.agenda_id)
+                thought = reopen(model)
+                self.assertEqual(len(thought.inquiry_notebook(item.agenda_id)["reviews"]), 1)
+            self.assertEqual(
+                await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_resolve"
+            )
+            self.assertEqual(len(provider.requests), 1)
+            request = provider.requests[0]
+            self.assertEqual(request.schema_name, "InquiryProposal")
+            context = json.loads(request.messages[1].content)["context"]["inquiry_comparison"]
+            if epoch:
+                self.assertEqual(
+                    context["previous"][0]["state"], ("provisional", "contested")[epoch - 1]
+                )
+            report = thought.inquiry_notebook(item.agenda_id)
+            self.assertEqual(len(report["reviews"]), epoch + 1)
+            self.assertEqual(report["reviews"][-1]["states"], {"A": expected, "B": "untested"})
+            self.assertEqual(thought.verify_integrity()["thought_episodes"], epoch + 2)
+        from noyra.cognition.exploration_trace import inquiry_quality
+        from noyra.core.runtime_observation import RuntimeObserver
+
+        with db.read_transaction() as conn:
+            conn.execute("PRAGMA query_only=ON")
+            metrics = inquiry_quality(conn, self.subject_id, float("inf"))
+            self.assertEqual(
+                metrics,
+                dict(
+                    status="ok",
+                    limit=8,
+                    questions=1,
+                    truncated=False,
+                    with_goal=0,
+                    reviewed=1,
+                    reviews=3,
+                    counter=2,
+                    overlap=0,
+                    changes=2,
+                    withdrawals=1,
+                ),
+            )
+            self.assertEqual(inquiry_quality(conn, "different", float("inf"))["reviews"], 0)
+            with self.assertRaises(TimeoutError):
+                inquiry_quality(conn, self.subject_id, 0)
+            self.assertEqual(conn.total_changes, 0)
+        snapshot = RuntimeObserver(db.path, db.path.parent, self.subject_id).snapshot(
+            cognition_enabled=True, interval_seconds=30
+        )
+        self.assertEqual(snapshot["inquiry_quality"], metrics)
+        with db.connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM world_claims WHERE status!='active'").fetchone()[
+                    0
+                ],
+                0,
+            )
+
+    async def test_notebook_recovery_does_not_apply_superseded_claims(self: Self) -> None:
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        db = self.kernel.database
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        pair = [
+            self.inquiry_claim("alpha", "Bench trial"),
+            self.inquiry_claim("beta", "Field trial"),
+        ]
+        model, provider = self.gateway(
+            [
+                self.proposal(ids, next_question=question),
+                self.compare_claims(ids, pair, ("counter", "counter")),
+            ]
+        )
+        thought = IntrinsicThought(
+            db, self.subject_id, model, self.settings(), clock=lambda: self.clock_value
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.topic == question]
+        with (
+            patch.object(thought, "_commit", side_effect=RuntimeError("power loss")),
+            self.assertRaises(RuntimeError),
+        ):
+            await thought.run_due(agenda_id=item.agenda_id)
+        with db.connection() as conn:
+            row = conn.execute(
+                "SELECT claim_id,evidence_observation_ids_json FROM world_claim_revisions "
+                "WHERE revision_id=?",
+                (pair[0]["revision_id"],),
+            ).fetchone()
+        WorldClaimStore(db).revise(
+            row[0],
+            ClaimProposal(proposition="Correction", confidence=0.4),
+            subject_id=self.subject_id,
+            status="active",
+            evidence_observation_ids=tuple(json.loads(row[1])),
+            reason="New calibration",
+        )
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_rejected"
+        )
+        self.assertEqual(thought.inquiry_notebook(item.agenda_id)["reviews"], [])
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 1)
+
+    async def test_notebook_shared_doi_and_wrong_revision(self: Self) -> None:
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        pair = [
+            self.inquiry_claim("alpha", "Bench trial", " doi:10.1234/GAUGE."),
+            self.inquiry_claim("beta", "Reported trial", " https://doi.org/10.1234/gauge"),
+        ]
+        wrong = [pair[0], dict(pair[1], revision_id=pair[0]["revision_id"])]
+        model, provider = self.gateway(
+            [
+                self.proposal(ids, next_question=question),
+                self.compare_claims(ids, wrong, ("support", "support")),
+                self.compare_claims(ids, pair, ("support", "support")),
+            ]
+        )
+        thought = IntrinsicThought(
+            self.kernel.database,
+            self.subject_id,
+            model,
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.topic == question]
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_rejected"
+        )
+        self.assertEqual(thought.inquiry_notebook(item.agenda_id)["reviews"], [])
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+        ).isoformat()
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_resolve"
+        )
+        (review,) = thought.inquiry_notebook(item.agenda_id)["reviews"]
+        self.assertTrue(review["shared_origin_signal"])
+        self.assertEqual(review["states"]["A"], "untested")
+        self.assertEqual(len(provider.requests), 3)
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 2)
+
+    async def test_inquiry_three_weeks_of_restarts_and_new_evidence(self: Self) -> None:
+        from noyra.cognition.research_topics import PREFIX
+
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        gateway, provider = self.gateway(
+            [
+                self.proposal(ids, next_question=question),
+                self.proposal(ids, disposition="resolve", next_question=None),
+                self.proposal(
+                    ids, disposition="abandon", next_question=None, insight="Not useful now."
+                ),
+            ]
+        )
+
+        def reopen() -> IntrinsicThought:
+            return IntrinsicThought(
+                self.kernel.database,
+                self.subject_id,
+                gateway,
+                self.settings(),
+                clock=lambda: self.clock_value,
+            )
+
+        thought = reopen()
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        first = self.record_reading("alpha", "tidal gauges first PRIVATE_BODY")
+        self.record_reading("beta", "tidal gauges first PRIVATE_BODY")
+        self.record_reading("alpha", "tidal baseline only")
+        self.record_reading("gamma", "tidal gauges pending", analyzed=False)
+        thought._refresh_agenda()
+        self.assertFalse(any(a.source_id.startswith(PREFIX) for a in thought.agenda()))
+        second = self.record_reading("beta", "tidal gauges drift over time")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.source_id.startswith(PREFIX)]
+        self.assertEqual(item.topic, question)
+        payload = json.loads(thought._context(item).serialized)
+        self.assertEqual(
+            {e["event_id"] for e in payload["events"] if e.get("inquiry_lead")}, {first, second}
+        )
+        self.assertNotIn("PRIVATE_BODY", str(payload))
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_resolve"
+        )
+        for day in range(1, 22):
+            self.clock_value = (
+                datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+            ).isoformat()
+            if day in (7, 14, 21):
+                self.record_reading("alpha", f"tidal gauges drift update {day}")
+            if day in (14, 21):
+                self.record_reading("beta", f"tidal gauges drift review {day}")
+            thought = reopen()
+            thought._refresh_agenda()
+            (current,) = [a for a in thought.agenda() if a.source_id.startswith(PREFIX)]
+            self.assertEqual(current.agenda_id, item.agenda_id)
+            if day == 14:
+                self.assertEqual(current.status, "open")
+                self.assertEqual(
+                    await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_abandon"
+                )
+            else:
+                self.assertEqual(current.status, "resolved" if day < 14 else "abandoned")
+        self.assertEqual(len(provider.requests), 3)
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 3)
+
+    async def test_inquiry_withdrawal_prevents_new_call_and_releases_slot(self: Self) -> None:
+        from noyra.world import SourceRegistry
+
+        ids = self.establish_goal_and_affect()
+        gateway, provider = self.gateway(
+            [self.proposal(ids, next_question="How do tidal gauges drift?")]
+        )
+        thought = IntrinsicThought(
+            self.kernel.database,
+            self.subject_id,
+            gateway,
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        self.record_reading("alpha", "tidal gauges first")
+        event = self.record_reading("beta", "tidal gauges second")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.topic == "How do tidal gauges drift?"]
+        with self.kernel.database.connection() as db:
+            sid = db.execute(
+                "SELECT source_id FROM observations WHERE event_id=?", (event,)
+            ).fetchone()[0]
+        SourceRegistry(self.kernel.database).revise(
+            sid, subject_id=self.subject_id, trust_score=0.1, status="blocked", reason="withdrawn"
+        )
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_target_expired"
+        )
+        thought._refresh_agenda()
+        self.assertEqual(thought.inspect_agenda(item.agenda_id).status, "terminal")
+        self.assertEqual(len(provider.requests), 1)
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 1)
+
+    async def test_inquiry_requires_cited_lead_and_does_not_duplicate_goal(self: Self) -> None:
+        ids = self.establish_goal_and_affect()
+        event = self.record_reading("one", "海洋温度变化和洋流速度")
+        self.record_reading("two", "海洋温度观测数据")
+        cited = dict(ids, event_id=event)
+        goal: dict[str, object] = dict(
+            title="Measure ocean temperature",
+            description="Compare two stations.",
+            priority=0.65,
+            commitment=0.55,
+            motive_emotion="curiosity",
+            motive_target_type="world",
+            motive_target_id=None,
+        )
+        gateway, provider = self.gateway(
+            [
+                self.proposal(ids, next_question="海洋温度为何变化?"),
+                self.proposal(ids, goal_candidate=goal),
+                self.proposal(cited, goal_candidate=goal),
+                self.proposal(
+                    cited,
+                    insight="Another phrasing.",
+                    goal_candidate=dict(goal, title="MEASURE ocean temperature!"),
+                ),
+            ]
+        )
+        thought = IntrinsicThought(
+            self.kernel.database,
+            self.subject_id,
+            gateway,
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.topic == "海洋温度为何变化?"]
+        for result in ("rejected", "reflect", "rejected"):
+            self.clock_value = (
+                datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+            ).isoformat()
+            self.assertEqual(
+                await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_" + result
+            )
+        self.assertEqual(len(provider.requests), 4)
+        episode = thought.latest()
+        assert episode is not None and episode.created_goal_id is not None
+        self.assertEqual(
+            GoalStore(self.kernel.database).get(episode.created_goal_id).status, "candidate"
+        )
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 2)
+        with self.kernel.database.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM actions").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM goals").fetchone()[0], 2)
+
     def test_unresolved_sleep_question_becomes_agenda(self: Self) -> None:
         event = self.events.append(self.subject_id, "experience", "test", {"question": True})
         sleep = SleepEngine(self.kernel.database, self.subject_id)

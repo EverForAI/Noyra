@@ -135,6 +135,85 @@ Ubuntu:
 ./scripts/audit-autonomous-research.sh
 ```
 
+## From private questions to research candidates
+
+Discovery is local. It considers the latest reflective or reframing episode of each open
+parent agenda (at most eight seeds from 32 recent episodes). An episode that already created
+a goal or came from a follow-up cannot seed another follow-up. The question must share at
+least two terms with **both** of two analyzed observations from different hosts and with
+different content hashes. The window contains up to 64 eligible observations. Matching uses
+short title and local text prefixes; archived bodies are not opened for scoring. Host diversity
+is not publisher independence, and lexical overlap is not an assessment of truth.
+
+The highest overlap pair gives one private agenda item per refresh, with at most three open
+or cooling follow-ups. Its revision records the parent thought, two event IDs and content
+hashes, not a copy of the pages. A resolved question can return at most twice while its seed
+is eligible, and only with two newly fetched, previously unused matches. Abandoned questions
+stay closed. Withdrawal stops new calls without discarding unsettled responses.
+
+The ordinary thought worker may decline, ask for a falsifying observation or propose a candidate.
+A proposal must cite a marked event, retain both eligible leads at commit, and pass the existing
+motivation and daily budget checks. A normalized title and description matching a live self-goal
+cannot create another one. This is not semantic deduplication. Only ordinary goal governance can
+activate the candidate. Discovery does not issue a query, give a tool permission or add a budget.
+
+After consecutive evaluated non-project searches for the actual goal, its private agenda can
+ask whether candidate links need verification or a failed method should change. These hints do
+not alter progress or confidence. Suggested but unselected goals do not inherit the outcomes.
+
+## Hypothesis review and private notebook
+
+An inquiry can use its existing thought call to compare two or three rival explanations.
+Each pinned event must have an active single-observation claim (at most 320 characters).
+The latest eligible revision per event is offered as an untrusted interpretation. If either is
+missing, archived or cannot fit with both anchors, ordinary reflection remains available.
+The model may abstain. A comparison must cite both events, identify their exact claim revisions,
+state a potential falsifier, and classify each claim as support, counter, unrelated or uncertain.
+Changing a statement under an existing slot or using a superseded revision rejects the comparison.
+
+Local rules, not model-supplied scores, determine each hypothesis's qualitative state. Two
+supporting positions may yield provisional support. Mixed support and counterevidence mark a
+contest. Counterevidence weakens the hypothesis; two counter positions may withdraw it. Matching
+hosts, content hashes, normalized claim text or DOI signals within or across reviews prevent
+counting the pair as fresh independent support or grounds for a new withdrawal. DOI matching
+covers the URL and first 4,096 body characters only. These heuristics can miss shared publishers
+and treat a common reference as overlap; absence of a match is not proof of independence.
+
+`IntrinsicThought.inquiry_notebook(agenda_id)` returns private, chronological comparisons for
+one subject. Each is bound to the committed model call and proposal. A pair can be assessed
+once; reopening with fresh material retains the earlier alternatives. History replays recorded
+states without looking up today's claim text. A withdrawal here applies to the working hypothesis,
+not to the underlying observations, world claims or long-term beliefs. This path does not add
+model calls, publish results or grant any new authority.
+
+## Acquisition and outcome windows
+
+For unbound research, the first eight observations establish a baseline. If at least 75% of
+the last 64 observations come from one host, subsequent planning rotates between counterexamples,
+primary sources and adjacent fields. When concentration falls, corrective prompts stop but new
+multi-read runs still spread candidates across hosts before filling a second slot at a host.
+The planner identity pins ordering across restarts. Long unread queues reserve eight places at
+each end and rotate the middle sixteen by committed non-project research round. This orders
+candidates only; it does not activate a goal, authorize a fetch or increase the reading budget.
+
+The operator view separates three samples. They overlap and must not be added together:
+
+- Last eight linked research decisions: share of non-wait rounds with clean reading receipts,
+  host concentration and exact repeated bodies. The token quotient divides all fully attributed
+  research tokens by distinct analyzed clean bodies, not by searches or by accepted goals. It is
+  omitted without a denominator or complete usage and reading receipts.
+- Up to 32 linked decisions: a longer comparison of the same acquisition counts. A missing
+  historical receipt prevents a rate calculation. This is a count window, not a calendar month.
+- Last eight follow-up questions by creation order: count questions producing candidate goals,
+  comparison rounds with counterevidence, source overlap, changes from the preceding comparison
+  and new withdrawals. Only aggregates leave the notebook. These are not truth or success rates.
+
+The month fixture advances a local research clock through 31 daily decisions, reopening the
+store between decisions. It exercises an initially concentrated feed of repeated material,
+multiple domains, a failed read and later syndication. It uses synthetic pages, controlled
+model replies and explicit observation marking. Separate tests exercise real governance,
+question formation and comparison recovery. None simulates a month of live provider uptime.
+
 ## Verification boundary
 
 The B1 regression suite uses a fixed synthetic web world to exercise no-API search, cross-domain

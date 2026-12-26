@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -60,7 +61,7 @@ class ChainProvider:
         self.requests.append(request)
         context = self.context(request)
         proposal: dict[str, Any]
-        if request.schema_name == "IntrinsicThoughtProposal":
+        if request.schema_name in {"IntrinsicThoughtProposal", "InquiryProposal"}:
             goal = None
             if self.propose_goal:
                 goal = {
@@ -86,6 +87,29 @@ class ChainProvider:
                 "source_relationship_ids": [],
                 "goal_candidate": goal,
             }
+            if request.schema_name == "InquiryProposal":
+                comparison = context["inquiry_comparison"]
+                proposal["source_event_ids"] = [x["event_id"] for x in comparison["claims"]]
+                proposal["hypotheses"] = [
+                    {
+                        "slot": slot,
+                        "statement": statement,
+                        "falsifier": "Independent calibration under controlled conditions.",
+                        "rationale": "The reports disagree and do not settle the mechanism.",
+                        "evidence": [
+                            dict(
+                                event_id=x["event_id"],
+                                revision_id=x["revision_id"],
+                                relation=relation,
+                            )
+                            for x, relation in zip(comparison["claims"], relations, strict=True)
+                        ],
+                    }
+                    for slot, statement, relations in [
+                        ("A", "Seasonal variation explains the readings.", ("support", "counter")),
+                        ("B", "Only the instrument changed.", ("uncertain", "unrelated")),
+                    ]
+                ]
         elif request.schema_name == "GoalGovernanceProposal":
             candidate = context["goals"][0]
             proposal = {
@@ -160,7 +184,7 @@ class ExplorationChainTestCase(unittest.IsolatedAsyncioTestCase):
             pricing=ModelPricing(),
             retry_policy=RetryPolicy(max_attempts=1),
         )
-        self.clock = lambda: datetime.now(UTC).isoformat()
+        self.clock: Callable[[], str] = lambda: datetime.now(UTC).isoformat()
         self.thought = IntrinsicThought(
             self.database, self.subject, self.gateway, self.settings, clock=self.clock
         )
@@ -230,6 +254,73 @@ class ExplorationChainTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_zero_goals_no_mission_can_think_govern_search_read_and_review(self) -> None:
         self.experience()
         goal_id = await self.form_and_govern()
+        await self.check_research(goal_id, episodes=1, observations=1)
+
+    async def test_unresolved_question_to_comparison_governance_and_reading(self) -> None:
+        from noyra.cognition.exploration_trace import inquiry_quality
+        from noyra.world import (
+            ClaimProposal,
+            FetchedDocument,
+            ObservationStore,
+            SourceRegistry,
+            WorldClaimStore,
+        )
+
+        self.experience()
+        self.provider.propose_goal = False
+        self.assertEqual(await self.thought.run_due(), "intrinsic_thought_reflect")
+        parent = self.thought.latest()
+        assert parent and parent.next_question and not parent.created_goal_id
+        sources = SourceRegistry(self.database)
+        store = ObservationStore(self.database)
+        for host, claim in (
+            ("one", "Seasonal effects observed"),
+            ("two", "Effects absent in controls"),
+        ):
+            source = sources.register(self.subject, host, f"https://{host}.example/data", "web")
+            body = "Clarify uncertainty in changing environments: " + claim
+            doc = FetchedDocument(
+                source.url,
+                None,
+                body,
+                content_hash(body),
+                "text/plain",
+                (),
+                None,
+                None,
+                self.clock(),
+            )
+            observation, created = store.ingest(
+                self.subject, source.source_id, doc, candidate_trial=True
+            )
+            assert created and observation is not None
+            store.mark(observation.observation_id, "analyzed", subject_id=self.subject)
+            WorldClaimStore(self.database).create(
+                self.subject,
+                ClaimProposal(proposition=claim, confidence=0.5),
+                evidence_observation_ids=(observation.observation_id,),
+            )
+        self.thought._refresh_agenda()
+        (item,) = [a for a in self.thought.agenda() if a.topic == parent.next_question]
+        self.provider.propose_goal = True
+        self.assertEqual(
+            await self.thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_reflect"
+        )
+        episode = self.thought.latest()
+        assert episode and episode.created_goal_id
+        goal_id = episode.created_goal_id
+        self.assertEqual(GoalStore(self.database).get(goal_id).status, "candidate")
+        with self.database.read_transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM actions").fetchone()[0], 0)
+            metrics = inquiry_quality(db, self.subject, float("inf"))
+            self.assertEqual(
+                (metrics["with_goal"], metrics["reviews"], metrics["counter"]), (1, 1, 1)
+            )
+        self.assertEqual(await self.governance.run_due(), "goal_governance_committed")
+        self.assertEqual(GoalStore(self.database).get(goal_id).status, "active")
+        await self.check_research(goal_id, episodes=2, observations=3)
+
+    async def check_research(self, goal_id: str, *, episodes: int, observations: int) -> None:
         CapabilityStore(self.database).grant(
             self.subject,
             CapabilityGrant(
@@ -284,9 +375,11 @@ class ExplorationChainTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(evaluator.run_due())
         self.assertEqual(evaluator.verify_integrity()["outcome_evaluations"], 1)
         self.assertEqual(len(requests), 2)
-        self.assertEqual(self.thought.verify_integrity()["thought_episodes"], 1)
+        self.assertEqual(self.thought.verify_integrity()["thought_episodes"], episodes)
         self.assertEqual(self.governance.verify_integrity(), 1)
-        self.assertEqual(WorldIntegrity(self.database).verify(self.subject)["observations"], 1)
+        self.assertEqual(
+            WorldIntegrity(self.database).verify(self.subject)["observations"], observations
+        )
         ActionLedger(self.database).verify_integrity(self.subject)
         with self.database.connection() as connection:
             self.assertEqual(
