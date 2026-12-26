@@ -984,6 +984,11 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
                 "ReadingProposal" if routine else "CognitionProposal",
             )
         with self.kernel.database.connection() as db:
+            from noyra.cognition.output_window import output_window
+
+            sample = output_window(db, self.subject_id)["world"]
+            self.assertEqual(sample["unverified"], 2)
+            self.assertIsNone(sample["tokens_per_effect"])
             totals = world_output_summary(db, self.subject_id)
             self.assertEqual(
                 (
@@ -1027,6 +1032,13 @@ class CognitionTestCase(unittest.IsolatedAsyncioTestCase):
         from noyra.cognitive_wait_maintenance import world_output_summary
 
         with self.kernel.database.connection() as db:
+            from noyra.cognition.output_window import output_window
+
+            sample = output_window(db, self.subject_id)["world"]
+            self.assertEqual(sample["effect"], 1)
+            self.assertEqual(sample["committed"], 1)
+            self.assertGreater(sample["tokens_per_effect"], 0)
+            self.assertEqual(output_window(db, "other"), {})
             metrics = world_output_summary(db, self.subject_id)
             self.assertEqual(
                 metrics,

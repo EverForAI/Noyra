@@ -325,6 +325,12 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         assert latest is not None
         self.assertEqual(latest.disposition, "reflect")
         self.assertFalse(latest.changed_state)
+        from noyra.cognition.output_window import output_window
+
+        with self.kernel.database.read_transaction() as db:
+            group = output_window(db, self.subject_id)["thought"]
+            self.assertEqual(group["commit_only"], 1)
+            self.assertIsNone(group["tokens_per_effect"])
         self.assertTrue(any(item.source_type == "goal" for item in cognition.agenda()))
         self.assertEqual(
             json.loads(provider.requests[0].messages[1].content)["format"],
@@ -757,6 +763,56 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         ]
         return result
 
+    async def test_follow_on_requires_fresh_readings_and_keeps_lineage(self: Self) -> None:
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        child = "Why does ocean salinity change?"
+        pair = [
+            self.inquiry_claim("lab", "Control measurement"),
+            self.inquiry_claim("station", "Field measurement"),
+        ]
+        review = self.compare_claims(ids, pair, ("support", "counter"))
+        review.update(disposition="reflect", next_question=child)
+        gateway, provider = self.gateway([self.proposal(ids, next_question=question), review])
+        thought = IntrinsicThought(
+            self.kernel.database,
+            self.subject_id,
+            gateway,
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        thought._refresh_agenda()
+        (item,) = [a for a in thought.agenda() if a.topic == question]
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+        ).isoformat()
+        self.assertEqual(
+            await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_reflect"
+        )
+        self.record_reading("past", "ocean salinity past")
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+        ).isoformat()
+        self.record_reading("new", "ocean salinity changed")
+        thought._refresh_agenda()
+        store = ResearchTopicStore(self.kernel.database, self.subject_id)
+        (parent,) = store.list()
+        self.record_reading("other", "ocean salinity control")
+        thought._refresh_agenda()
+        thought._refresh_agenda()
+        (derived,) = [t for t in store.list() if t.question == child]
+        self.assertIn(
+            (parent.topic_id, "related", derived.topic_id), store.lineage(parent.topic_id)
+        )
+        self.assertEqual(store.verify_integrity(), 2)
+        self.assertEqual(
+            store.dossier(parent.topic_id, self.settings())["follow_on_topics"], [derived.topic_id]
+        )
+        self.assertEqual(len(provider.requests), 2)
+
     async def test_notebook_three_epochs_replay_contest_and_withdraw(self: Self) -> None:
         ids = self.establish_goal_and_affect()
         question = "How do tidal gauges drift?"
@@ -1072,6 +1128,23 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(other.status, "open" if day < 27 else "resolved", day)
             self.assertEqual(len(provider.requests), 1)
         self.assertEqual(current.recurrence_count, 3)
+        self.clock_value = (
+            datetime.fromisoformat(self.clock_value) + timedelta(days=40)
+        ).isoformat()
+        thought = reopen()
+        thought._refresh_agenda()
+        self.assertEqual([a.status for a in thought.agenda() if a.topic == first], ["resolved"])
+        self.record_reading("eleventh", "tidal gauges post hiatus")
+        thought._refresh_agenda()
+        self.assertEqual([a.status for a in thought.agenda() if a.topic == first], ["resolved"])
+        self.record_reading("twelfth", "tidal gauges fresh independent sample")
+        thought._refresh_agenda()
+        thought = reopen()
+        thought._refresh_agenda()
+        self.assertCountEqual(
+            [a.status for a in thought.agenda() if a.topic == first], ["resolved", "open"]
+        )
+        self.assertEqual(topics.verify_integrity(), 3)
         self.assertEqual(thought.verify_integrity()["thought_episodes"], 1)
         with db.connection() as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM actions").fetchone()[0], 0)
@@ -1255,7 +1328,24 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             GoalStore(self.kernel.database).get(episode.created_goal_id).status, "candidate"
         )
         self.assertEqual(thought.verify_integrity()["thought_episodes"], 2)
+        from noyra.cognition.topic_evidence import planner_brief
+
+        report = ResearchTopicStore(self.kernel.database, self.subject_id).dossier(
+            topic.topic_id, self.settings()
+        )
+        self.assertEqual(report["goals"], [episode.created_goal_id])
+        self.assertTrue(report["origin_notes"])
+        self.assertIn("not external evidence", report["origin_notes"][0]["epistemic_status"])
+        self.assertEqual(report["recent_plans"], [])
+        self.assertEqual(len(report["current_review"]["hypotheses"]), 2)
+        self.assertEqual(len(report["current_claims"]), 2)
+        self.assertNotIn("origins", report["current_claims"][0])
         with self.kernel.database.connection() as db:
+            from noyra.cognition.goal_evidence import candidate_sources
+
+            self.assertEqual(candidate_sources(db, self.subject_id)["thought_event"], 1)
+            self.assertIsNone(planner_brief(db, self.subject_id, episode.created_goal_id))
+            self.assertIsNone(planner_brief(db, "other", episode.created_goal_id))
             self.assertEqual(db.execute("SELECT count(*) FROM actions").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM goals").fetchone()[0], 2)
 
@@ -1279,6 +1369,15 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             thought._refresh_agenda()
             (current,) = topics.list()
             self.assertEqual(current.status, expected)
+            with self.kernel.database.read_transaction() as db:
+                brief = planner_brief(db, self.subject_id, episode.created_goal_id)
+                if expected == "active":
+                    assert brief is not None
+                    self.assertEqual(len(brief["alternatives"]), 2)
+                    self.assertEqual(len(brief["alternatives"]), 2)
+                    self.assertNotIn("summary", brief)
+                else:
+                    self.assertIsNone(brief)
             thought._refresh_agenda()
             self.assertEqual(topics.list(), [current])
             self.assertEqual(topics.verify_integrity(), 1)

@@ -138,8 +138,10 @@ Ubuntu:
 ## From private questions to research candidates
 
 Discovery is local. It considers the latest reflective or reframing episode of each open
-parent agenda (at most eight seeds from 32 recent episodes). An episode that already created
-a goal or came from a follow-up cannot seed another follow-up. The question must share at
+parent agenda (at most 32 seeds from up to 64 current open parents), plus still-current parked
+origins. It also checks a separately bounded set of current accepted-topic reviews, so a burst
+of unrelated recent episodes cannot bury those roots. An episode that already created a goal
+or came from a follow-up cannot seed another follow-up. The question must share at
 least two terms with **both** of two analyzed observations from different hosts and with
 different content hashes. The window contains up to 64 eligible observations. Matching uses
 short title and local text prefixes; archived bodies are not opened for scoring. Host diversity
@@ -147,8 +149,10 @@ is not publisher independence, and lexical overlap is not an assessment of truth
 
 The highest overlap pair gives one private agenda item per refresh, with at most three open
 or cooling follow-ups. Its revision records the parent thought, two event IDs and content
-hashes, not a copy of the pages. A resolved question can return at most twice while its seed
-is eligible, and only with two newly fetched, previously unused matches. Abandoned questions
+hashes, not a copy of the pages. An unresolved agenda remains limited to three comparisons. After the third, a deferred
+question can receive a fresh agenda identity after a 30-day quiet period, but only when two
+newly fetched matches with previously unused hashes are available. Prior source hashes remain
+excluded across the bounded topic history. Abandoned questions
 stay closed. Withdrawal stops new calls without discarding unsettled responses.
 
 The ordinary thought worker may decline, ask for a falsifying observation or propose a candidate.
@@ -282,3 +286,56 @@ sources, private DNS, injection, empty/unchanged content, restart recovery, proj
 runtime exports. It does not register external accounts or claim that live search availability,
 production deployment, or long-running internet exploration has been verified. Search providers
 and ordinary websites can still be unavailable or reject automated requests.
+
+
+## Cross-stage Noyra research integration (2026-12-17)
+
+The four early stages are connected by bounded, subject-scoped, read-only
+projections; none of these summaries independently activates a goal, grants a
+capability, creates a belief, or claims that a model result is true.
+
+* Goal diagnostics count a bounded sample of current self-originated candidate
+  revisions by source shape: validated world appraisal/affect chain, intrinsic
+  thought event, ordinary direct events, and unresolved/invalid history. This is
+  provenance classification, not proof of intrinsic motivation. Only the existing
+  causal governance still decides eligibility.
+* The operator wait diagnostic exposes a last-100-logical-call output window by
+  cognition family. It distinguishes physical attempts, prepared/succeeded/failed/
+  unknown states, invalid structured output, verified downstream effect, commit-only,
+  rejection and unverified outcomes. Token-per-effect is withheld whenever usage is
+  estimated/legacy/unknown, an attempt is unsettled, a call outcome is unknown, or
+  an effect cannot be proved. Effect means a family-specific retained business
+  receipt (for example analyzed observation with claim, accepted run with verified
+  reading receipt, committed thought state/goal, sleep receipt, or completed local
+  expression action); it is not external truth, publication delivery, or cognitive
+  quality. This bounded retrospective baseline does not provide complete counters
+  for unlogged preparation/selection stages and must not be treated as a live
+  provider-quality benchmark.
+* With at least eight analyzed observations and no dominant host, one optional
+  serendipity lens is offered every eighth non-project research run. Wait-only runs
+  do not advance the cadence. It asks for a useful unexpected connection without
+  selecting a field or requiring a search; the ordinary goal, source, budget and
+  reading gates remain authoritative. Concentrated reading retains the existing
+  counterexample/primary/adjacent rotation. The scheduling identity preserves the
+  lens across prepared-call restart recovery.
+* A private topic dossier joins only verified topic/agenda/review/goal links. It
+  reports bounded origin reflections (explicitly marked as model-reflected context,
+  not evidence), current single-claim evidence, competing hypotheses and falsifiers,
+  real plan/read receipts and observation status, known gaps, existing resource
+  ceilings, pause/cooldown rules, and the deliberately modest milestone of a
+  replayable current-evidence comparison. It never presents a reading as a research
+  conclusion. No page body, prompt, provider response or cross-subject data is
+  exported by this projection.
+* A genuinely new follow-on question is eligible only from a current, replayable
+  accepted topic review and two newer eligible readings. One directed lineage edge
+  records parentage; follow-on agendas cannot recursively generate follow-ons.
+  Existing three-comparison limits remain per agenda. After the third comparison,
+  a new agenda identity can be considered only after 30 quiet days and two newer,
+  distinct-host/content readings; prior hashes remain excluded. Abandoned agendas
+  are not revived. A timer alone never schedules research.
+
+These changes are code and synthetic-regression evidence only. Real first-instance
+history, sustained cross-domain exploration, useful discovery frequency, production
+model success rates, and research correctness still require separate, read-only
+production observation and adequate real samples. No deployed instance is upgraded
+by this work.

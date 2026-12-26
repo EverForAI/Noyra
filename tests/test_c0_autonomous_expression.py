@@ -105,6 +105,12 @@ class AutonomousExpressionTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["provenance"], "subject")
         ActionLedger(self.db).verify_integrity(self.subject)
+        from noyra.cognition.output_window import output_window
+
+        with self.db.read_transaction() as db:
+            sample = output_window(db, self.subject)
+            self.assertEqual(sample["expression"]["effect"], 1)
+            self.assertEqual(sample["review"]["unverified"], 1)
 
     async def test_wait_is_durable_and_does_not_create_a_side_effect(self) -> None:
         self.provider.operation = "wait"

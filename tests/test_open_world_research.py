@@ -486,6 +486,7 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
                     summary["world_trigger_candidates"],
                     {"resolved_count": 1, "events": 1, "first_revision": 1},
                 )
+                self.assertEqual(summary["candidate_sources"]["world_appraisal_affect"], 1)
                 self.assertNotIn(fresh.goal_id, json.dumps(summary))
             for i in range(66):
                 EventStore(self.db).append(self.subject, "interest", "self", {"index": i})
@@ -1435,11 +1436,19 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(searches, list(range(31)))
         self.assertEqual(len(reads), 54)
         self.assertTrue(modes[8][0])
+        self.assertIn(("serendipity", True), modes[10:])
         self.assertEqual(modes[-1], ("", True))
         self.assertEqual(worker.verify_integrity(), 31)
         self.assertEqual(GoalStore(db).get(self.goal.goal_id).progress, 0)
         with db.read_transaction() as conn:
             conn.execute("PRAGMA query_only=ON")
+            from noyra.cognition.topic_evidence import recent_plans
+
+            plans = recent_plans(conn, self.subject, self.goal.goal_id)
+            self.assertEqual(len(plans), 8)
+            self.assertTrue(all(p["readings_verified"] for p in plans))
+            self.assertEqual(sum(len(p["observations"]) for p in plans), 16)
+            self.assertEqual(recent_plans(conn, "other", self.goal.goal_id), [])
             stats = exposure(conn, self.subject)
             self.assertEqual(stats["hosts"], 7)
             self.assertLess(stats["largest_host"] * 2, stats["observations"])

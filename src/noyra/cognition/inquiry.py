@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from noyra.core.errors import IntegrityError
 from noyra.core.types import canonical_json, content_hash
 
-from . import research_topics
+from . import research_topics, topic_policy
 from .discovery import host_key
 from .types import IntrinsicThoughtProposal
 
@@ -152,7 +152,32 @@ def materials(db: Any, subject: str, agenda: str) -> dict[str, dict[str, Any]]:
 
 
 def comparison(db: Any, subject: str, agenda: str) -> dict[str, Any] | None:
-    return _comparison(materials(db, subject, agenda), history(db, subject, agenda))
+    return _compare_cycle(db, subject, agenda, materials(db, subject, agenda))
+
+
+def _compare_cycle(
+    db: Any, subject: str, agenda: str, sources: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    result = _comparison(sources, history(db, subject, agenda))
+    if result is not None and topic_policy.available(db):
+        # Start new hypotheses, not a clean provenance slate.
+        past = db.execute(
+            """SELECT old.target_id FROM research_topic_links l
+            JOIN research_topic_links old ON old.topic_id=l.topic_id AND old.subject_id=l.subject_id
+            AND old.link_type='agenda' AND old.rowid<l.rowid
+            WHERE l.subject_id=? AND l.link_type='agenda' AND l.target_id=?
+            ORDER BY old.rowid DESC LIMIT 3""",
+            (subject, agenda),
+        ).fetchall()
+        if past:
+            current = {key for item in sources.values() for key in item["origins"]}
+            if any(
+                current.intersection(review["origins"])
+                for (old,) in past
+                for review in history(db, subject, old)
+            ):
+                result["repeated_origin_signal"] = True
+    return result
 
 
 def _previous(prior: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -194,7 +219,7 @@ def adjudicate(
     supplied: dict[str, Any],
 ) -> str:
     sources = materials(db, subject, agenda)
-    current = _comparison(sources, history(db, subject, agenda))
+    current = _compare_cycle(db, subject, agenda, sources)
     if not current or current != supplied:
         raise ReviewConflict
     refs = {v["event_id"]: v["revision_id"] for v in current["claims"]}

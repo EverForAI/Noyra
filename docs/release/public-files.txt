@@ -558,6 +558,7 @@ src/noyra/cognition/memory_integration.py
 src/noyra/cognition/memory_rounds.py
 src/noyra/cognition/metacognition.py
 src/noyra/cognition/motivation.py
+src/noyra/cognition/output_window.py
 src/noyra/cognition/project_control.py
 src/noyra/cognition/projects.py
 src/noyra/cognition/recovery.py
@@ -575,6 +576,7 @@ src/noyra/cognition/supervisor.py
 src/noyra/cognition/thought.py
 src/noyra/cognition/thought_context.py
 src/noyra/cognition/thought_rounds.py
+src/noyra/cognition/topic_evidence.py
 src/noyra/cognition/topic_policy.py
 src/noyra/cognition/topic_system.py
 src/noyra/cognition/types.py

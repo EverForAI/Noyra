@@ -14,7 +14,8 @@ from typing import Any
 from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash, new_id, utc_now
 
-from . import inquiry, research_topics, topic_policy
+from . import inquiry, research_topics, topic_evidence, topic_policy
+from .settings import CognitionSettings
 
 RESEARCHABLE = frozenset({"gathering", "candidate", "deferred"})
 
@@ -105,6 +106,25 @@ class ResearchTopicStore:
             raise ValueError("invalid topic relationship")
         a = self._get(db, source)
         b = self._get(db, target)
+        if kind not in {"split", "merge", "related"} or (kind == "split" and not reason.strip()):
+            raise IntegrityError("unsupported topic relationship")
+        if kind == "related" and reason == "review follow-up":
+            linked = db.execute(
+                "SELECT 1 FROM research_topic_links WHERE subject_id=? AND topic_id=? "
+                "AND link_type='agenda' LIMIT 1",
+                (self.subject_id, target),
+            ).fetchone()
+            if (
+                a["status"] != "candidate"
+                or b["status"] not in RESEARCHABLE
+                or linked
+                or db.execute(
+                    "SELECT 1 FROM research_topic_edges WHERE subject_id=? AND kind='related' "
+                    "AND reason='review follow-up' AND (source_id=? OR target_id=?)",
+                    (self.subject_id, source, target),
+                ).fetchone()
+            ):
+                raise IntegrityError("follow-up must be one unbound child of an accepted review")
         if kind == "merge" and (
             a["status"] != "gathering"
             or b["status"] not in RESEARCHABLE
@@ -216,6 +236,10 @@ class ResearchTopicStore:
             )
         item = self._register(db, candidate.get("original_question", candidate["topic"]))
         self._link(db, item.topic_id, "thought", candidate["origin_thought"], "question_origin")
+        if candidate.get("follow_on_topic"):
+            self._edge(
+                db, candidate["follow_on_topic"], item.topic_id, "related", "review follow-up"
+            )
         if item.status not in RESEARCHABLE:
             raise IntegrityError("topic cannot be reopened")
         # A child may have waited weeks for its first pair. Start its idle clock
@@ -275,7 +299,10 @@ class ResearchTopicStore:
             "JOIN research_topic_links l ON l.topic_id=t.topic_id AND l.subject_id=t.subject_id "
             "JOIN thought_agenda_items a ON a.agenda_id=l.target_id AND a.subject_id=t.subject_id "
             "WHERE t.subject_id=? AND t.status='candidate' AND l.link_type='agenda' "
-            "AND a.status='resolved' ORDER BY t.updated_at,t.topic_id LIMIT 16",
+            "AND a.status='resolved' AND NOT EXISTS (SELECT 1 FROM research_topic_links n "
+            "JOIN thought_agenda_items b ON b.agenda_id=n.target_id AND b.subject_id=n.subject_id "
+            "WHERE n.topic_id=t.topic_id AND n.subject_id=t.subject_id AND n.link_type='agenda' "
+            "AND b.rowid>a.rowid) ORDER BY t.updated_at,t.topic_id LIMIT 16",
             (self.subject_id,),
         ).fetchall()
         for topic_id, stamp in rows:
@@ -362,21 +389,15 @@ class ResearchTopicStore:
         with self.database.read_transaction() as connection:
             if not self._ready(self._get(connection, topic_id)):
                 return False
-            agenda = connection.execute(
-                "SELECT target_id FROM research_topic_links "
-                "WHERE subject_id=? AND topic_id=? AND link_type='agenda'",
-                (self.subject_id, topic_id),
-            ).fetchone()
-            if not agenda:
-                return False
-            material = inquiry.materials(connection, self.subject_id, agenda[0])
-            history = inquiry.history(connection, self.subject_id, agenda[0])
+            agenda = topic_evidence.latest_agenda(connection, self.subject_id, topic_id)
             return bool(
-                history
-                and len(material) == 2
-                and history[-1]["revisions"]
-                == {event: item["revision_id"] for event, item in material.items()}
+                agenda and topic_evidence.current_review(connection, self.subject_id, agenda[0])
             )
+
+    def dossier(self, topic_id: str, settings: CognitionSettings) -> dict[str, Any]:
+        """Private evidence snapshot; limits are shared ceilings, not estimates."""
+        with self.database.read_transaction() as db:
+            return topic_evidence.dossier(db, self.subject_id, self._get(db, topic_id), settings)
 
     @staticmethod
     def _ready(row: Any) -> bool:

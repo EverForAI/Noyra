@@ -54,6 +54,17 @@ def discovery_policy(connection: Any, subject: str) -> tuple[str, bool]:
     if stats["observations"] < 8:
         return "", False
     if 4 * stats["largest_host"] < 3 * stats["observations"]:
+        # Every eighth independent search is an opportunity, never a quota.
+        # A wait does not earn another turn or repeat the optional prompt.
+        searches, last_search, last_run = connection.execute(
+            "SELECT count(CASE WHEN status!='waited' THEN 1 END), "
+            "max(CASE WHEN status!='waited' THEN rowid END),max(rowid) "
+            "FROM research_search_runs WHERE subject_id=? AND project_id IS NULL "
+            "AND phase_id IS NULL",
+            (subject,),
+        ).fetchone()
+        if searches % 8 == 7 and last_search == last_run:
+            return "serendipity", True
         return "", True
     turns = connection.execute(
         "SELECT count(*) FROM research_search_runs WHERE subject_id=? AND project_id IS NULL",
