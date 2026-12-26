@@ -56,6 +56,10 @@ REJECTION_CODES = {
     "interest cites unavailable outcome": "interest_outcome_unavailable",
     "interest cites unavailable prediction": "interest_prediction_unavailable",
     "duplicate interest trajectory": "interest_trajectory_duplicate",
+    "interest trajectory does not link the latest same-topic review": (
+        "interest_review_link_invalid"
+    ),
+    "interest assessment has no cited evidence": "interest_assessment_evidence_missing",
 }
 
 
@@ -164,7 +168,7 @@ def replay_motivation_validation(receipt: dict[str, Any], proposal: dict[str, An
     from .types import MotivationDevelopmentProposal
 
     validator_version = receipt.get("validator_version")
-    if validator_version not in {"motivation/v1", "motivation/v2"}:
+    if validator_version not in {"motivation/v1", "motivation/v2", "motivation/v3"}:
         return "validator_version_unavailable"
     snapshot = receipt["validation_context"]
     policy = snapshot["policy"]
@@ -194,6 +198,11 @@ def replay_motivation_validation(receipt: dict[str, Any], proposal: dict[str, An
         frozenset(snapshot.get("topic_ids", [])),
         frozenset(snapshot.get("outcome_ids", [])),
         frozenset(snapshot.get("prediction_ids", [])),
+        tuple(
+            (str(item[0]), str(item[1]))
+            for item in snapshot.get("prior_interest_reviews", [])
+            if isinstance(item, list) and len(item) == 2
+        ),
         {key: ValueProfileRecord(**value) for key, value in snapshot["values"].items()},
         {key: MissionCandidateRecord(**value) for key, value in snapshot["missions"].items()},
         snapshot["completed_sleep_count"],
@@ -202,6 +211,7 @@ def replay_motivation_validation(receipt: dict[str, Any], proposal: dict[str, An
         memory_provenance=snapshot.get("memory_provenance", {}),
         belief_provenance=snapshot.get("belief_provenance", {}),
         event_provenance=snapshot.get("event_provenance", {}),
+        enforce_interest_lineage=validator_version == "motivation/v3",
     )
     try:
         validator._validate(
@@ -232,7 +242,7 @@ def diagnose_motivation_review(
             (subject_id, review["model_call_id"]),
         ).fetchone()
         event = None
-        for validator_version in ("motivation/v2", "motivation/v1"):
+        for validator_version in ("motivation/v3", "motivation/v2", "motivation/v1"):
             event = connection.execute(
                 "SELECT * FROM events WHERE subject_id=? AND event_id=?",
                 (

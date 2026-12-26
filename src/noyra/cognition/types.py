@@ -328,7 +328,7 @@ class MissionDevelopmentProposal(BaseModel):
 
 
 class InterestTrajectoryProposal(BaseModel):
-    """A revisable model interpretation, not a deterministic interest score."""
+    """An immutable, evidence-linked interpretation in the interest review history."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -337,6 +337,11 @@ class InterestTrajectoryProposal(BaseModel):
     interpretation: str = Field(min_length=1, max_length=2_000)
     what_would_change: str = Field(min_length=1, max_length=1_000)
     confidence: float = Field(ge=0, le=1)
+    review_of_review_id: str | None = Field(default=None, min_length=1, max_length=256)
+    evidence_assessment: Literal["supported", "weakened", "refuted", "insufficient_evidence"] = (
+        "insufficient_evidence"
+    )
+    assessment_reason: str = Field(default="", max_length=1_000)
     source_event_ids: tuple[str, ...] = Field(default=(), max_length=12)
     outcome_evaluation_ids: tuple[str, ...] = Field(default=(), max_length=12)
     prediction_ids: tuple[str, ...] = Field(default=(), max_length=12)
@@ -347,6 +352,19 @@ class InterestTrajectoryProposal(BaseModel):
         if not value.strip():
             raise ValueError("interest trajectory text cannot be blank")
         return value
+
+    @field_validator("assessment_reason")
+    @classmethod
+    def validate_assessment_reason(cls, value: str) -> str:
+        if value and not value.strip():
+            raise ValueError("interest assessment reason cannot be blank")
+        return value
+
+    @model_validator(mode="after")
+    def validate_assessment_explanation(self) -> InterestTrajectoryProposal:
+        if self.evidence_assessment != "insufficient_evidence" and not self.assessment_reason:
+            raise ValueError("evidence assessment requires an explanation")
+        return self
 
     @model_validator(mode="after")
     def validate_unique_evidence(self) -> InterestTrajectoryProposal:

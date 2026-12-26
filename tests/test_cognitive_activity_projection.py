@@ -160,6 +160,10 @@ def test_cognitive_activity_summary_is_evidence_backed_and_subject_scoped(tmp_pa
         assert summary["research_activity"]["accepted_source_count"] == 2
         assert summary["research_activity"]["analyzed_observations"] == 0
         assert summary["recent_interest_changes"][0]["disposition"] == "sustain"
+        assert summary["recent_interest_changes"][0]["evidence_assessment"] == (
+            "insufficient_evidence"
+        )
+        assert summary["recent_interest_changes"][0]["review_of_review_id"] is None
         assert summary["interest_behavior_feedback"][0]["behavior_state"] == (
             "insufficient_linked_goal_evidence"
         )

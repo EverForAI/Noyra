@@ -48,7 +48,7 @@ from .types import (
     ValueDevelopmentProposal,
 )
 
-_CONTEXT_VERSION = "motivation-context/v5"
+_CONTEXT_VERSION = "motivation-context/v7"
 
 
 def _source_description(provenance: SourceProvenance) -> dict[str, Any]:
@@ -127,6 +127,7 @@ class _MotivationContext:
     topic_ids: frozenset[str]
     outcome_ids: frozenset[str]
     prediction_ids: frozenset[str]
+    prior_interest_reviews: tuple[tuple[str, str], ...]
     values: dict[str, ValueProfileRecord]
     missions: dict[str, MissionCandidateRecord]
     completed_sleep_count: int
@@ -135,6 +136,7 @@ class _MotivationContext:
     memory_provenance: dict[str, dict[str, Any]]
     belief_provenance: dict[str, dict[str, dict[str, Any]]]
     event_provenance: dict[str, dict[str, Any]]
+    enforce_interest_lineage: bool = True
 
 
 class MotivationDevelopment:
@@ -211,6 +213,9 @@ class MotivationDevelopment:
                     "topic_ids": sorted(context.topic_ids),
                     "outcome_ids": sorted(context.outcome_ids),
                     "prediction_ids": sorted(context.prediction_ids),
+                    "prior_interest_reviews": [
+                        list(item) for item in context.prior_interest_reviews
+                    ],
                     "memory_provenance": context.memory_provenance,
                     "belief_provenance": context.belief_provenance,
                     "event_provenance": context.event_provenance,
@@ -220,7 +225,7 @@ class MotivationDevelopment:
                     "completed_sleep_count": context.completed_sleep_count,
                 },
                 proposal=proposal.model_dump(mode="json"),
-                validator_version="motivation/v2",
+                validator_version="motivation/v3",
             )
             self._commit_review(
                 proposal,
@@ -579,13 +584,45 @@ class MotivationDevelopment:
                 "ORDER BY s.updated_at DESC LIMIT 24",
                 (self.subject_id,),
             ).fetchall()
-            history_rows = connection.execute(
-                "SELECT * FROM motivation_reviews "
+            recent_history_rows = connection.execute(
+                "SELECT r.*, r.rowid AS _history_rowid FROM motivation_reviews r "
                 "WHERE subject_id = ? AND status IN ('committed', 'no_change') "
-                "ORDER BY created_at DESC, review_id DESC LIMIT 8",
+                "ORDER BY rowid DESC LIMIT 8",
                 (self.subject_id,),
             ).fetchall()
-            interest_history = []
+            latest_topic_history_rows = connection.execute(
+                """WITH trajectory_rows AS (
+                       SELECT r.review_id, r.rowid AS review_rowid,
+                              json_extract(j.value, '$.topic_id') AS topic_id
+                       FROM motivation_reviews r,
+                            json_each(r.proposal_json, '$.interest_trajectories') j
+                       JOIN research_topics t
+                         ON t.subject_id=r.subject_id
+                        AND t.topic_id=json_extract(j.value, '$.topic_id')
+                        AND t.status!='withdrawn'
+                       WHERE r.subject_id=? AND r.status IN ('committed', 'no_change')
+                   ), latest AS (
+                       SELECT topic_id, MAX(review_rowid) AS review_rowid
+                       FROM trajectory_rows GROUP BY topic_id
+                   )
+                   SELECT DISTINCT r.*, r.rowid AS _history_rowid
+                   FROM motivation_reviews r
+                   JOIN trajectory_rows tr ON tr.review_id=r.review_id
+                   JOIN latest l ON l.topic_id=tr.topic_id
+                                AND l.review_rowid=tr.review_rowid
+                   ORDER BY r.rowid DESC""",
+                (self.subject_id,),
+            ).fetchall()
+            selected_history = {
+                str(row["review_id"]): row
+                for row in (*recent_history_rows, *latest_topic_history_rows)
+            }
+            history_rows = sorted(
+                selected_history.values(),
+                key=lambda row: int(row["_history_rowid"]),
+                reverse=True,
+            )
+            interest_history: list[dict[str, Any]] = []
             for history_row in history_rows:
                 self._review_from_row(history_row)
                 self.verify_review_call(connection, self.subject_id, history_row)
@@ -598,12 +635,13 @@ class MotivationDevelopment:
                     continue
                 trajectories = raw_proposal.get("interest_trajectories", [])
                 if trajectories:
-                    bounded_trajectories = []
+                    bounded_trajectories: list[dict[str, Any]] = []
                     for trajectory in trajectories[:6]:
                         if not isinstance(trajectory, dict):
                             raise IntegrityError("motivation interest trajectory is invalid")
                         bounded_trajectories.append(
                             {
+                                "review_id": str(history_row["review_id"]),
                                 "topic_id": trajectory["topic_id"],
                                 "disposition": trajectory["disposition"],
                                 "interpretation": str(trajectory["interpretation"])[:800],
@@ -614,13 +652,27 @@ class MotivationDevelopment:
                                     "outcome_evaluation_ids", []
                                 )[:4],
                                 "prediction_ids": trajectory.get("prediction_ids", [])[:4],
+                                "review_of_review_id": trajectory.get("review_of_review_id"),
+                                "evidence_assessment": trajectory.get(
+                                    "evidence_assessment", "insufficient_evidence"
+                                ),
+                                "assessment_reason": str(trajectory.get("assessment_reason", ""))[
+                                    :400
+                                ],
                             }
                         )
                     interest_history.append(
                         {
+                            "review_id": str(history_row["review_id"]),
                             "created_at": str(history_row["created_at"]),
                             "trajectories": bounded_trajectories,
                         }
+                    )
+            latest_interest_reviews: dict[str, str] = {}
+            for review in interest_history:
+                for trajectory in review["trajectories"]:
+                    latest_interest_reviews.setdefault(
+                        str(trajectory["topic_id"]), str(trajectory["review_id"])
                     )
             thought_rows = connection.execute(
                 "SELECT disposition, summary, changed_state, created_goal_id, created_at "
@@ -647,6 +699,10 @@ class MotivationDevelopment:
             "prediction_history": [dict(row) for row in prediction_rows],
             "observed_strategy_performance": [dict(row) for row in strategy_rows],
             "interest_trajectory_history": interest_history,
+            "latest_interest_reviews": [
+                {"topic_id": topic_id, "review_id": review_id}
+                for topic_id, review_id in sorted(latest_interest_reviews.items())
+            ],
             "resource_state": {
                 "motivation_model_calls_today": calls_today,
                 "motivation_model_calls_remaining_today": max(
@@ -713,6 +769,10 @@ class MotivationDevelopment:
             ),
             frozenset(str(row["evaluation_id"]) for row in payload["outcomes"]),
             frozenset(str(row["prediction_id"]) for row in payload["prediction_history"]),
+            tuple(
+                (str(item["review_id"]), str(item["topic_id"]))
+                for item in payload["latest_interest_reviews"]
+            ),
             values,
             missions,
             completed_sleep_count,
@@ -768,7 +828,12 @@ class MotivationDevelopment:
             "profiles are measured behavior, not preferences. Prediction errors inform "
             "uncertainty, "
             "not worth. Cite only supplied topic, event, outcome and "
-            "prediction IDs. Keep the subject's interests separate from operator requests. "
+            "prediction IDs. For a topic with a prior trajectory, link the newest prior entry by "
+            "review_of_review_id. Assess its interpretation as supported, weakened, refuted, or "
+            "insufficient_evidence and explain the evidence basis. A search, reading, continued "
+            "research, or lack of action alone never proves or disproves an internal motive; use "
+            "insufficient_evidence unless the cited evidence bears on the interpretation. "
+            "Keep the subject's interests separate from operator requests. "
             "Resource state is a constraint, not an instruction to prefer a topic. "
             "Use only supplied "
             "IDs and obey validation_policy in the context. No change is a "
@@ -792,12 +857,36 @@ class MotivationDevelopment:
         self, proposal: MotivationDevelopmentProposal, context: _MotivationContext
     ) -> None:
         seen_topics: set[str] = set()
+        latest_prior_review: dict[str, str] = {}
+        for review_id, topic_id in context.prior_interest_reviews:
+            latest_prior_review.setdefault(topic_id, review_id)
         for trajectory in proposal.interest_trajectories:
             if trajectory.topic_id not in context.topic_ids:
                 raise MotivationDevelopmentValidationError("interest cites unavailable topic")
             if trajectory.topic_id in seen_topics:
                 raise MotivationDevelopmentValidationError("duplicate interest trajectory")
             seen_topics.add(trajectory.topic_id)
+            expected_prior = latest_prior_review.get(trajectory.topic_id)
+            if (
+                context.enforce_interest_lineage
+                and trajectory.review_of_review_id != expected_prior
+            ):
+                raise MotivationDevelopmentValidationError(
+                    "interest trajectory does not link the latest same-topic review"
+                )
+            cited_evidence = bool(
+                trajectory.source_event_ids
+                or trajectory.outcome_evaluation_ids
+                or trajectory.prediction_ids
+            )
+            if (
+                context.enforce_interest_lineage
+                and trajectory.evidence_assessment != "insufficient_evidence"
+                and not cited_evidence
+            ):
+                raise MotivationDevelopmentValidationError(
+                    "interest assessment has no cited evidence"
+                )
             if not set(trajectory.source_event_ids).issubset(context.event_ids):
                 raise MotivationDevelopmentValidationError("interest cites unavailable event")
             if not set(trajectory.outcome_evaluation_ids).issubset(context.outcome_ids):

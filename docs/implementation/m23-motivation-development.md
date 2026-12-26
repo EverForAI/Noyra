@@ -142,3 +142,21 @@ evidence; no-action is explicitly not treated as disinterest. The comparison is 
 not claim that an interpretation caused an action, and does not cause topic state transitions. Cost
 per effective result is unavailable until persisted token/currency usage supports a valid
 calculation; this projection does not invent cost estimates.
+
+
+### Append-only interest interpretation reassessment
+
+Each committed or no-change motivation review remains an immutable historical record. A newer
+trajectory for the same subject-owned topic now links to the latest prior trajectory by its
+motivation review ID and records one of `supported`, `weakened`, `refuted`, or
+`insufficient_evidence`, together with a bounded explanation. The original interpretation is not
+overwritten; old records without an explicit assessment are displayed as `insufficient_evidence`
+and are not retroactively relabeled.
+
+The latest predecessor is retained per active topic even when it is older than the bounded recent
+review context. The validator requires a valid same-topic predecessor and subject-scoped evidence
+IDs for any non-insufficient assessment. The model is instructed that continued research, reading, or absence
+of action alone cannot prove or disprove an internal motive. The assessment is an evidence-bound
+model interpretation, not a deterministic motivation score or automatic topic-state transition.
+The v3 rejection receipt snapshots the predecessor links so its validation result can be
+reproduced offline; v1/v2 receipts retain their historical validation rules.

@@ -14,7 +14,7 @@ from noyra.core import EventStore, SubjectKernel
 from noyra.core.cognitive_waits import terminal_wait_reason
 from noyra.core.database import CURRENT_SCHEMA_VERSION
 from noyra.core.errors import IntegrityError
-from noyra.core.types import content_hash
+from noyra.core.types import canonical_json, content_hash, new_id
 from noyra.interaction import InteractionStore, PublicProjection
 from noyra.interaction.conversations import ConversationStore
 from noyra.mind import BeliefStore, GoalCandidate, GoalStore, MemoryStore, RelationshipStore
@@ -204,7 +204,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         if context is None:
             self.fail("motivation context unexpectedly unavailable")
         payload = json.loads(context.serialized)
-        self.assertEqual(payload["context_version"], "motivation-context/v5")
+        self.assertEqual(payload["context_version"], "motivation-context/v7")
         records = {item["memory_id"]: item for item in payload["memories"]}
         self.assertEqual(
             records[str(ids["memory_id"])]["source_provenance"]["status"],
@@ -552,7 +552,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(context)
         assert context is not None
         context_payload = json.loads(context.serialized)
-        self.assertEqual(context_payload["context_version"], "motivation-context/v5")
+        self.assertEqual(context_payload["context_version"], "motivation-context/v7")
         self.assertEqual(
             context_payload["unresolved_and_recent_research_topics"][0]["topic_id"],
             topic.topic_id,
@@ -569,15 +569,141 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(review)
         saved = json.loads(review["proposal_json"])
         self.assertEqual(saved["interest_trajectories"][0]["topic_id"], topic.topic_id)
+        first_review_id = development.latest_review().review_id  # type: ignore[union-attr]
+        empty_review = MotivationDevelopmentProposal.model_validate_json(
+            json.dumps(
+                {
+                    "summary": "No new motivation interpretation in this fixture.",
+                    "values": [],
+                    "mission": {
+                        "disposition": "none",
+                        "horizon": "open",
+                        "commitment": 0.0,
+                        "confidence": 0.0,
+                    },
+                    "interest_trajectories": [],
+                }
+            )
+        )
+        with self.kernel.database.transaction() as connection:
+            for _index in range(10):
+                filler_call_id = new_id("model-call")
+                filler_response = {"content": canonical_json(empty_review.model_dump(mode="json"))}
+                connection.execute(
+                    "INSERT INTO model_calls(call_id,subject_id,provider,model,purpose,"
+                    "request_hash,idempotency_key,status,usage_estimated,response_json,"
+                    "response_hash,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        filler_call_id,
+                        self.subject_id,
+                        "test",
+                        "test",
+                        "motivation_development:history-fixture",
+                        content_hash(filler_call_id),
+                        filler_call_id,
+                        "succeeded",
+                        1,
+                        canonical_json(filler_response),
+                        content_hash(filler_response),
+                        self.clock_value,
+                    ),
+                )
+                development._commit_review_connection(
+                    connection,
+                    empty_review,
+                    filler_call_id,
+                    filler_call_id,
+                    context,
+                    status="no_change",
+                    changed_value_ids=(),
+                    changed_mission_ids=(),
+                    now=self.clock_value,
+                )
 
+        # A fresh coordinator must recover the immutable trajectory history from storage.
+        development = MotivationDevelopment(
+            self.kernel.database,
+            self.subject_id,
+            self.gateway([payload])[0],
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
         prior_context = development._context()
         self.assertIsNotNone(prior_context)
         assert prior_context is not None
         prior_payload = json.loads(prior_context.serialized)
-        self.assertEqual(
-            prior_payload["interest_trajectory_history"][0]["trajectories"][0]["disposition"],
-            "sustain",
+        prior_trajectory = prior_payload["interest_trajectory_history"][0]["trajectories"][0]
+        self.assertEqual(prior_trajectory["disposition"], "sustain")
+        self.assertEqual(prior_trajectory["review_id"], first_review_id)
+        self.assertIn(
+            {"topic_id": topic.topic_id, "review_id": first_review_id},
+            prior_payload["latest_interest_reviews"],
         )
+        revised = {
+            "summary": "A later evidence review",
+            "values": [],
+            "mission": {
+                "disposition": "none",
+                "horizon": "open",
+                "commitment": 0.0,
+                "confidence": 0.0,
+            },
+            "interest_trajectories": [
+                {
+                    **payload["interest_trajectories"][0],
+                    "review_of_review_id": first_review_id,
+                    "evidence_assessment": "weakened",
+                    "assessment_reason": (
+                        "The cited resolved prediction reduced confidence in this explanation."
+                    ),
+                }
+            ],
+        }
+        development._validate(
+            MotivationDevelopmentProposal.model_validate_json(json.dumps(revised)), prior_context
+        )
+        missing_link = {
+            **revised,
+            "interest_trajectories": [
+                {**revised["interest_trajectories"][0], "review_of_review_id": None}
+            ],
+        }
+        with self.assertRaisesRegex(MotivationDevelopmentValidationError, "latest same-topic"):
+            development._validate(
+                MotivationDevelopmentProposal.model_validate_json(json.dumps(missing_link)),
+                prior_context,
+            )
+        foreign_link = {
+            **revised,
+            "interest_trajectories": [
+                {
+                    **revised["interest_trajectories"][0],
+                    "review_of_review_id": "another-subject-review-id",
+                }
+            ],
+        }
+        with self.assertRaisesRegex(MotivationDevelopmentValidationError, "latest same-topic"):
+            development._validate(
+                MotivationDevelopmentProposal.model_validate_json(json.dumps(foreign_link)),
+                prior_context,
+            )
+        unsupported = {
+            **revised,
+            "interest_trajectories": [
+                {
+                    **revised["interest_trajectories"][0],
+                    "evidence_assessment": "refuted",
+                    "source_event_ids": [],
+                    "outcome_evaluation_ids": [],
+                    "prediction_ids": [],
+                }
+            ],
+        }
+        with self.assertRaisesRegex(MotivationDevelopmentValidationError, "no cited evidence"):
+            development._validate(
+                MotivationDevelopmentProposal.model_validate_json(json.dumps(unsupported)),
+                prior_context,
+            )
         event_ids = ids["event_ids"]
         assert isinstance(event_ids, tuple)
         GoalStore(self.kernel.database).activate(
@@ -622,6 +748,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         invalid_citation["interest_trajectories"] = [
             {
                 **base_trajectory,
+                "review_of_review_id": first_review_id,
                 "outcome_evaluation_ids": ["outcome-from-another-subject-or-missing"],
             }
         ]
@@ -636,10 +763,14 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         bad_response["interest_trajectories"] = [
             {
                 **base_trajectory,
+                "review_of_review_id": first_review_id,
                 "outcome_evaluation_ids": ["outcome-from-another-subject-or-missing"],
             }
         ]
         development.gateway = self.gateway([bad_response])[0]
+        development.settings = development.settings.model_copy(
+            update={"max_motivation_model_calls_per_day": 20}
+        )
         self.assertEqual(await development.run_due(), "motivation_development_rejected")
         rejected = development.latest_review()
         self.assertIsNotNone(rejected)
@@ -652,7 +783,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
             from noyra.cognition.decision_evidence import rejection_event_id
 
             expected_event_id = rejection_event_id(
-                self.subject_id, call_row["model_call_id"], "motivation/v2"
+                self.subject_id, call_row["model_call_id"], "motivation/v3"
             )
             receipt_event = connection.execute(
                 "SELECT event_id,payload_json FROM events WHERE event_id=?", (expected_event_id,)
@@ -661,7 +792,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         diagnosis = diagnose_motivation_review(
             self.kernel.database, self.subject_id, rejected.review_id
         )
-        self.assertEqual(diagnosis["validator_versions"], ["motivation/v2"])
+        self.assertEqual(diagnosis["validator_versions"], ["motivation/v3"])
         self.assertEqual(diagnosis["offline_validation"], "interest_outcome_unavailable")
         self.assertTrue(diagnosis["matches_recorded_reason"])
 

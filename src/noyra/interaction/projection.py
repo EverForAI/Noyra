@@ -1010,6 +1010,12 @@ class PublicProjection:
                             "confidence": trajectory.get("confidence"),
                             "review_status": str(review["status"]),
                             "reviewed_at": review_at,
+                            "review_id": str(review["review_id"]),
+                            "review_of_review_id": trajectory.get("review_of_review_id"),
+                            "evidence_assessment": trajectory.get(
+                                "evidence_assessment", "insufficient_evidence"
+                            ),
+                            "assessment_reason": str(trajectory.get("assessment_reason", "")),
                         }
                     )
                     goals = connection.execute(
