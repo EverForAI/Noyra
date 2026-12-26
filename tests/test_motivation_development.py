@@ -204,7 +204,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         if context is None:
             self.fail("motivation context unexpectedly unavailable")
         payload = json.loads(context.serialized)
-        self.assertEqual(payload["context_version"], "motivation-context/v4")
+        self.assertEqual(payload["context_version"], "motivation-context/v5")
         records = {item["memory_id"]: item for item in payload["memories"]}
         self.assertEqual(
             records[str(ids["memory_id"])]["source_provenance"]["status"],
@@ -453,6 +453,217 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
                 "source_goal_ids": [],
             },
         }
+
+    async def test_interest_trajectory_uses_topic_evidence_and_survives_review_history(
+        self: Self,
+    ) -> None:
+        from noyra.cognition import MotivationDevelopmentProposal
+        from noyra.cognition.motivation import MotivationDevelopmentValidationError
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        ids = self.establish_state()
+        topic = ResearchTopicStore(self.kernel.database, self.subject_id).ensure_from_question(
+            "Why does repeated evidence change confidence?"
+        )
+        event_ids = ids["event_ids"]
+        assert isinstance(event_ids, tuple)
+        evaluation_id = "eval_motivation_fixture"
+        prediction_id = "prediction_motivation_fixture"
+        with self.kernel.database.transaction() as connection:
+            connection.execute(
+                """INSERT INTO outcome_evaluations(
+                    evaluation_id,subject_id,goal_id,strategy_id,strategy_kind,source_type,
+                    source_id,source_status,outcome,evidence_event_id,observation_id,result_count,
+                    accepted_source_count,progress_before,progress_after,confidence_before,
+                    confidence_after,rationale_code,public_summary,state_hash,created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    evaluation_id,
+                    self.subject_id,
+                    ids["goal_id"],
+                    "fixture-strategy",
+                    "research",
+                    "research",
+                    "fixture-research-source",
+                    "complete",
+                    "progress",
+                    event_ids[0],
+                    None,
+                    1,
+                    1,
+                    0.1,
+                    0.2,
+                    0.5,
+                    0.6,
+                    "fixture_progress",
+                    "A fixture outcome for validation only.",
+                    content_hash(evaluation_id),
+                    self.clock_value,
+                ),
+            )
+            connection.execute(
+                """INSERT INTO predictions(
+                    prediction_id,subject_id,idempotency_key,statement,statement_hash,probability,
+                    target_at,resolution_criteria,status,outcome,brier_score,state_hash,created_at,
+                    resolved_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    prediction_id,
+                    self.subject_id,
+                    "motivation-fixture-prediction",
+                    "Fixture prediction",
+                    content_hash("Fixture prediction"),
+                    0.8,
+                    "2026-08-15T12:00:00.000+00:00",
+                    "Fixture resolution",
+                    "resolved",
+                    1,
+                    0.04,
+                    content_hash(prediction_id),
+                    self.clock_value,
+                    self.clock_value,
+                ),
+            )
+        payload = self.proposal(ids)
+        payload["interest_trajectories"] = [
+            {
+                "topic_id": topic.topic_id,
+                "disposition": "sustain",
+                "interpretation": (
+                    "The question remains salient because prior comparisons left an unresolved "
+                    "difference, not merely because a search returned it."
+                ),
+                "what_would_change": "A replicated explanation that resolves the discrepancy.",
+                "confidence": 0.55,
+                "source_event_ids": [event_ids[0]],
+                "outcome_evaluation_ids": [evaluation_id],
+                "prediction_ids": [prediction_id],
+            }
+        ]
+        gateway, _ = self.gateway([payload])
+        development = MotivationDevelopment(
+            self.kernel.database,
+            self.subject_id,
+            gateway,
+            self.settings(),
+            clock=lambda: self.clock_value,
+        )
+        context = development._context()
+        self.assertIsNotNone(context)
+        assert context is not None
+        context_payload = json.loads(context.serialized)
+        self.assertEqual(context_payload["context_version"], "motivation-context/v5")
+        self.assertEqual(
+            context_payload["unresolved_and_recent_research_topics"][0]["topic_id"],
+            topic.topic_id,
+        )
+        self.assertIn("resource_state", context_payload)
+        self.assertEqual(context_payload["outcomes"][0]["evaluation_id"], evaluation_id)
+        self.assertEqual(context_payload["prediction_history"][0]["prediction_id"], prediction_id)
+        self.assertEqual(await development.run_due(), "motivation_development_committed")
+        with self.kernel.database.connection() as connection:
+            review = connection.execute(
+                "SELECT proposal_json FROM motivation_reviews WHERE subject_id=?",
+                (self.subject_id,),
+            ).fetchone()
+        self.assertIsNotNone(review)
+        saved = json.loads(review["proposal_json"])
+        self.assertEqual(saved["interest_trajectories"][0]["topic_id"], topic.topic_id)
+
+        prior_context = development._context()
+        self.assertIsNotNone(prior_context)
+        assert prior_context is not None
+        prior_payload = json.loads(prior_context.serialized)
+        self.assertEqual(
+            prior_payload["interest_trajectory_history"][0]["trajectories"][0]["disposition"],
+            "sustain",
+        )
+        event_ids = ids["event_ids"]
+        assert isinstance(event_ids, tuple)
+        GoalStore(self.kernel.database).activate(
+            str(ids["goal_id"]),
+            rationale="test only: activate the fixture's autonomous goal",
+            causal_source_ids=(str(event_ids[0]),),
+        )
+        with self.kernel.database.transaction() as connection:
+            ResearchTopicStore(self.kernel.database, self.subject_id)._link(
+                connection,
+                topic.topic_id,
+                "goal",
+                str(ids["goal_id"]),
+                "candidate_goal",
+            )
+        from noyra.cognition.research import _motivation_trajectory
+
+        with self.kernel.database.read_transaction() as connection:
+            linked_reflection = _motivation_trajectory(
+                connection, self.subject_id, str(ids["goal_id"])
+            )
+        self.assertIsNotNone(linked_reflection)
+        assert linked_reflection is not None
+        self.assertEqual(linked_reflection["topic_id"], topic.topic_id)
+        self.assertEqual(linked_reflection["disposition"], "sustain")
+        trajectory_rows = payload.get("interest_trajectories")
+        assert isinstance(trajectory_rows, list) and trajectory_rows
+        base_trajectory = trajectory_rows[0]
+        assert isinstance(base_trajectory, dict)
+        invalid = payload.copy()
+        invalid["interest_trajectories"] = [
+            {
+                **base_trajectory,
+                "topic_id": "topic-from-another-subject-or-missing",
+            }
+        ]
+        with self.assertRaises(MotivationDevelopmentValidationError):
+            development._validate(
+                MotivationDevelopmentProposal.model_validate_json(json.dumps(invalid)), context
+            )
+        invalid_citation = payload.copy()
+        invalid_citation["interest_trajectories"] = [
+            {
+                **base_trajectory,
+                "outcome_evaluation_ids": ["outcome-from-another-subject-or-missing"],
+            }
+        ]
+        with self.assertRaises(MotivationDevelopmentValidationError):
+            development._validate(
+                MotivationDevelopmentProposal.model_validate_json(json.dumps(invalid_citation)),
+                context,
+            )
+        from noyra.cognition.decision_evidence import diagnose_motivation_review
+
+        bad_response = payload.copy()
+        bad_response["interest_trajectories"] = [
+            {
+                **base_trajectory,
+                "outcome_evaluation_ids": ["outcome-from-another-subject-or-missing"],
+            }
+        ]
+        development.gateway = self.gateway([bad_response])[0]
+        self.assertEqual(await development.run_due(), "motivation_development_rejected")
+        rejected = development.latest_review()
+        self.assertIsNotNone(rejected)
+        assert rejected is not None
+        with self.kernel.database.connection() as connection:
+            call_row = connection.execute(
+                "SELECT model_call_id FROM motivation_reviews WHERE review_id=?",
+                (rejected.review_id,),
+            ).fetchone()
+            from noyra.cognition.decision_evidence import rejection_event_id
+
+            expected_event_id = rejection_event_id(
+                self.subject_id, call_row["model_call_id"], "motivation/v2"
+            )
+            receipt_event = connection.execute(
+                "SELECT event_id,payload_json FROM events WHERE event_id=?", (expected_event_id,)
+            ).fetchone()
+        self.assertIsNotNone(receipt_event, expected_event_id)
+        diagnosis = diagnose_motivation_review(
+            self.kernel.database, self.subject_id, rejected.review_id
+        )
+        self.assertEqual(diagnosis["validator_versions"], ["motivation/v2"])
+        self.assertEqual(diagnosis["offline_validation"], "interest_outcome_unavailable")
+        self.assertTrue(diagnosis["matches_recorded_reason"])
 
     async def test_only_exact_failed_motivation_context_can_retire_after_commit(self: Self) -> None:
         ids = self.establish_state()

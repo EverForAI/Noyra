@@ -34,6 +34,42 @@ perform external actions. Developed values and mission candidates are later supp
 evidence to self-model and goal-governance cognition, where they influence but do not dictate
 decisions.
 
+## M6 - Measurable intrinsic-motivation feedback
+
+Motivation reviews also retain bounded, topic-specific interest interpretations. Each interpretation
+is a revisable model hypothesis with a disposition (`sustain`, `reconsider`, `release` or
+`uncertain`), a reason, a statement of what evidence could change it, and references only to
+subject-owned topics, events, measured action/research outcomes and predictions. This record is
+stored inside the existing immutable, content-hashed motivation review; no parallel mutable
+interest table is needed. New reviews receive recent trajectory history so persistence and changes
+can be explained over time instead of inferred from a one-time score. Rejection receipts use a
+versioned offline validator and snapshot the topic/outcome/prediction IDs available at decision
+time; diagnostics never validate an old rejection against current live state.
+
+The internal review context includes unresolved/recent research topics, current affect, prediction
+calibration, completed outcomes, observed strategy performance and the available motivation-call
+budget. These are distinct evidence types: prediction error informs uncertainty; strategy success
+informs method fit and capability estimates; neither automatically increases or erases a topic
+interest. Resource limits constrain what can be attempted, not what should matter. External topics
+or observations are not treated as proof of internal intent, and motivation review still cannot
+launch work or spend research/action resources.
+
+When a topic is bound to an active autonomous goal, research planning can receive the latest
+matching interest interpretation as explicitly fallible context. It is never an instruction. The
+interpretation is pinned into the planner context identity and rechecked before execution, so a
+stale reflection cannot silently authorize a search after the topic/interest context changes.
+A missing, withdrawn, unrelated or unbound topic supplies no such reflection. Existing measured
+strategy profiles remain the operational evidence for method performance; this stage does not
+replace them with model-declared preferences.
+
+### Limits and evidence
+
+This is an auditable motivation-feedback mechanism, not proof of consciousness or wholly
+self-originating desire. The trajectory describes what the model inferred from the supplied
+history; independent production review is still needed to determine whether those inferences are
+well calibrated. Empty reflection, uncertainty, release, no-change, model failure and lack of
+supporting evidence remain valid states. No deterministic interest score is introduced.
+
 ## Persistence and visibility
 
 Value, mission and review histories are content-hashed and integrity checked. Developer runtime
@@ -76,7 +112,7 @@ python scripts/diagnose-motivation-review.py /path/to/noyra.sqlite3 \
 It opens the existing database read-only and reports request-capture status, response availability,
 recorded reason/version and whether the captured validation inputs reproduce the reason. It does
 not contact a provider, modify a record, print private prompt bodies, or validate an old proposal
-against today's state. Offline reproduction is available for the recorded `motivation/v1` policy;
+against today's state. Offline reproduction is available for recorded `motivation/v1` and `motivation/v2` policies;
 a different implementation/policy is reported as unavailable. Historical reviews without the
 original validation snapshot report `historical_evidence_insufficient`, even if a response remains.
 No reason is invented and no old paid call is replayed. Private receipts follow the existing event

@@ -782,7 +782,9 @@ async def test_topic_and_optional_lens_pinned_across_restart(
 
     with patch("noyra.cognition.research.planner_brief", return_value=brief):
         enriched = worker._with_topic(base, case.goal.goal_id)
-        assert enriched.brief_hash == content_hash(brief)
+        assert enriched.brief_hash == content_hash(
+            {"topic_review": brief, "interest_reflection": None}
+        )
         assert "topic_review" in enriched.serialized
     with (
         patch("noyra.cognition.research.planner_brief", return_value=brief),

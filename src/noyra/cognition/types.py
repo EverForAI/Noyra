@@ -327,12 +327,42 @@ class MissionDevelopmentProposal(BaseModel):
         return self
 
 
+class InterestTrajectoryProposal(BaseModel):
+    """A revisable model interpretation, not a deterministic interest score."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    topic_id: str = Field(min_length=1, max_length=256)
+    disposition: Literal["sustain", "reconsider", "release", "uncertain"]
+    interpretation: str = Field(min_length=1, max_length=2_000)
+    what_would_change: str = Field(min_length=1, max_length=1_000)
+    confidence: float = Field(ge=0, le=1)
+    source_event_ids: tuple[str, ...] = Field(default=(), max_length=12)
+    outcome_evaluation_ids: tuple[str, ...] = Field(default=(), max_length=12)
+    prediction_ids: tuple[str, ...] = Field(default=(), max_length=12)
+
+    @field_validator("interpretation", "what_would_change")
+    @classmethod
+    def validate_interest_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("interest trajectory text cannot be blank")
+        return value
+
+    @model_validator(mode="after")
+    def validate_unique_evidence(self) -> InterestTrajectoryProposal:
+        for items in (self.source_event_ids, self.outcome_evaluation_ids, self.prediction_ids):
+            if len(items) != len(set(items)):
+                raise ValueError("interest trajectory evidence IDs must be unique")
+        return self
+
+
 class MotivationDevelopmentProposal(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     summary: str = Field(min_length=1, max_length=20_000)
     values: tuple[ValueDevelopmentProposal, ...] = Field(default=(), max_length=8)
     mission: MissionDevelopmentProposal
+    interest_trajectories: tuple[InterestTrajectoryProposal, ...] = Field(default=(), max_length=12)
 
     @field_validator("summary")
     @classmethod
