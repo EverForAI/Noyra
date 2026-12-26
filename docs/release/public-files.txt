@@ -575,6 +575,8 @@ src/noyra/cognition/supervisor.py
 src/noyra/cognition/thought.py
 src/noyra/cognition/thought_context.py
 src/noyra/cognition/thought_rounds.py
+src/noyra/cognition/topic_policy.py
+src/noyra/cognition/topic_system.py
 src/noyra/cognition/types.py
 src/noyra/cognition/work_usage.py
 src/noyra/cognitive_wait_maintenance.py
@@ -687,6 +689,7 @@ src/noyra/core/schema/migrations_v043_v052.py
 src/noyra/core/schema/migrations_v053_v054.py
 src/noyra/core/schema/migrations_v055_v069.py
 src/noyra/core/schema/migrations_v070_v107.py
+src/noyra/core/schema/migrations_v132.py
 src/noyra/core/schema/workflow_exports.py
 src/noyra/core/schema/workflow_increments.py
 src/noyra/core/schema/workflow_publication_guards.py
@@ -1296,6 +1299,7 @@ tests/test_release_workflow_contract.py
 tests/test_remote_acceptance.py
 tests/test_research.py
 tests/test_research_planning_recovery.py
+tests/test_research_topic_system.py
 tests/test_resilience.py
 tests/test_resource_groups_env.py
 tests/test_retention.py

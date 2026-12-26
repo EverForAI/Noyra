@@ -10,6 +10,7 @@ from typing import Any
 from noyra.core.errors import IntegrityError
 from noyra.core.types import canonical_json, content_hash
 
+from . import topic_policy
 from .discovery import host_key, topic_terms
 
 PREFIX = "inquiry-v1:"
@@ -110,6 +111,29 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
         ORDER BY t.created_at DESC,t.thought_id LIMIT 8""",
         (subject, PREFIX + "*"),
     ).fetchall()
+    if not topic_policy.available(db):
+        return None
+    # The original thought can fall outside the recent window while waiting
+    # for evidence. Revisit only still-current seeds; do not revive a parent
+    # that has been resolved, replaced or converted into a goal.
+    parked = db.execute(
+        """WITH parked AS (
+        SELECT topic_id FROM research_topics WHERE subject_id=?
+        AND status IN ('deferred','candidate','evolving')
+        ORDER BY updated_at DESC,topic_id LIMIT 32)
+        SELECT DISTINCT t.thought_id,t.next_question FROM parked p
+        JOIN research_topic_links l ON l.topic_id=p.topic_id AND l.subject_id=?
+        AND l.link_type='thought' AND l.relation='question_origin'
+        JOIN thought_episodes t ON t.thought_id=l.target_id AND t.subject_id=l.subject_id
+        JOIN thought_agenda_items a ON a.agenda_id=t.agenda_id AND a.subject_id=t.subject_id
+        WHERE t.disposition IN ('reflect','reframe') AND t.next_question IS NOT NULL
+        AND a.status='open' AND a.source_id NOT GLOB ? AND t.created_goal_id IS NULL
+        AND t.thought_id=(SELECT x.thought_id FROM thought_episodes x WHERE x.agenda_id=t.agenda_id
+            ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)
+        ORDER BY t.created_at DESC,t.thought_id LIMIT 8""",
+        (subject, subject, PREFIX + "*"),
+    ).fetchall()
+    seeds = list(dict.fromkeys((r[0], r[1]) for r in [*seeds, *parked]))
     if not seeds:
         return None
     rows = db.execute(
@@ -131,7 +155,33 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
             )
     best = None
     highest = -1.0
-    for thought_id, question in seeds:
+    from .topic_system import RESEARCHABLE, lookup
+
+    nearby = topic_policy.neighbors(db, subject)
+    expanded: list[tuple[str, str, str | None]] = []
+    for thought_id, seed in seeds:
+        children = topic_policy.parts(seed)
+        if children and len({topic_policy.frame(identity(q)) for q in children}) == len(children):
+            parent = lookup(db, subject, seed)
+            if parent is not None and parent["status"] != "evolving":
+                continue
+            expanded.extend((thought_id, child, seed) for child in children)
+        else:
+            expanded.append((thought_id, seed, None))
+    for thought_id, original, compound in expanded:
+        question = original
+        topic = lookup(db, subject, question)
+        if topic is None:
+            key = topic_policy.frame(identity(question))
+            alias = next(
+                (r for r in nearby if topic_policy.frame(r["normalized_question"]) == key), None
+            )
+            if alias is not None:
+                topic = lookup(db, subject, alias["question"])
+        if topic is not None:
+            if topic["status"] not in RESEARCHABLE or topic_policy.cooling(topic, instant):
+                continue
+            question = topic["question"]
         terms = topic_terms(question)
         if len(terms) < 2:
             continue
@@ -163,6 +213,10 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
                 if first[1] == second[1] or first_host == second_host or len(n & m) < 2:
                     continue
                 score = (len(n) + len(m)) / (2 * len(terms)) - (0.1 if existing else 0.0)
+                if topic is not None:
+                    score += 0.1 * (
+                        topic["novelty"] + topic["information_gain"] - topic["resource_cost"]
+                    )
                 if score <= highest:
                     continue
                 highest = score
@@ -170,8 +224,11 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
                     source_type="question",
                     source_id=sid,
                     topic=question,
+                    compound=compound,
+                    original_question=original,
+                    origin_thought=thought_id,
                     urgency=0.56,
-                    novelty=round(0.55 + 0.35 * score, 4),
+                    novelty=round(min(1.0, 0.55 + 0.35 * score), 4),
                     emotional_weight=0.25,
                     inquiry_receipt=PREFIX
                     + canonical_json(

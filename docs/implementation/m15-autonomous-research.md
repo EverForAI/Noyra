@@ -214,6 +214,66 @@ multiple domains, a failed read and later syndication. It uses synthetic pages, 
 model replies and explicit observation marking. Separate tests exercise real governance,
 question formation and comparison recovery. None simulates a month of live provider uptime.
 
+## Fourth stage: autonomous research topics
+
+A private question is not a goal. The topic store records the origin thought, agenda,
+reviewed observations, exact claim revisions, hypothesis slots within a thought, and any
+candidate goal. It does not publish text, request more model calls, authorize tools, or
+write a belief. The existing thought transaction commits the review, links, episode and
+candidate together. The normal motive, capability, duplicate-goal and budget checks remain
+in force. Goal governance, not the topic score, decides activation.
+
+### Identity and scope
+
+* Look up the normalized ordered question within the subject first. For up to 128 recent
+  neighbors, a small set of English and Chinese question frames can also match. For example,
+  `Why do tidal gauges drift?` and `What is the reason that tidal gauges drift?` can share
+  a topic. A new alias is retired with a directed merge edge. Existing reviews, ownership
+  and approvals are never pooled. Negations, measurements and word order remain significant.
+* Otherwise term overlap can create up to three related edges (Jaccard at least 0.5 with
+  two common terms), never a merge. This is a conservative language heuristic, not general
+  semantic inference. A missed paraphrase is preferable to merging opposing claims.
+* Two or three explicit, distinct questions can form an `evolving` parent and separate
+  children. Lists and conjunctions are not split. Each child needs its own matching pair
+  before it gets an agenda. Its idle clock starts at admission. One refresh admits at most
+  one inquiry, and there are at most three open or cooling inquiry agendas.
+
+### Review and scheduling
+
+The initial similarity score discounts nearby topics. On comparison the review uses actual
+claim origins, not a model-supplied count. Shared origins count as one source; repeated
+origins and shared origins prevent fresh credit. Only support and counter classifications
+are informative. Conflict means both support and counter for the same hypothesis. Gain
+weights the informative fraction by 70% and the fraction of changed hypothesis states by
+30%. Relative effort includes metered input and output tokens (reservations if missing)
+and a retry penalty. It is not a currency estimate or a replacement for the budget ledger.
+
+A candidate needs maturity at least 0.58, two independent observations, two or three
+competing hypotheses, testability at least 0.35 and gain at least as large as effort.
+Withdrawing all hypotheses defers a topic. Only a fresh qualifying comparison can create
+a goal proposal. The topic becomes `proposed`; later agenda refreshes mirror activation,
+pause/reconsideration, achievement and abandonment as `active`, `paused`, `completed` and
+`withdrawn`. A terminal topic cannot be silently reactivated.
+
+Idle open inquiries and resolved candidates without a fresh pair are deferred after seven
+days. Do not retire an unsettled model round. Once deferred, wait at least 48 hours and
+require two newer, analyzed, eligible readings with distinct hosts and unused content hashes.
+A timer alone never causes a new call. A new evidence epoch clears old eligibility before
+review; each agenda has at most three epochs. Discovery checks a bounded window of recent
+thoughts, previously linked still-current origins, and the latest 64 eligible observations.
+Superseded or closed parent agendas cannot re-seed an inquiry. A withdrawn source cannot
+qualify through a stale cached review.
+
+### Storage and verification
+
+Schema 132 adds topic rows, append-only revisions and links. Schema 133 adds append-only
+subject-scoped lineage. The developer runtime export is **private** and includes these
+records. Do not publish it. Topic questions do not enter aggregate public metrics. Take an
+encrypted pre-upgrade backup and restore the matching image for rollback. The tests cover
+migration interruption, cross-subject exports, duplicate frames, separate subquestions,
+rollback, a synthetic sixty-day evidence schedule and three rounds of contested hypotheses.
+These simulations do not measure real-world research quality or live provider availability.
+
 ## Verification boundary
 
 The B1 regression suite uses a fixed synthetic web world to exercise no-API search, cross-domain

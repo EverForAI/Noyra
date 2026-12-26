@@ -29,7 +29,7 @@ from noyra.model.errors import (
 )
 from noyra.sleep import FatigueTracker
 
-from . import inquiry, research_topics
+from . import inquiry, research_topics, topic_system
 from ._integrity import (
     durable_bool,
     durable_boundary,
@@ -406,7 +406,13 @@ class IntrinsicThought:
             return AgendaExecutionCheck(agenda_id, "eligible", agenda)
         if agenda.source_id.startswith(research_topics.PREFIX):
             with self.database.read_transaction() as connection:
-                if len(research_topics.anchors(connection, self.subject_id, agenda_id)) != 2:
+                topics = topic_system.ResearchTopicStore(
+                    self.database, self.subject_id, clock=self.clock
+                )
+                if (
+                    topics.stale(connection, agenda_id)
+                    or len(research_topics.anchors(connection, self.subject_id, agenda_id)) != 2
+                ):
                     return AgendaExecutionCheck(agenda_id, "source_terminal", agenda)
         if allow_new_calls is None:
             allow_new_calls = self._calls_today() < self.settings.max_thought_model_calls_per_day
@@ -571,6 +577,10 @@ class IntrinsicThought:
             # snapshot. No provider/model/advisory calls occur in discovery.
             self._retire_terminal_goal_agendas(connection, now)
             self._retire_stale_inquiries(connection, now)
+            topics = topic_system.ResearchTopicStore(
+                self.database, self.subject_id, clock=lambda: now
+            )
+            topics.sync_goals(connection)
             candidates = self._agenda_candidates(connection=connection)
             unique: dict[tuple[str, str], dict[str, Any]] = {}
             for candidate in candidates:
@@ -596,6 +606,17 @@ class IntrinsicThought:
                 )
             for candidate in candidates:
                 existing = existing_agendas.get((candidate["source_type"], candidate["source_id"]))
+                topic = None
+                if candidate.get("inquiry_receipt") and candidate["source_type"] == "question":
+                    topic = topics.discover(connection, candidate)
+                    if existing is not None:
+                        topics._link(
+                            connection,
+                            topic.topic_id,
+                            "agenda",
+                            existing["agenda_id"],
+                            "topic_agenda",
+                        )
                 if existing is None:
                     agenda_id = new_id("agenda")
                     state_hash = self._agenda_hash(
@@ -630,6 +651,10 @@ class IntrinsicThought:
                             now,
                         ),
                     )
+                    if topic is not None:
+                        topics._link(
+                            connection, topic.topic_id, "agenda", agenda_id, "topic_agenda"
+                        )
                     self._insert_agenda_revision(
                         connection,
                         agenda_id,
@@ -730,6 +755,8 @@ class IntrinsicThought:
                     created_at=now,
                 )
 
+            topics.park_inactive_candidates(connection)
+
     def _absence_source_id(self) -> str:
         return content_hash(
             {
@@ -745,14 +772,20 @@ class IntrinsicThought:
             "AND status IN ('open','cooling') AND source_type='question' AND source_id GLOB ?",
             (self.subject_id, research_topics.PREFIX + "*"),
         ).fetchall()
+        topics = topic_system.ResearchTopicStore(self.database, self.subject_id, clock=lambda: now)
         for agenda_id, source_id in rows:
-            if len(research_topics.anchors(connection, self.subject_id, agenda_id)) == 2:
+            if len(
+                research_topics.anchors(connection, self.subject_id, agenda_id)
+            ) == 2 and not topics.stale(connection, agenda_id):
                 continue
             # Never close over an unsettled model call or a prepared recovery.
             number, _ = self.rounds._current(connection, agenda_id)
             calls, blocked = self.rounds._calls(connection, agenda_id, number)
             if not calls and not blocked:
-                self._resolve_question(connection, source_id, now, "inquiry evidence withdrawn")
+                topics.park_agenda(connection, agenda_id)
+                self._resolve_question(
+                    connection, source_id, now, "inquiry stale or evidence withdrawn"
+                )
 
     def _resolve_question(self, connection: Any, source_id: str, now: str, reason: str) -> None:
         row = connection.execute(
@@ -1261,7 +1294,9 @@ class IntrinsicThought:
                 "are lexical matches, not confirmation or proof of independence. Compare rival "
                 "hypotheses, identify a falsifying observation, and weigh expected information "
                 "gain against effort. Prefer an existing goal. Propose a candidate only if "
-                "testable, citing a marked lead. Record the next unresolved question or stop."
+                "an inquiry_comparison is available and both independent claims are cited "
+                "in a testable comparison. Otherwise do not propose a goal. "
+                "Record the next unresolved question or stop."
             )
         if "inquiry_comparison" in payload:
             system += (
@@ -1397,6 +1432,17 @@ class IntrinsicThought:
             if agenda_row["status"] not in {"open", "cooling"}:
                 raise IntrinsicThoughtValidationError("thought agenda no longer executable")
             revision_reason = f"intrinsic thought disposition {proposal.disposition}"
+            topics = topic_system.ResearchTopicStore(
+                self.database, self.subject_id, clock=lambda: now
+            )
+            topic_id = None
+            qualified = False
+            if context.agenda.source_id.startswith(research_topics.PREFIX):
+                # Bind pre-migration agendas lazily, without inventing evidence.
+                topic_id = topics._register(connection, context.agenda.topic).topic_id
+                topics._link(
+                    connection, topic_id, "agenda", context.agenda.agenda_id, "topic_agenda"
+                )
             if isinstance(proposal, inquiry.InquiryProposal) and proposal.hypotheses:
                 try:
                     revision_reason = inquiry.adjudicate(
@@ -1407,6 +1453,14 @@ class IntrinsicThought:
                         proposal,
                         json.loads(context.serialized).get("inquiry_comparison", {}),
                     )
+                    if topic_id is not None:
+                        qualified = topics._review(
+                            connection,
+                            topic_id,
+                            call_id,
+                            proposal,
+                            json.loads(context.serialized)["inquiry_comparison"],
+                        )
                 except inquiry.ReviewConflict as exc:
                     raise IntrinsicThoughtValidationError(
                         "thought inquiry review mismatch"
@@ -1427,6 +1481,10 @@ class IntrinsicThought:
                         row["event_id"] for row in leads
                     ):
                         raise IntrinsicThoughtValidationError("thought inquiry lacks live evidence")
+                    if not qualified:
+                        raise IntrinsicThoughtValidationError(
+                            "thought inquiry lacks independent comparison"
+                        )
                     if research_topics.duplicate_goal(
                         connection,
                         self.subject_id,
@@ -1480,6 +1538,8 @@ class IntrinsicThought:
                     reason="intrinsic thought generated a candidate goal",
                 )
                 created_goal_id = goal.goal_id
+                if topic_id is not None:
+                    topics.bind_goal(connection, topic_id, goal.goal_id)
             old_status = str(agenda_row["status"])
             old_no_change = int(agenda_row["consecutive_no_change"])
             no_change = 0 if changed else old_no_change + 1
@@ -1578,6 +1638,15 @@ class IntrinsicThought:
                     now,
                 ),
             )
+            if topic_id is not None:
+                topics._link(connection, topic_id, "thought", thought_id, "episode")
+                if status == "abandoned":
+                    topics.abandon(connection, topic_id)
+                elif status == "resolved" and not qualified:
+                    topics.defer(connection, topic_id, "resolved without a qualifying comparison")
+                if isinstance(proposal, inquiry.InquiryProposal):
+                    for h in proposal.hypotheses:
+                        topics._link(connection, topic_id, "hypothesis", thought_id, h.slot)
             self.rounds.cancel_waits(connection, context.agenda.agenda_id, number, now)
             return self._load_episode(connection, thought_id)
 
