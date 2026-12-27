@@ -459,6 +459,20 @@ class ResearchTopicStore:
 
         return ResearchReportStore(self.database, self.subject_id).verify_delivery(delivery_id)
 
+    def research_followups(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        from .research_report import ResearchReportStore
+
+        return ResearchReportStore(self.database, self.subject_id).followups(status=status)
+
+    def decide_research_followup(
+        self, followup_id: str, decision: str, *, reason: str
+    ) -> dict[str, Any]:
+        from .research_report import ResearchReportStore
+
+        return ResearchReportStore(self.database, self.subject_id).decide_followup(
+            followup_id, decision, reason=reason, now=self.clock()
+        )
+
     def report_diffs(self, topic_id: str) -> list[dict[str, Any]]:
         from .research_report import ResearchReportStore
 

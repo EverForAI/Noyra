@@ -342,6 +342,30 @@ CREATE TRIGGER IF NOT EXISTS prevent_research_report_reassessment_delete
 BEFORE DELETE ON research_report_reassessments BEGIN
  SELECT RAISE(ABORT,'research report reassessments are append-only'); END;
 """,
+    138: r"""
+CREATE TABLE IF NOT EXISTS research_report_followups (
+    followup_id TEXT PRIMARY KEY,
+    subject_id TEXT NOT NULL REFERENCES subject_identity(subject_id),
+    report_id TEXT NOT NULL REFERENCES research_report_versions(report_id),
+    question TEXT NOT NULL CHECK(length(trim(question)) BETWEEN 3 AND 2000),
+    question_hash TEXT NOT NULL CHECK(length(question_hash)=64),
+    status TEXT NOT NULL CHECK(status IN ('pending','admitted','deferred','abandoned')),
+    topic_id TEXT REFERENCES research_topics(topic_id),
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    UNIQUE(report_id,question_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_research_report_followups_queue
+ ON research_report_followups(subject_id,status,created_at,followup_id);
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_followup_provenance_update
+ BEFORE UPDATE OF subject_id,report_id,question,question_hash,created_at
+ ON research_report_followups BEGIN
+ SELECT RAISE(ABORT,'research report follow-up provenance is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_followup_delete
+ BEFORE DELETE ON research_report_followups BEGIN
+ SELECT RAISE(ABORT,'research report follow-ups are append-only'); END;
+""",
     137: r"""
 CREATE TABLE IF NOT EXISTS research_report_deliveries (
     delivery_id TEXT PRIMARY KEY,

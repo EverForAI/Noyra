@@ -787,6 +787,7 @@ class ResearchReportStore:
                     or existing["acceptance_hash"] != receipt["acceptance_hash"]
                 ):
                     raise IntegrityError("stored research delivery was altered")
+                self._queue_followups(db, report_id, report, stamp)
                 return dict(existing)
             delivery_id = new_id("rdelivery")
             db.execute(
@@ -802,9 +803,101 @@ class ResearchReportStore:
                     stamp,
                 ),
             )
+            self._queue_followups(db, report_id, report, stamp)
             return dict(
                 db.execute(
                     "SELECT * FROM research_report_deliveries WHERE delivery_id=?", (delivery_id,)
+                ).fetchone()
+            )
+
+    def _queue_followups(self, db: Any, report_id: str, report: dict[str, Any], stamp: str) -> None:
+        if report.get("status") != "reviewed":
+            return
+        questions = report.get("follow_on_topics", [])
+        if not isinstance(questions, list):
+            raise IntegrityError("research follow-up questions are invalid")
+        for question in questions:
+            if (
+                not isinstance(question, str)
+                or not question.strip()
+                or len(question.strip()) < 3
+                or len(question) > 2000
+            ):
+                raise IntegrityError("research follow-up question is invalid")
+            clean = question.strip()
+            db.execute(
+                "INSERT OR IGNORE INTO research_report_followups "
+                "(followup_id,subject_id,report_id,question,question_hash,status,created_at) "
+                "VALUES(?,?,?,?,?,'pending',?)",
+                (new_id("rfollow"), self.subject_id, report_id, clean, content_hash(clean), stamp),
+            )
+
+    def followups(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        with self.database.read_transaction() as db:
+            if status is None:
+                rows = db.execute(
+                    "SELECT * FROM research_report_followups WHERE subject_id=? "
+                    "ORDER BY created_at,followup_id",
+                    (self.subject_id,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM research_report_followups WHERE subject_id=? AND status=? "
+                    "ORDER BY created_at,followup_id",
+                    (self.subject_id, status),
+                ).fetchall()
+            result = []
+            for row in rows:
+                if content_hash(row["question"]) != row["question_hash"]:
+                    raise IntegrityError("research follow-up hash mismatch")
+                report = self._read(
+                    db.execute(
+                        "SELECT * FROM research_report_versions WHERE report_id=?",
+                        (row["report_id"],),
+                    ).fetchone()
+                )
+                if row["subject_id"] != self.subject_id or report["topic_id"] is None:
+                    raise IntegrityError("research follow-up binding is invalid")
+                result.append(dict(row))
+            return result
+
+    def decide_followup(
+        self, followup_id: str, decision: str, *, reason: str, now: str | None = None
+    ) -> dict[str, Any]:
+        if (
+            decision not in {"defer", "abandon", "admit"}
+            or not reason.strip()
+            or len(reason) > 2000
+        ):
+            raise ValueError("invalid research follow-up decision")
+        stamp = now or utc_now()
+        with self.database.transaction() as db:
+            row = db.execute(
+                "SELECT * FROM research_report_followups WHERE subject_id=? AND followup_id=?",
+                (self.subject_id, followup_id),
+            ).fetchone()
+            if row is None or content_hash(row["question"]) != row["question_hash"]:
+                raise IntegrityError("research follow-up is unavailable or altered")
+            if row["status"] != "pending":
+                raise IntegrityError("research follow-up is already decided")
+            topic_id = row["topic_id"]
+            if decision == "admit":
+                from .topic_system import ensure_topic_connection
+
+                topic = ensure_topic_connection(db, self.subject_id, row["question"], now=stamp)
+                topic_id = topic.topic_id
+                status = "admitted"
+            else:
+                status = "deferred" if decision == "defer" else "abandoned"
+            db.execute(
+                "UPDATE research_report_followups SET status=?,topic_id=?,reason=?,decided_at=? "
+                "WHERE subject_id=? AND followup_id=? AND status='pending'",
+                (status, topic_id, reason, stamp, self.subject_id, followup_id),
+            )
+            return dict(
+                db.execute(
+                    "SELECT * FROM research_report_followups WHERE subject_id=? AND followup_id=?",
+                    (self.subject_id, followup_id),
                 ).fetchone()
             )
 

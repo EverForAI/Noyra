@@ -230,3 +230,37 @@ def test_research_delivery_requires_real_reviewed_citations_and_is_idempotent() 
             {**report, "sources": {"event-a": {"content_hash": "1" * 64, "issues": ["stale"]}}},
             ("noyra-check/v1:distinct-content:1",),
         )
+
+
+def test_accepted_report_followups_are_queued_without_creating_goals() -> None:
+    temp, kernel = case()
+    try:
+        store = ResearchTopicStore(kernel.database, "topic-test")
+        topic = store.ensure_from_question("What makes a stable test question?")
+        report = store.snapshot_report(topic.topic_id, CognitionSettings())
+        reports = ResearchReportStore(kernel.database, "topic-test")
+        with kernel.database.transaction() as db:
+            reports._queue_followups(
+                db,
+                report["report_id"],
+                {"status": "reviewed", "follow_on_topics": ["Why does this stability change?"]},
+                "2026-12-27T00:00:00+00:00",
+            )
+        queued = reports.followups(status="pending")
+        assert len(queued) == 1 and queued[0]["topic_id"] is None
+        admitted = reports.decide_followup(
+            queued[0]["followup_id"],
+            "admit",
+            reason="A bounded next question",
+            now="2026-12-27T00:01:00+00:00",
+        )
+        assert admitted["status"] == "admitted" and admitted["topic_id"]
+        assert (
+            not kernel.database.connection()
+            .__enter__()
+            .execute("SELECT 1 FROM goals WHERE subject_id=?", ("topic-test",))
+            .fetchone()
+        )
+    finally:
+        kernel.close()
+        temp.cleanup()

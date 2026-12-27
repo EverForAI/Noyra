@@ -170,3 +170,20 @@ When a project execution includes `report_delivery_id` in its evidence, the
 project execution validator additionally checks that the delivery is present,
 untampered, hash-consistent, and bound to the research goal. This is an
 optional stronger gate and does not change historical v2/v3 executions.
+
+
+## Follow-up question lifecycle after accepted research
+
+Schema 138 adds `research_report_followups`. When a reviewed report passes
+independent delivery acceptance, its real `follow_on_topics` are copied into a
+deduplicated, subject-bound queue. The queue preserves the report that produced
+each question and the question hash. It does not create a goal or dispatch
+research.
+
+A follow-up can be explicitly `admit`, `defer`, or `abandon`. Admission creates
+only a gathering research topic through the existing topic registration path; it
+does not activate a goal. Deferred and abandoned questions retain their
+provenance and reason. Follow-up provenance is append-only, and altered
+questions or cross-subject bindings fail closed. This prevents a successful
+report from silently creating an unbounded chain of autonomous work while still
+allowing genuine new questions to enter the normal topic lifecycle.
