@@ -781,15 +781,15 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         ]
         return result
 
-    async def test_follow_on_requires_fresh_readings_and_keeps_lineage(self: Self) -> None:
-        from noyra.cognition.topic_system import ResearchTopicStore
-
+    async def _automatic_comparison(
+        self: Self, statement: str, doi: str = "", *, interrupt: bool = False
+    ) -> tuple[IntrinsicThought, FakeProvider, str]:
         ids = self.establish_goal_and_affect()
         question = "How do tidal gauges drift?"
         child = "Why does ocean salinity change?"
         pair = [
-            self.inquiry_claim("lab", "Control measurement"),
-            self.inquiry_claim("station", "Field measurement"),
+            self.inquiry_claim("lab", statement, doi),
+            self.inquiry_claim("station", "Field measurement", doi),
         ]
         review = self.compare_claims(ids, pair, ("support", "counter"))
         review.update(disposition="reflect", next_question=child)
@@ -807,15 +807,171 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         self.clock_value = (
             datetime.fromisoformat(self.clock_value) + timedelta(days=1)
         ).isoformat()
+        if interrupt:
+            # Fail after all claim/report writes but before committing the episode.
+            with (
+                patch.object(
+                    thought.rounds, "cancel_waits", side_effect=RuntimeError("interrupted")
+                ),
+                self.assertRaisesRegex(RuntimeError, "interrupted"),
+            ):
+                await thought.run_due(agenda_id=item.agenda_id)
+            with self.kernel.database.connection() as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM thought_episodes").fetchone()[0], 1
+                )
+                self.assertEqual(
+                    db.execute("SELECT max(current_revision) FROM world_claims").fetchone()[0], 1
+                )
+                self.assertFalse(db.execute("SELECT 1 FROM research_report_versions").fetchone())
+                self.assertFalse(db.execute("SELECT 1 FROM research_report_deliveries").fetchone())
+            thought = IntrinsicThought(
+                self.kernel.database,
+                self.subject_id,
+                gateway,
+                self.settings(),
+                clock=lambda: self.clock_value,
+            )
         self.assertEqual(
             await thought.run_due(agenda_id=item.agenda_id), "intrinsic_thought_reflect"
         )
+        self.assertEqual(len(provider.requests), 2)
+        reviewed_at = self.clock_value
         self.record_reading("past", "ocean salinity past")
         self.clock_value = (
             datetime.fromisoformat(self.clock_value) + timedelta(days=1)
         ).isoformat()
         self.record_reading("new", "ocean salinity changed")
         thought._refresh_agenda()
+        return thought, provider, reviewed_at
+
+    async def test_automatic_delivery_waits_for_fresh_pair_and_admits_once(self: Self) -> None:
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        thought, _, _ = await self._automatic_comparison("Control measurement", interrupt=True)
+        store = ResearchTopicStore(self.kernel.database, self.subject_id)
+        (parent,) = store.list()
+        with self.kernel.database.connection() as db:
+            delivery = db.execute("SELECT delivery_id FROM research_report_deliveries").fetchone()
+            self.assertIsNotNone(delivery)
+        store.verify_research_delivery(delivery[0])
+        self.assertFalse(store.research_followups())
+        self.record_reading("other", "ocean salinity control")
+        thought._refresh_agenda()
+        thought._refresh_agenda()
+        (decision,) = store.research_followups()
+        self.assertEqual(decision["status"], "admitted")
+        self.assertIn(
+            (parent.topic_id, "related", decision["topic_id"]), store.lineage(parent.topic_id)
+        )
+        self.assertEqual(store.verify_integrity(), 2)
+        with self.kernel.database.connection() as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM research_report_deliveries").fetchone()[0], 1
+            )
+            self.assertEqual(
+                db.execute("SELECT max(current_revision) FROM world_claims").fetchone()[0], 1
+            )
+
+    async def test_explicit_deferral_survives_fresh_readings(self: Self) -> None:
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        thought, provider, _ = await self._automatic_comparison("Control measurement")
+        store = ResearchTopicStore(
+            self.kernel.database, self.subject_id, clock=lambda: self.clock_value
+        )
+        (parent,) = store.list()
+        (report,) = store.report_versions(parent.topic_id)
+        store.accept_research_delivery(report["report_id"], ("noyra-check/v1:distinct-content:2",))
+        (queued,) = store.research_followups()
+        store.decide_research_followup(
+            queued["followup_id"], "defer", reason="Wait for calibration"
+        )
+        self.record_reading("other", "ocean salinity control")
+        thought._refresh_agenda()
+        self.assertEqual(len(store.list()), 1)
+        self.assertEqual(store.research_followups()[0]["status"], "deferred")
+        self.assertEqual(len(provider.requests), 2)
+
+    async def test_superseded_delivery_cannot_admit_child(self: Self) -> None:
+        from noyra.cognition.topic_system import ResearchTopicStore
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        thought, provider, _ = await self._automatic_comparison("Control measurement")
+        store = ResearchTopicStore(
+            self.kernel.database, self.subject_id, clock=lambda: self.clock_value
+        )
+        (parent,) = store.list()
+        report = store.dossier(parent.topic_id, self.settings())["research_report"]
+        first = next(iter(report["sources"].values()))
+        WorldClaimStore(self.kernel.database).revise(
+            first["claim_id"],
+            ClaimProposal(proposition="New calibration", confidence=0.2),
+            subject_id=self.subject_id,
+            status="retracted",
+            evidence_observation_ids=(first["observation_id"],),
+            reason="Calibration changed",
+        )
+        self.record_reading("other", "ocean salinity control")
+        thought._refresh_agenda()
+        self.assertFalse(store.research_followups())
+        self.assertEqual(len(store.list()), 1)
+        self.assertEqual(len(provider.requests), 2)
+        with self.kernel.database.connection() as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM research_report_deliveries").fetchone()[0], 1
+            )
+            self.assertTrue(db.execute("SELECT 1 FROM research_report_reassessments").fetchone())
+
+    async def test_exact_counter_contests_once_and_invalidates_report(self: Self) -> None:
+        text = "Heating changes the gauge reading."
+        from noyra.world.integrity import WorldIntegrity
+
+        thought, _, _ = await self._automatic_comparison(text, interrupt=True)
+        self.assertEqual(
+            WorldIntegrity(self.kernel.database).verify(self.subject_id)["world_claims"], 2
+        )
+        thought._refresh_agenda()
+        self.assertEqual(thought.verify_integrity()["thought_episodes"], 2)
+        with self.kernel.database.connection() as db:
+            row = db.execute(
+                "SELECT status,current_revision,confidence FROM world_claims WHERE proposition=?",
+                (text,),
+            ).fetchone()
+            self.assertEqual(tuple(row), ("contested", 2, 0.6))
+            self.assertEqual(
+                sorted(
+                    r[0]
+                    for r in db.execute(
+                        "SELECT stance FROM world_claim_revision_evidence "
+                        "JOIN world_claim_revisions USING(revision_id) WHERE revision_number=2"
+                    )
+                ),
+                ["counters", "supports"],
+            )
+            self.assertFalse(db.execute("SELECT 1 FROM research_report_deliveries").fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM research_report_reassessments").fetchone())
+            end = datetime.fromisoformat(self.clock_value) + timedelta(seconds=1)
+            self.assertEqual(
+                growth_snapshot(db, self.subject_id, end, float("inf"))["corrections"]["contested"],
+                [0, 1],
+            )
+
+    async def test_shared_doi_neither_contests_nor_delivers(self: Self) -> None:
+        await self._automatic_comparison(
+            "Heating changes the gauge reading.", " doi:10.1234/shared"
+        )
+        with self.kernel.database.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM research_report_deliveries").fetchone())
+            self.assertEqual(
+                db.execute("SELECT max(current_revision) FROM world_claims").fetchone()[0], 1
+            )
+
+    async def test_follow_on_requires_fresh_readings_and_keeps_lineage(self: Self) -> None:
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        child = "Why does ocean salinity change?"
+        thought, provider, reviewed_at = await self._automatic_comparison("Control measurement")
         store = ResearchTopicStore(
             self.kernel.database, self.subject_id, clock=lambda: self.clock_value
         )
@@ -837,7 +993,10 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         )["detail"]
         self.assertEqual(detail["question"], parent.question)
         self.assertTrue(detail["reviews"][-1]["current"])
-        self.assertEqual(detail["reports"][0]["accepted_at"], self.clock_value)
+        # Explicit re-acceptance must not move the original automatic receipt forward.
+        self.assertNotEqual(self.clock_value, reviewed_at)
+        self.assertEqual(delivery["created_at"], reviewed_at)
+        self.assertEqual(detail["reports"][0]["accepted_at"], reviewed_at)
         self.assertIn("reading", detail["reports"][0]["cost"]["missing"])
         self.assertIsNone(detail["reports"][0]["cost"]["total_microusd"])
         self.assertNotIn("https://", str(detail))

@@ -1016,8 +1016,8 @@ function growthRows(g) {
   });
   group("results", "研究成果", ["comparisons","deliveries"], d => [
     ["报告中的阶段比较",trend(d.comparisons)], ["通过独立验收的报告版本",trend(d.deliveries)]]);
-  group("corrections", "知识修订", ["changed","retracted"], d => [
-    ["命题改写",trend(d.changed)], ["判断撤回",trend(d.retracted)]]);
+  group("corrections", "知识修订", ["changed","contested","retracted"], d => [
+    ["命题改写",trend(d.changed)], ["新增争议",trend(d.contested)], ["判断撤回",trend(d.retracted)]]);
   group("interests", "兴趣轨迹", ["sustain","reconsider","release","uncertain"], d => [
     ["兴趣复核 · 维持 / 重新考虑 / 放下 / 未定",trend([0,1].map(i =>
       [d.sustain[i],d.reconsider[i],d.release[i],d.uncertain[i]].join(" / ")))]]);

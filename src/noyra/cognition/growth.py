@@ -216,6 +216,7 @@ class GrowthWindow:
 
     def corrections(self) -> dict[str, Any]:
         changed = [0, 0]
+        contested = [0, 0]
         retracted = [0, 0]
         for r in self.rows(
             """SELECT r.*,p.proposition_hash AS old_hash,p.status AS old_status,
@@ -242,8 +243,9 @@ class GrowthWindow:
             ):
                 raise IntegrityError("revision mismatch")
             changed[w] += int(r["old_hash"] != r["proposition_hash"])
+            contested[w] += int(r["status"] == "contested" and r["old_status"] != "contested")
             retracted[w] += int(r["status"] == "retracted" and r["old_status"] != "retracted")
-        return dict(changed=changed, retracted=retracted)
+        return dict(changed=changed, contested=contested, retracted=retracted)
 
     def interests(self) -> dict[str, Any]:
         from .motivation import MotivationDevelopment

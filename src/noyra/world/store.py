@@ -768,63 +768,87 @@ class WorldClaimStore:
         expected_revision: int | None = None,
         evidence_assessments: tuple[ClaimEvidenceAssessment, ...] | None = None,
     ) -> ClaimRecord:
+        with self.database.transaction() as connection:
+            return self._revise_connection(
+                connection,
+                claim_id,
+                proposal,
+                subject_id=subject_id,
+                status=status,
+                evidence_observation_ids=evidence_observation_ids,
+                reason=reason,
+                expected_revision=expected_revision,
+                evidence_assessments=evidence_assessments,
+            )
+
+    def _revise_connection(
+        self,
+        connection: Any,
+        claim_id: str,
+        proposal: ClaimProposal,
+        *,
+        stamp: str | None = None,
+        subject_id: str,
+        status: str,
+        evidence_observation_ids: tuple[str, ...],
+        reason: str,
+        expected_revision: int | None = None,
+        evidence_assessments: tuple[ClaimEvidenceAssessment, ...] | None = None,
+    ) -> ClaimRecord:
         if status not in {"active", "contested", "retracted"}:
             raise ValueError(f"invalid world claim status: {status}")
         if not reason.strip() or len(reason) > 10_000:
             raise ValueError("world claim reason is invalid")
-        with self.database.transaction() as connection:
-            row = self._get_row(connection, claim_id, subject_id=subject_id)
-            revision = int(row["current_revision"])
-            if expected_revision is not None and revision != expected_revision:
-                raise WorldStateConflictError("world claim revision changed before update")
-            evidence = self._validate_evidence(
-                connection, row["subject_id"], evidence_observation_ids
-            )
-            default_stance = {
-                "active": "supports",
-                "contested": "counters",
-                "retracted": "uncertain",
-            }[status]
-            assessments = self._normalize_assessments(
-                evidence, evidence_assessments, default_stance=default_stance
-            )
-            revision += 1
-            now = utc_now()
-            state_hash = self._state_hash(proposal.proposition, proposal.confidence, status)
-            revision_id = self._insert_revision(
-                connection,
-                claim_id,
-                revision,
+        row = self._get_row(connection, claim_id, subject_id=subject_id)
+        revision = int(row["current_revision"])
+        if expected_revision is not None and revision != expected_revision:
+            raise WorldStateConflictError("world claim revision changed before update")
+        evidence = self._validate_evidence(connection, row["subject_id"], evidence_observation_ids)
+        default_stance = {
+            "active": "supports",
+            "contested": "counters",
+            "retracted": "uncertain",
+        }[status]
+        assessments = self._normalize_assessments(
+            evidence, evidence_assessments, default_stance=default_stance
+        )
+        revision += 1
+        now = stamp or utc_now()
+        state_hash = self._state_hash(proposal.proposition, proposal.confidence, status)
+        revision_id = self._insert_revision(
+            connection,
+            claim_id,
+            revision,
+            proposal.proposition,
+            proposal.confidence,
+            status,
+            evidence,
+            reason,
+            now,
+        )
+        connection.execute(
+            """UPDATE world_claims SET proposition = ?, proposition_hash = ?,
+                confidence = ?, status = ?, state_hash = ?, current_revision = ?,
+                updated_at = ? WHERE claim_id = ? AND subject_id = ?""",
+            (
                 proposal.proposition,
+                content_hash(proposal.proposition),
                 proposal.confidence,
                 status,
-                evidence,
-                reason,
+                state_hash,
+                revision,
                 now,
-            )
-            connection.execute(
-                """UPDATE world_claims SET proposition = ?, proposition_hash = ?,
-                    confidence = ?, status = ?, state_hash = ?, current_revision = ?,
-                    updated_at = ? WHERE claim_id = ? AND subject_id = ?""",
-                (
-                    proposal.proposition,
-                    content_hash(proposal.proposition),
-                    proposal.confidence,
-                    status,
-                    state_hash,
-                    revision,
-                    now,
-                    claim_id,
-                    subject_id,
-                ),
-            )
-            self._insert_assessments(
-                connection, row["subject_id"], claim_id, revision_id, assessments, now
-            )
-            self._link_evidence(
-                connection, row["subject_id"], assessments, claim_id, proposal.confidence
-            )
-            return self._load_connection(connection, claim_id, subject_id=subject_id)
+                claim_id,
+                subject_id,
+            ),
+        )
+        self._insert_assessments(
+            connection, row["subject_id"], claim_id, revision_id, assessments, now
+        )
+        self._link_evidence(
+            connection, row["subject_id"], assessments, claim_id, proposal.confidence
+        )
+        return self._load_connection(connection, claim_id, subject_id=subject_id)
 
     def get(self, claim_id: str, *, subject_id: str) -> ClaimRecord:
         with self.database.connection() as connection:

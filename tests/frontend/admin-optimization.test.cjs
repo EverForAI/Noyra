@@ -1632,6 +1632,7 @@ test("growth compares retained windows, marks unknown prices and never renders r
   const {sandbox} = observationContext();
   const g = {format:"growth/v1",as_of:"2026-12-01T00:00:00Z",
     coverage:{status:"ok",days:[12,30]},
+    corrections:{status:"ok",changed:[0,1],contested:[1,7],retracted:[0,0]},
     topics:{status:"ok",active:1,gathering:0,candidates:0,paused:1,deferred:0,reasons:{idle:1},
       new:[0,2],links:[0,1],recent:[{ref:"abcde123",state:"active",observations:2,hypotheses:1,question:"private"}]},
     reading:{status:"ok",reads:[0,4],distinct:[0,3],hosts:[0,2],largest:[0,3],new_hosts:2},
@@ -1639,7 +1640,7 @@ test("growth compares retained windows, marks unknown prices and never renders r
     efficiency:{status:"ok",calls:[1,3],cost:[0,10000],missing:[1,0],estimated:[0,1],outputs:[1,2]},
     interests:{status:"limited"},results:{status:"ok",comparisons:[1,2],deliveries:[0,1]}};
   const text = () => JSON.stringify(sandbox.growthRows(g));
-  for (const label of ["窗口不足","abcde123","123456ab","暂无新证据","0 → 2","无样本 → 75.0%","费用不全 → 估算 0.005","统计上限"]) assert.ok(text().includes(label),text());
+  for (const label of ["新增争议","1 → 7","窗口不足","abcde123","123456ab","暂无新证据","0 → 2","无样本 → 75.0%","费用不全 → 估算 0.005","统计上限"]) assert.ok(text().includes(label),text());
   assert.ok(!text().includes("private"));
   g.topics.recent[0].ref="<img>";
   g.exploration.recent=["private"];

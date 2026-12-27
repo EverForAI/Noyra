@@ -1313,7 +1313,9 @@ class IntrinsicThought:
                 "origins do not count as independent evidence. Related prior-topic claims are "
                 "memory context only, not current evidence and not a substitute for either "
                 "marked claim. Respect each claim's recorded evidence stance, directness and "
-                "freshness; unknown means unknown. Do not invent missing facts."
+                "freshness; unknown means unknown. Do not invent missing facts. "
+                "When testing an existing claim itself, quote its proposition exactly as the "
+                "hypothesis statement. Use counter only for conflicting evidence, not absence."
             )
         if "context_projection" in payload:
             system += (
@@ -1453,13 +1455,14 @@ class IntrinsicThought:
                 )
             if isinstance(proposal, inquiry.InquiryProposal) and proposal.hypotheses:
                 try:
+                    comparison = json.loads(context.serialized).get("inquiry_comparison", {})
                     revision_reason = inquiry.adjudicate(
                         connection,
                         self.subject_id,
                         context.agenda.agenda_id,
                         call_id,
                         proposal,
-                        json.loads(context.serialized).get("inquiry_comparison", {}),
+                        comparison,
                     )
                     if topic_id is not None:
                         qualified = topics._review(
@@ -1467,7 +1470,19 @@ class IntrinsicThought:
                             topic_id,
                             call_id,
                             proposal,
-                            json.loads(context.serialized)["inquiry_comparison"],
+                            comparison,
+                        )
+                        from .research_report import contest_exact_claim
+
+                        contest_exact_claim(
+                            self.database,
+                            connection,
+                            self.subject_id,
+                            context.agenda.agenda_id,
+                            call_id,
+                            proposal,
+                            comparison,
+                            now,
                         )
                 except inquiry.ReviewConflict as exc:
                     raise IntrinsicThoughtValidationError(
@@ -1655,6 +1670,12 @@ class IntrinsicThought:
                 if isinstance(proposal, inquiry.InquiryProposal):
                     for h in proposal.hypotheses:
                         topics._link(connection, topic_id, "hypothesis", thought_id, h.slot)
+                    if qualified and proposal.hypotheses:
+                        from .research_report import ResearchReportStore
+
+                        ResearchReportStore(self.database, self.subject_id).accept_new_comparison(
+                            connection, topic_id, call_id, self.settings, now
+                        )
             self.rounds.cancel_waits(connection, context.agenda.agenda_id, number, now)
             return self._load_episode(connection, thought_id)
 

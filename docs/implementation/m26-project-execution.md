@@ -152,6 +152,19 @@ research loop. Governance context receives selected candidates as optional
 inputs and retains the existing isolated-goal guard.
 
 
+## Disputed claims in an inquiry
+
+Only a committed comparison can raise a dispute. Exactly one hypothesis must
+quote the supported proposition verbatim, with a supporting observation and a
+counterexample from the other pinned revision. Both citations must still be
+eligible, supporting their respective claims, without shared or repeated origin
+signals. Related memories cannot substitute for either reading. A simultaneous
+goal proposal does not revise its own premise. The transaction appends a
+`contested` revision with both evidence positions and the model call reference;
+it does not rewrite text, lower confidence or automatically retract a claim.
+Existing report re-assessment handles the invalidated premise. Growth counts
+transitions into dispute separately from rewrites and retractions.
+
 ## Independent research delivery acceptance
 
 Schema 137 adds `research_report_deliveries`. A report can be accepted only when
@@ -174,8 +187,22 @@ optional stronger gate and does not change historical v2/v3 executions.
 
 ## Follow-up question lifecycle after accepted research
 
-Schema 138 adds `research_report_followups`. When a reviewed report passes
-independent delivery acceptance, the latest reviewed `next_question` enters a
+From schema 138, a newly committed qualifying comparison also runs a private
+notebook check in the thought transaction. The live candidate must have a
+reviewed report for this call, no origin overlap or non-supporting source
+assessments, rival findings with at least one informative state, and two distinct
+cited contents. The receipt certifies evidence coverage, not truth or publisher
+independence. No receipt is awarded by backfill, changing context, or replaying
+an accepted call. This does not complete a project or grant external authority.
+
+Automatic admission waits for the existing question selector to choose the
+question under its backlog cap with two fresh, distinct readings. Only then
+are the queue record, admission and lineage written together for a current
+accepted version. Waiting for evidence does not consume a pending slot. The
+independent discovery path remains available without a receipt; it does not
+claim that an outdated version passed a fresh check.
+
+Schema 138 adds `research_report_followups`. With explicit acceptance, the latest reviewed `next_question` enters a
 queue only if there are no existing child IDs in `follow_on_topics`. The queue is
 deduplicated and subject-bound. The queue preserves the report that produced
 each question and the question hash. It does not create a goal or dispatch

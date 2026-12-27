@@ -9,10 +9,13 @@ from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
 from noyra.core.types import canonical_json, content_hash, new_id, strict_json_loads, utc_now
 from noyra.world.store import ObservationStore, WorldClaimStore
-from noyra.world.types import ClaimEvidenceAssessment
+from noyra.world.types import ClaimEvidenceAssessment, ClaimProposal
 
 from . import inquiry, research_topics, topic_evidence
 from .settings import CognitionSettings
+
+# Notebook evidence only; never satisfies a project-specific contract.
+_NOTEBOOK_CRITERIA = ("noyra-check/v1:distinct-content:2",)
 
 
 def _citation(
@@ -98,6 +101,82 @@ def _citation(
         latest_revision_id=current[0],
         latest_status=claim.status,
         issues=issues,
+    )
+
+
+def contest_exact_claim(
+    database: Database,
+    db: Any,
+    subject: str,
+    agenda: str,
+    call: str,
+    proposal: inquiry.InquiryProposal,
+    comparison: dict[str, Any],
+    stamp: str,
+) -> None:
+    """Only after adjudication, in the same transaction as the bound thought.
+
+    An interpretation of two observations can raise a dispute, never rewrite
+    the original proposition, change confidence or declare a fact false.
+    """
+    if (
+        proposal.goal_candidate is not None
+        or comparison["shared_origin_signal"]
+        or comparison["repeated_origin_signal"]
+        or comparison.get("related_origin_signal")
+    ):
+        return
+    claims = {c["event_id"]: c for c in comparison["claims"]}
+    matches = []
+    for hypothesis in proposal.hypotheses:
+        support = [e for e in hypothesis.evidence if e.relation == "support"]
+        counter = [e for e in hypothesis.evidence if e.relation == "counter"]
+        if (
+            support
+            and counter
+            and hypothesis.statement == claims[support[0].event_id]["proposition"]
+        ):
+            matches.append((hypothesis, support[0], counter[0]))
+    if len(matches) != 1:
+        return
+    h, original, rival = matches[0]
+    pair = research_topics._receipts(db, agenda)[0]
+    hashes = dict(zip(pair["events"], pair["hashes"], strict=True))
+    store = ObservationStore(database)
+    left, right = [
+        _citation(db, store, subject, e.event_id, e.revision_id, hashes[e.event_id])
+        for e in (original, rival)
+    ]
+    if any(c["issues"] or c["claim_assessment"]["stance"] != "supports" for c in (left, right)):
+        return
+    claim = WorldClaimStore._load_connection(db, left["claim_id"], subject_id=subject)
+    if claim.proposition != h.statement or claim.status != "active":
+        return
+    reason = f"Inquiry {call} slot {h.slot}: {h.rationale}"
+    WorldClaimStore(database)._revise_connection(
+        db,
+        claim.claim_id,
+        ClaimProposal(proposition=claim.proposition, confidence=claim.confidence),
+        subject_id=subject,
+        status="contested",
+        expected_revision=claim.current_revision,
+        evidence_observation_ids=(left["observation_id"], right["observation_id"]),
+        reason=reason,
+        stamp=stamp,
+        evidence_assessments=(
+            ClaimEvidenceAssessment(
+                observation_id=left["observation_id"],
+                **left["claim_assessment"],
+                reason="Retain the original supporting observation.",
+            ),
+            ClaimEvidenceAssessment(
+                observation_id=right["observation_id"],
+                stance="counters",
+                basis="indirect",
+                freshness=right["claim_assessment"]["freshness"],
+                reason=reason,
+            ),
+        ),
     )
 
 
@@ -723,6 +802,99 @@ class ResearchReportStore:
             (self.subject_id, tid),
         )
 
+    def accept_new_comparison(
+        self, db: Any, topic_id: str, call_id: str, settings: CognitionSettings, stamp: str
+    ) -> None:
+        """Only newly committed reviews qualify, never a cursor backfill or context edit."""
+        from .topic_policy import available as schema_available
+        from .topic_system import ResearchTopicStore
+
+        if not schema_available(db, 138):
+            return
+        topic = ResearchTopicStore(self.database, self.subject_id)._get(db, topic_id)
+        if topic["status"] != "candidate":
+            return
+        live = self._live(db, topic, settings)
+        if (
+            live["status"] != "reviewed"
+            or not live["history"]
+            or live["history"][-1]["call_id"] != call_id
+        ):
+            return
+        if (
+            live["uncertainties"]["origin_overlap"]
+            or live["uncertainties"]["non_supporting_claims"]
+            or len(live["current_findings"]) < 2
+            or not any(
+                f["state"] in ("provisional", "contested", "weakened")
+                for f in live["current_findings"]
+            )
+        ):
+            return
+        if len({v["content_hash"] for v in live["sources"].values()}) < 2:
+            return
+        saved = self._save(db, live, stamp)
+        rid = saved["report_id"]
+        report = self._read(saved)
+        if report != live or self._head(db, live["topic_id"])["report_id"] != rid:
+            return
+        # _live rebuilt all citations inside this same transaction.
+        self._record_delivery(db, rid, {**report, "report_id": rid}, _NOTEBOOK_CRITERIA, stamp)
+
+    def admit_selected(self, db: Any, parent: str, question: str, stamp: str) -> None:
+        """Record admission only after follow_up selects a fresh pair within budget.
+
+        Explicit queued decisions stay authoritative. Legacy topics without a
+        receipt keep their pre-existing independent discovery path.
+        """
+        from .topic_policy import available as schema_available
+        from .topic_system import ResearchTopicStore
+
+        if not schema_available(db, 138):
+            return
+        head = self._head(db, parent)
+        if not head:
+            return
+        rid = head["report_id"]
+        report = self._read(head)
+        if (
+            not report["history"]
+            or (report["history"][-1]["next_question"] or "").strip() != question.strip()
+            or report["follow_on_topics"]
+            or len(question.strip()) < 3
+        ):
+            return
+        receipt = db.execute(
+            "SELECT * FROM research_report_deliveries WHERE subject_id=? AND report_id=? "
+            "AND criteria_hash=?",
+            (self.subject_id, rid, content_hash(_NOTEBOOK_CRITERIA)),
+        ).fetchone()
+        if (
+            not receipt
+            or db.execute(
+                "SELECT 1 FROM research_report_followups WHERE subject_id=? AND report_id=?",
+                (self.subject_id, rid),
+            ).fetchone()
+        ):
+            return
+        self.checked_receipt(receipt, report)
+        topic = ResearchTopicStore(self.database, self.subject_id)._get(db, parent)
+        if self._live(db, topic, CognitionSettings())["report_hash"] != report["report_hash"]:
+            return
+        self._queue_followups(db, rid, report, stamp)
+        row = db.execute(
+            "SELECT followup_id FROM research_report_followups WHERE subject_id=? "
+            "AND report_id=? AND question_hash=?",
+            (self.subject_id, rid, content_hash(question.strip())),
+        ).fetchone()
+        self._decide_connection(
+            db,
+            row[0],
+            "admit",
+            "Selected after two fresh distinct readings within the inquiry backlog limit.",
+            stamp,
+        )
+
     @staticmethod
     def delivery_receipt(report: dict[str, Any], criteria: tuple[str, ...]) -> dict[str, Any]:
         if report.get("format") != "noyra-research-report/v1":
@@ -784,42 +956,47 @@ class ResearchReportStore:
             ).fetchone()
             report = {**self._read(row), "report_id": report_id}
             self._require_current(db, report_id, report)
-            receipt = self.delivery_receipt(report, criteria)
-            existing = db.execute(
-                "SELECT * FROM research_report_deliveries WHERE subject_id=? AND report_id=? "
-                "AND criteria_hash=?",
-                (self.subject_id, report_id, receipt["criteria_hash"]),
-            ).fetchone()
-            if existing:
-                stored = strict_json_loads(existing["acceptance_json"])
-                if (
-                    not isinstance(stored, dict)
-                    or stored != receipt
-                    or existing["acceptance_hash"] != receipt["acceptance_hash"]
-                ):
-                    raise IntegrityError("stored research delivery was altered")
-                self._queue_followups(db, report_id, report, stamp)
-                return dict(existing)
-            delivery_id = new_id("rdelivery")
-            db.execute(
-                "INSERT INTO research_report_deliveries VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    delivery_id,
-                    self.subject_id,
-                    report["topic_id"],
-                    report_id,
-                    receipt["criteria_hash"],
-                    receipt["acceptance_hash"],
-                    canonical_json(receipt),
-                    stamp,
-                ),
-            )
+            result = self._record_delivery(db, report_id, report, criteria, stamp)
             self._queue_followups(db, report_id, report, stamp)
-            return dict(
-                db.execute(
-                    "SELECT * FROM research_report_deliveries WHERE delivery_id=?", (delivery_id,)
-                ).fetchone()
-            )
+            return result
+
+    def _record_delivery(
+        self, db: Any, report_id: str, report: dict[str, Any], criteria: tuple[str, ...], stamp: str
+    ) -> dict[str, Any]:
+        receipt = self.delivery_receipt(report, criteria)
+        existing = db.execute(
+            "SELECT * FROM research_report_deliveries WHERE subject_id=? AND report_id=? "
+            "AND criteria_hash=?",
+            (self.subject_id, report_id, receipt["criteria_hash"]),
+        ).fetchone()
+        if existing:
+            stored = strict_json_loads(existing["acceptance_json"])
+            if (
+                not isinstance(stored, dict)
+                or stored != receipt
+                or existing["acceptance_hash"] != receipt["acceptance_hash"]
+            ):
+                raise IntegrityError("stored research delivery was altered")
+            return dict(existing)
+        delivery_id = new_id("rdelivery")
+        db.execute(
+            "INSERT INTO research_report_deliveries VALUES(?,?,?,?,?,?,?,?)",
+            (
+                delivery_id,
+                self.subject_id,
+                report["topic_id"],
+                report_id,
+                receipt["criteria_hash"],
+                receipt["acceptance_hash"],
+                canonical_json(receipt),
+                stamp,
+            ),
+        )
+        return dict(
+            db.execute(
+                "SELECT * FROM research_report_deliveries WHERE delivery_id=?", (delivery_id,)
+            ).fetchone()
+        )
 
     def _require_current(self, db: Any, rid: str, report: dict[str, Any]) -> None:
         from .topic_system import ResearchTopicStore
@@ -889,57 +1066,62 @@ class ResearchReportStore:
             raise ValueError("invalid research follow-up decision")
         stamp = now or utc_now()
         with self.database.transaction() as db:
-            row = db.execute(
+            return self._decide_connection(db, followup_id, decision, reason, stamp)
+
+    def _decide_connection(
+        self, db: Any, followup_id: str, decision: str, reason: str, stamp: str
+    ) -> dict[str, Any]:
+        row = db.execute(
+            "SELECT * FROM research_report_followups WHERE subject_id=? AND followup_id=?",
+            (self.subject_id, followup_id),
+        ).fetchone()
+        if row is None or content_hash(row["question"]) != row["question_hash"]:
+            raise IntegrityError("research follow-up is unavailable or altered")
+        if row["status"] != "pending":
+            raise IntegrityError("research follow-up is already decided")
+        topic_id = row["topic_id"]
+        if decision == "admit":
+            from .topic_system import ensure_topic_connection
+
+            parent = self._read(
+                db.execute(
+                    "SELECT * FROM research_report_versions WHERE report_id=?",
+                    (row["report_id"],),
+                ).fetchone()
+            )
+            self._require_current(db, row["report_id"], parent)
+            delivery = db.execute(
+                "SELECT * FROM research_report_deliveries WHERE subject_id=? "
+                "AND report_id=? ORDER BY rowid LIMIT 1",
+                (self.subject_id, row["report_id"]),
+            ).fetchone()
+            if (
+                parent["status"] != "reviewed"
+                or not parent["history"]
+                or (parent["history"][-1]["next_question"] or "").strip() != row["question"]
+                or delivery is None
+                or parent["follow_on_topics"]
+            ):
+                raise IntegrityError("unverified follow-up")
+            self.checked_receipt(delivery, parent)
+            topic = ensure_topic_connection(db, self.subject_id, row["question"], now=stamp)
+            if topic.topic_id == parent["topic_id"] or topic.status != "gathering":
+                raise IntegrityError("ineligible follow-up topic")
+            topic_id = topic.topic_id
+            status = "admitted"
+        else:
+            status = "deferred" if decision == "defer" else "abandoned"
+        db.execute(
+            "UPDATE research_report_followups SET status=?,topic_id=?,reason=?,decided_at=? "
+            "WHERE subject_id=? AND followup_id=? AND status='pending'",
+            (status, topic_id, reason, stamp, self.subject_id, followup_id),
+        )
+        return dict(
+            db.execute(
                 "SELECT * FROM research_report_followups WHERE subject_id=? AND followup_id=?",
                 (self.subject_id, followup_id),
             ).fetchone()
-            if row is None or content_hash(row["question"]) != row["question_hash"]:
-                raise IntegrityError("research follow-up is unavailable or altered")
-            if row["status"] != "pending":
-                raise IntegrityError("research follow-up is already decided")
-            topic_id = row["topic_id"]
-            if decision == "admit":
-                from .topic_system import ensure_topic_connection
-
-                parent = self._read(
-                    db.execute(
-                        "SELECT * FROM research_report_versions WHERE report_id=?",
-                        (row["report_id"],),
-                    ).fetchone()
-                )
-                self._require_current(db, row["report_id"], parent)
-                delivery = db.execute(
-                    "SELECT * FROM research_report_deliveries WHERE subject_id=? "
-                    "AND report_id=? ORDER BY rowid LIMIT 1",
-                    (self.subject_id, row["report_id"]),
-                ).fetchone()
-                if (
-                    parent["status"] != "reviewed"
-                    or not parent["history"]
-                    or (parent["history"][-1]["next_question"] or "").strip() != row["question"]
-                    or delivery is None
-                    or parent["follow_on_topics"]
-                ):
-                    raise IntegrityError("unverified follow-up")
-                self.checked_receipt(delivery, parent)
-                topic = ensure_topic_connection(db, self.subject_id, row["question"], now=stamp)
-                if topic.topic_id == parent["topic_id"] or topic.status != "gathering":
-                    raise IntegrityError("ineligible follow-up topic")
-                topic_id = topic.topic_id
-                status = "admitted"
-            else:
-                status = "deferred" if decision == "defer" else "abandoned"
-            db.execute(
-                "UPDATE research_report_followups SET status=?,topic_id=?,reason=?,decided_at=? "
-                "WHERE subject_id=? AND followup_id=? AND status='pending'",
-                (status, topic_id, reason, stamp, self.subject_id, followup_id),
-            )
-            return dict(
-                db.execute(
-                    "SELECT * FROM research_report_followups WHERE subject_id=? AND followup_id=?",
-                    (self.subject_id, followup_id),
-                ).fetchone()
-            )
+        )
 
     @classmethod
     def checked_receipt(cls, row: Any, report: dict[str, Any]) -> dict[str, Any]:

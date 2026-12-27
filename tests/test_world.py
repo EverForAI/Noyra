@@ -459,7 +459,8 @@ class WorldTestCase(unittest.IsolatedAsyncioTestCase):
             end = datetime.now(UTC) + timedelta(seconds=1)
             growth = growth_snapshot(db, self.subject_id, end, float("inf"))
             self.assertEqual(
-                growth["corrections"], dict(status="ok", changed=[0, 1], retracted=[0, 0])
+                growth["corrections"],
+                dict(status="ok", changed=[0, 1], contested=[0, 1], retracted=[0, 0]),
             )
         self.assertEqual(revised.current_revision, 2)
         self.assertEqual([item.revision_number for item in history], [1, 1, 2, 2])

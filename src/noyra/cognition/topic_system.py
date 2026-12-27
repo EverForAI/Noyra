@@ -234,6 +234,12 @@ class ResearchTopicStore:
             self._link(
                 db, parent["topic_id"], "thought", candidate["origin_thought"], "question_origin"
             )
+        if candidate.get("follow_on_topic"):
+            from .research_report import ResearchReportStore
+
+            ResearchReportStore(self.database, self.subject_id).admit_selected(
+                db, candidate["follow_on_topic"], candidate["original_question"], self.clock()
+            )
         item = self._register(db, candidate.get("original_question", candidate["topic"]))
         self._link(db, item.topic_id, "thought", candidate["origin_thought"], "question_origin")
         if candidate.get("follow_on_topic"):
