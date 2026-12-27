@@ -7,7 +7,7 @@ import unittest
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 from unittest.mock import patch
 
 from noyra.cognition import CognitionSettings, IntrinsicThought, WorldSourceConfig
@@ -722,7 +722,12 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         return observation.event_id
 
     def inquiry_claim(
-        self: Self, host: str, text: str, doi: str = "", *, freshness: str = "unknown"
+        self: Self,
+        host: str,
+        text: str,
+        doi: str = "",
+        *,
+        freshness: Literal["current", "stale", "unknown"] = "unknown",
     ) -> dict[str, str]:
         from noyra.world import ClaimEvidenceAssessment, ClaimProposal, WorldClaimStore
 
@@ -977,6 +982,29 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             store = ResearchTopicStore(db, self.subject_id)
             (topic,) = store.list()
             # Reopening invalidates prior eligibility before another review is committed.
+            snapshot = store.dossier(topic.topic_id, self.settings())["research_report"]
+            self.assertEqual(snapshot["status"], "reviewed")
+            self.assertEqual(len(snapshot["sources"]), 2 * (epoch + 1))
+            finding = snapshot["current_findings"][0]
+            self.assertEqual(finding["state"], expected)
+            self.assertEqual(finding["previous_state"], (None, "provisional", "contested")[epoch])
+            for citation in finding["citations"]:
+                source = snapshot["sources"][citation["event_id"]]
+                self.assertEqual(source["revision_id"], citation["revision_id"])
+                self.assertIn(source["url"], snapshot["text"])
+                self.assertEqual(content_hash(source["excerpt"]), source["content_hash"])
+            self.assertIn(finding["falsifier"], snapshot["text"])
+            store.verify_report(topic.topic_id, self.settings(), json.loads(json.dumps(snapshot)))
+            forged = {**snapshot, "text": "unsubstantiated conclusion"}
+            forged["report_hash"] = content_hash(
+                {k: v for k, v in forged.items() if k != "report_hash"}
+            )
+            with self.assertRaises(IntegrityError):
+                store.verify_report(topic.topic_id, self.settings(), forged)
+            with self.assertRaises(IntegrityError):
+                ResearchTopicStore(db, "other").verify_report(
+                    topic.topic_id, self.settings(), snapshot
+                )
             self.assertEqual(topic.current_revision, 2 * epoch + 2)
             self.assertAlmostEqual(topic.resource_cost, 0.10 + 450 / 32000)
             self.assertGreater(topic.information_gain, topic.resource_cost)
@@ -1012,10 +1040,10 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TimeoutError):
                 inquiry_quality(conn, self.subject_id, 0)
             self.assertEqual(conn.total_changes, 0)
-        snapshot = RuntimeObserver(db.path, db.path.parent, self.subject_id).snapshot(
+        runtime = RuntimeObserver(db.path, db.path.parent, self.subject_id).snapshot(
             cognition_enabled=True, interval_seconds=30
         )
-        self.assertEqual(snapshot["inquiry_quality"], metrics)
+        self.assertEqual(runtime["inquiry_quality"], metrics)
         with db.connection() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
             self.assertEqual(
@@ -1024,6 +1052,32 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                 ],
                 0,
             )
+
+        # Later judgments inherit the first comparison. A correction to its
+        # evidence must retire the derived finding without erasing its history.
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        first = next(iter(snapshot["sources"].values()))
+        WorldClaimStore(db).revise(
+            first["claim_id"],
+            ClaimProposal(proposition="Calibration disconfirmed", confidence=0.2),
+            subject_id=self.subject_id,
+            status="retracted",
+            evidence_observation_ids=(first["observation_id"],),
+            reason="Independent recalibration",
+        )
+        revised = store.dossier(topic.topic_id, self.settings())["research_report"]
+        self.assertEqual(revised["status"], "requires_reassessment")
+        self.assertEqual(revised["current_findings"], [])
+        self.assertEqual(revised["history"], snapshot["history"])
+        self.assertEqual(revised["invalidated_events"], [first["event_id"]])
+        self.assertEqual(
+            revised["sources"][first["event_id"]]["issues"], ["superseded", "retracted"]
+        )
+        self.assertFalse(store.candidate_ready(topic.topic_id))
+        with self.assertRaises(IntegrityError):
+            store.verify_report(topic.topic_id, self.settings(), snapshot)
+        store.verify_report(topic.topic_id, self.settings(), revised)
 
         # A reviewed candidate without a fresh pair must not remain eligible forever.
         self.clock_value = (

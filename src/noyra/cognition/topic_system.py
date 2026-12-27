@@ -397,7 +397,22 @@ class ResearchTopicStore:
     def dossier(self, topic_id: str, settings: CognitionSettings) -> dict[str, Any]:
         """Private evidence snapshot; limits are shared ceilings, not estimates."""
         with self.database.read_transaction() as db:
-            return topic_evidence.dossier(db, self.subject_id, self._get(db, topic_id), settings)
+            from .research_report import build_report
+
+            topic = self._get(db, topic_id)
+            dossier = topic_evidence.dossier(db, self.subject_id, topic, settings)
+            dossier["research_report"] = build_report(
+                self.database, db, self.subject_id, topic, dossier
+            )
+            return dossier
+
+    def verify_report(
+        self, topic_id: str, settings: CognitionSettings, report: dict[str, Any]
+    ) -> None:
+        """Verify a private snapshot against live evidence, not merely its own digest."""
+        expected = self.dossier(topic_id, settings)["research_report"]
+        if content_hash(report) != content_hash(expected):
+            raise IntegrityError("research report changed or no longer current")
 
     @staticmethod
     def _ready(row: Any) -> bool:

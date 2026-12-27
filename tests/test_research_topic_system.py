@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from noyra.cognition.settings import CognitionSettings
 from noyra.cognition.topic_system import ResearchTopicStore, fingerprint, normalize_question
 from noyra.core import SubjectKernel
 from noyra.core.errors import IntegrityError
@@ -52,7 +53,15 @@ def test_topic_lifecycle_does_not_reopen_terminal_or_mutate_history() -> None:
     try:
         store = ResearchTopicStore(kernel.database, "topic-test")
         record = store.ensure_from_question("Is this testable?")
+        settings = CognitionSettings()
+        before = store.dossier(record.topic_id, settings)["research_report"]
+        assert before["status"] == "awaiting_comparison"
+        assert not before["sources"] and not before["current_findings"]
         store.withdraw(record.topic_id, "insufficient evidence")
+        after = store.dossier(record.topic_id, settings)["research_report"]
+        assert after["status"] == "withdrawn" and not after["current_findings"]
+        with pytest.raises(IntegrityError):
+            store.verify_report(record.topic_id, settings, before)
         with pytest.raises(IntegrityError):
             store.withdraw(record.topic_id, "duplicate withdrawal")
         assert store.ensure_from_question(record.question).status == "withdrawn"

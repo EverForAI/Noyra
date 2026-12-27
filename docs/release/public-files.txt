@@ -566,6 +566,7 @@ src/noyra/cognition/reflection.py
 src/noyra/cognition/research.py
 src/noyra/cognition/research_behavior.py
 src/noyra/cognition/research_reading.py
+src/noyra/cognition/research_report.py
 src/noyra/cognition/research_topics.py
 src/noyra/cognition/result_kinds.py
 src/noyra/cognition/self_model.py

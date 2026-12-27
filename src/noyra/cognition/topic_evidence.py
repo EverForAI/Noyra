@@ -25,6 +25,22 @@ def current_review(db: Any, subject: str, agenda: str) -> dict[str, Any] | None:
     history = inquiry.history(db, subject, agenda)
     if not history:
         return None
+    # State transitions inherit earlier judgments. A superseded premise can
+    # invalidate the last comparison even if its own two anchors have not changed.
+    for prior in history[:-1]:
+        for event, revision in prior["revisions"].items():
+            if not db.execute(
+                """SELECT 1 FROM world_claim_revisions r
+                JOIN world_claims c ON c.claim_id=r.claim_id AND c.subject_id=?
+                 AND c.current_revision=r.revision_number AND c.status='active'
+                JOIN observations o ON o.subject_id=c.subject_id AND o.event_id=?
+                 AND o.observation_id=json_extract(r.evidence_observation_ids_json,'$[0]')
+                JOIN world_sources s ON s.subject_id=c.subject_id AND s.source_id=o.source_id
+                WHERE r.revision_id=? AND r.status='active' AND o.status='analyzed'
+                 AND o.injection_signals_json='[]' AND s.status IN ('candidate','active')""",
+                (subject, event, revision),
+            ).fetchone():
+                return None
     material = inquiry.materials(db, subject, agenda)
     related_revisions = sorted(
         {

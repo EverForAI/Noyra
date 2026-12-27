@@ -70,7 +70,11 @@ def _motivation_trajectory(db: Any, subject_id: str, goal_id: str) -> dict[str, 
     ).fetchone()
     if topic is None:
         return None
-    topic_id = str(topic["topic_id"])
+    return topic_interest(db, subject_id, str(topic["topic_id"]))
+
+
+def topic_interest(db: Any, subject_id: str, topic_id: str) -> dict[str, Any] | None:
+    """Latest verified interpretation in the bounded review window, not external proof."""
     rows = db.execute(
         "SELECT * FROM motivation_reviews "
         "WHERE subject_id=? AND status IN ('committed','no_change') "

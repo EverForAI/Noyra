@@ -46,7 +46,7 @@ to project-level prose. Examples:
 
 - `noyra-check/v1:distinct-content:2` for `research_note` or
   `knowledge_collection` requires at least two distinct content hashes among
-  accepted readings without injection signals (threshold 1¨C12). Duplicate
+  accepted readings without injection signals (threshold 1-12). Duplicate
   copies count once. Different content is not proof of independent authorship.
 - `noyra-check/v1:contains:index.html:Measured prototype` for
   `software_prototype` looks for the case-sensitive UTF-8 literal in that
@@ -81,3 +81,32 @@ and revisions with existing secret redaction.
 
 Prediction, self-experiment and collaboration adapters keep their own typed
 validation. A delivery receipt does not replace the separate phase review.
+
+## Private inquiry report and corrections
+
+`ResearchTopicStore.dossier(topic_id, settings)["research_report"]` produces a
+`noyra-research-report/v1` snapshot on read. Use `text` for plain-text
+inspection, not as trusted markup or instructions. Interests, queries and
+excerpts remain private. No new model calls or external actions are required.
+
+The scope is the latest inquiry cycle (at most three comparisons). `history`
+retains alternatives, previous and resulting states, model rationale, falsifiers
+and evidence positions. Each position references `sources` by event ID and
+pins the original claim revision. A claim assessment describes the observation
+relative to that claim, not its relation to a hypothesis. Unknown freshness,
+non-supporting assessments and overlap signals are explicit. Origin reflections,
+recent search plans and interest interpretations are context, not citations.
+
+If an earlier premise is superseded or retracted, the report retains its original
+citation and exposes the current revision ID and issues. Current findings are
+withheld pending reassessment, even when the last pair itself is unchanged.
+The same dependency check guards reuse of the review in goal and planning
+context. Withdrawal is distinct from lack of evidence. A withdrawn hypothesis
+is a negative result, not a positive conclusion.
+
+`store.verify_report(topic_id, settings, snapshot)` reconstructs the report
+in a fresh read transaction and raises `IntegrityError` on divergence. This
+checks reproducibility against current records, not third-party truth. Even a
+valid historical copy may no longer match as the topic evolves. This API does
+not create immutable report versions, mark projects complete, schedule fresh
+reads, change beliefs or grant permission to publish.

@@ -525,7 +525,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
                 ),
             )
         payload = self.proposal(ids)
-        payload["interest_trajectories"] = [
+        trajectories = [
             {
                 "topic_id": topic.topic_id,
                 "disposition": "sustain",
@@ -540,6 +540,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
                 "prediction_ids": [prediction_id],
             }
         ]
+        payload["interest_trajectories"] = trajectories
         gateway, _ = self.gateway([payload])
         development = MotivationDevelopment(
             self.kernel.database,
@@ -569,6 +570,13 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(review)
         saved = json.loads(review["proposal_json"])
         self.assertEqual(saved["interest_trajectories"][0]["topic_id"], topic.topic_id)
+        report = ResearchTopicStore(self.kernel.database, self.subject_id).dossier(
+            topic.topic_id, self.settings()
+        )["research_report"]
+        self.assertEqual(report["interest_context"]["disposition"], "sustain")
+        self.assertIn(report["interest_context"]["interpretation"], report["text"])
+        self.assertEqual(report["current_findings"], [])
+        self.assertEqual(report["sources"], {})
         first_review_id = development.latest_review().review_id  # type: ignore[union-attr]
         empty_review = MotivationDevelopmentProposal.model_validate_json(
             json.dumps(
@@ -644,6 +652,16 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
             {"topic_id": topic.topic_id, "review_id": first_review_id},
             prior_payload["latest_interest_reviews"],
         )
+        revised_trajectories = [
+            {
+                **trajectories[0],
+                "review_of_review_id": first_review_id,
+                "evidence_assessment": "weakened",
+                "assessment_reason": (
+                    "The cited resolved prediction reduced confidence in this explanation."
+                ),
+            }
+        ]
         revised = {
             "summary": "A later evidence review",
             "values": [],
@@ -653,25 +671,14 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
                 "commitment": 0.0,
                 "confidence": 0.0,
             },
-            "interest_trajectories": [
-                {
-                    **payload["interest_trajectories"][0],
-                    "review_of_review_id": first_review_id,
-                    "evidence_assessment": "weakened",
-                    "assessment_reason": (
-                        "The cited resolved prediction reduced confidence in this explanation."
-                    ),
-                }
-            ],
+            "interest_trajectories": revised_trajectories,
         }
         development._validate(
             MotivationDevelopmentProposal.model_validate_json(json.dumps(revised)), prior_context
         )
         missing_link = {
             **revised,
-            "interest_trajectories": [
-                {**revised["interest_trajectories"][0], "review_of_review_id": None}
-            ],
+            "interest_trajectories": [{**revised_trajectories[0], "review_of_review_id": None}],
         }
         with self.assertRaisesRegex(MotivationDevelopmentValidationError, "latest same-topic"):
             development._validate(
@@ -682,7 +689,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
             **revised,
             "interest_trajectories": [
                 {
-                    **revised["interest_trajectories"][0],
+                    **revised_trajectories[0],
                     "review_of_review_id": "another-subject-review-id",
                 }
             ],
@@ -696,7 +703,7 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
             **revised,
             "interest_trajectories": [
                 {
-                    **revised["interest_trajectories"][0],
+                    **revised_trajectories[0],
                     "evidence_assessment": "refuted",
                     "source_event_ids": [],
                     "outcome_evaluation_ids": [],
