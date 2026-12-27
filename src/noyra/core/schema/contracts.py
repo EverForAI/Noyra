@@ -246,4 +246,3 @@ def _canonical_schema_sql(source: str) -> str:
             index += 1
         tokens.append(source[start:index])
     return "\x1f".join(tokens)
-

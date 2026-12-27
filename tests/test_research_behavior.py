@@ -41,7 +41,9 @@ class ResearchBehaviorTests(unittest.TestCase):
             ],
         )
 
-        def verify(_db, _subject, row):
+        def verify(
+            _db: sqlite3.Connection, _subject: str, row: sqlite3.Row
+        ) -> list[dict[str, str]]:
             if row["research_id"] == "later":
                 return [{"observation_id": "o"}]
             raise IntegrityError("invalid research receipt")

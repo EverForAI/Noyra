@@ -148,8 +148,10 @@ async def test_agenda_discovery_reads_existing_candidates_in_batches_without_rew
 
     monkeypatch.setattr(case.kernel.database, "_connect", connect)
     thought._refresh_agenda()
-    probes = [q for q in queries if "JOIN thought_agenda_items a" in q]
+    # Inactive-topic maintenance also joins the agenda, but by agenda_id.
+    probes = [q for q in queries if "FROM wanted w JOIN thought_agenda_items a" in q]
     assert len(probes) == 1
+    assert all(str(candidate["source_id"]) in probes[0] for candidate in candidates)
     assert not any(
         q.lstrip()
         .upper()
