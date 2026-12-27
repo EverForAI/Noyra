@@ -1551,7 +1551,8 @@ class AutonomousProjectManager:
             ).fetchall()
             execution_rows = connection.execute(
                 "SELECT execution_id, phase_id, execution_type, status, result_hash, "
-                "artifact_hash, acceptance_json, completed_at FROM autonomous_project_executions "
+                "artifact_hash, acceptance_json, error_code, completed_at "
+                "FROM autonomous_project_executions "
                 "WHERE subject_id = ? AND project_id = ? "
                 "ORDER BY created_at DESC, execution_id DESC LIMIT 8",
                 (self.subject_id, project.project_id),
@@ -1565,6 +1566,21 @@ class AutonomousProjectManager:
                 "project review execution acceptance",
                 item["execution_id"],
             )
+            # Do not replay raw external excerpts or model claims as review instructions.
+            if item["execution_type"] in {
+                "research_note",
+                "knowledge_collection",
+                "software_prototype",
+            }:
+                acceptance = item["acceptance"]
+                if isinstance(acceptance, dict):
+                    evidence = acceptance.get("evidence")
+                    if isinstance(evidence, dict):
+                        acceptance["evidence"] = {
+                            k: evidence[k]
+                            for k in ("research_id", "result_count", "status", "wait_result")
+                            if k in evidence
+                        }
             executions.append(item)
         from .execution_recovery import read_release
 
@@ -1621,6 +1637,11 @@ class AutonomousProjectManager:
             "two to eight ordered phases, measurable acceptance criteria, and a conservative "
             "resource envelope within the supplied hard limits. Prefer a research, prediction, "
             "knowledge, small software prototype, self-development, or collaboration project. "
+            "For measurable phase acceptance include a separate exact criterion: "
+            "research_note or knowledge_collection: noyra-check/v1:distinct-content:1 "
+            "(choose a feasible count 1-12 of different accepted contents, not publishers); "
+            "software_prototype: noyra-check/v1:contains:index.html:Expected title "
+            "(substitute the output path and literal, minimum three characters). "
             "Do not assume unavailable permissions, money, credentials, hosting, publishing, "
             "wallet access, shell access, or human labor. Large ideas must become an investigation "
             "or prototype. Use only supplied IDs. Return only the requested structured object."
@@ -1642,6 +1663,8 @@ class AutonomousProjectManager:
             "never proves success or orders a retry. "
             "Choose activate, continue, complete_phase, scale_down, pause, abandon, request_help, "
             "or wait. Do not claim a phase complete without supplied durable evidence. "
+            "Delivery indices are zero-based. Unmeasured criteria need separate evidence. "
+            "Readings do not prove conclusions; static checks do not prove runtime behavior. "
             "Do not increase any resource budget. Help must identify one concrete missing input. "
             "Its public summary should state the question, public-safe approaches actually tried, "
             "and what help is needed, without private identifiers, conversations or credentials. "
@@ -1694,6 +1717,13 @@ class AutonomousProjectManager:
             )
         if len(proposal.phases) > self.settings.max_project_phases:
             raise AutonomousProjectValidationError("project has too many phases")
+        from .execution import delivery_rules
+
+        try:
+            for phase in proposal.phases:
+                delivery_rules(phase.output_type, phase.acceptance_criteria)
+        except ValueError as error:
+            raise AutonomousProjectValidationError("invalid phase delivery rule") from error
         if proposal.project_type == "software_prototype":
             writes = int(proposal.budget.max_storage_bytes) > 0
             if writes and not self._has_capability("filesystem_write"):
