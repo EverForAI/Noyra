@@ -129,3 +129,24 @@ resolved. `pending_report_reassessments()` exposes the queue for autonomous
 scheduling policy; `resolve_report_reassessment()` is an explicit resolution
 marker and does not itself assert that new evidence exists. A later snapshot
 must be generated from the current records before a request is resolved.
+
+## Version comparison and autonomous re-assessment governance
+
+Schema 136 adds an append-only `research_report_diffs` record for every
+successive report version. `ResearchTopicStore.report_diffs()` exposes a
+deterministic comparison of sources, invalidations/restorations, finding state
+changes, suspended findings, new questions, and follow-on topics. It never
+interprets a model explanation as evidence and never treats a temporary
+`requires_reassessment` view as a retraction.
+
+Pending re-assessments now pass through an explicit governance record. The
+runtime checks subject and topic binding, report freshness, topic state, model
+budget, settings, and the existing goal links before it can select a candidate.
+`select_for_research` is only an input to normal topic/goal governance; it does
+not activate a goal, dispatch a search, or spend a budget. `defer` and
+`abandon` are durable decisions with reason, resource context, and a hash.
+Decisions and diffs are append-only and tampering fails closed. The autonomous
+thought refresh rotates through previously compared topics and revisits at most
+one bounded candidate per refresh, so one stale report cannot monopolize the
+research loop. Governance context receives selected candidates as optional
+inputs and retains the existing isolated-goal guard.

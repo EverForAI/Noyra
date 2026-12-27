@@ -581,6 +581,11 @@ class IntrinsicThought:
                 self.database, self.subject_id, clock=lambda: now
             )
             topics.sync_goals(connection)
+            from .research_report import ResearchReportStore
+
+            reports = ResearchReportStore(self.database, self.subject_id)
+            reports.refresh_next(connection, self.settings, now)
+            reports.review_due(connection, self.settings, now)
             candidates = self._agenda_candidates(connection=connection)
             unique: dict[tuple[str, str], dict[str, Any]] = {}
             for candidate in candidates:

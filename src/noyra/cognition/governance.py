@@ -463,6 +463,15 @@ class GoalGovernance:
                 "ORDER BY p.updated_at DESC LIMIT 8",
                 (self.subject_id,),
             ).fetchall()
+            from .research_report import ResearchReportStore
+
+            reviews = (
+                []
+                if isolated
+                else ResearchReportStore(self.database, self.subject_id).selected(
+                    connection, self.settings
+                )
+            )
         context: dict[str, Any] = {
             "current_focus": None
             if latest is None
@@ -491,6 +500,8 @@ class GoalGovernance:
             "autonomous_projects": [dict(row) for row in project_rows],
             "recent_events": [dict(row) for row in event_rows],
         }
+        if reviews:
+            context["optional_reassessments"] = reviews
         if trigger is not None:
             context["world_trigger"] = {"goal_id": isolated, "event_id": trigger["event_id"]}
         recall_query = self._memory_recall_query(goals)
@@ -565,7 +576,9 @@ class GoalGovernance:
 
     def _trim_context(self, context: dict[str, Any]) -> None:
         while len(canonical_json(context)) > self.settings.max_goal_governance_context_chars:
-            if len(context["recent_events"]) > 1:
+            if context.get("optional_reassessments"):
+                context["optional_reassessments"].pop()
+            elif len(context["recent_events"]) > 1:
                 context["recent_events"].pop()
             elif context["affect"]:
                 context["affect"].pop()

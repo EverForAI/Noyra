@@ -1057,7 +1057,7 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         # testing a later correction.
         first_report_version = store.snapshot_report(topic.topic_id, self.settings())
         self.assertEqual(first_report_version["status"], "reviewed")
-        self.assertEqual(len(store.report_versions(topic.topic_id)), 1)
+        self.assertEqual(len(store.report_versions(topic.topic_id)), 3)
 
         # Later judgments inherit the first comparison. A correction to its
         # evidence must retire the derived finding without erasing its history.
@@ -1079,6 +1079,54 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["status"], "pending")
         self.assertEqual(pending[0]["report_id"], second_report_version["report_id"])
+        from noyra.cognition.research_report import ResearchReportStore
+
+        reports = ResearchReportStore(db, self.subject_id)
+        rid = pending[0]["request_id"]
+        transitions = store.report_diffs(topic.topic_id)
+        self.assertEqual(len(transitions), 3)
+        self.assertEqual(transitions[1]["diff"]["findings"]["changes"][0]["kind"], "withdrawn")
+        delta = transitions[-1]
+        self.assertEqual(delta["from_report_id"], first_report_version["report_id"])
+        self.assertIn(first["event_id"], delta["diff"]["sources"]["invalidated"])
+        self.assertTrue(delta["diff"]["findings"]["suspended"])
+        self.assertFalse(delta["diff"]["findings"]["changes"])
+        self.assertEqual(
+            store.snapshot_report(topic.topic_id, self.settings()), second_report_version
+        )
+        self.assertEqual(store.pending_report_reassessments(), pending)
+        with self.assertRaises(IntegrityError):
+            ResearchTopicStore(db, "other").govern_reassessment(rid, self.settings())
+        with self.assertRaises(sqlite3.IntegrityError), db.transaction() as conn:
+            conn.execute("UPDATE research_report_reassessments SET status='resolved'")
+        with self.assertRaises(sqlite3.IntegrityError), db.transaction() as conn:
+            conn.execute("UPDATE research_report_diffs SET diff_json='{}'")
+        # Roll back alternate decisions on the same real, invalidated report.
+        for choice in ["abandon", "select_for_research"]:
+            with self.assertRaisesRegex(RuntimeError, "rollback"), db.transaction() as conn:
+                reports.decide(conn, rid, self.settings(), self.clock_value, "defer", "wait")
+                reports.review_due(conn, self.settings(), self.clock_value)
+                self.assertFalse(reports.selected(conn, self.settings()))
+                if choice == "abandon":
+                    reports.decide(conn, rid, self.settings(), self.clock_value, choice, "retire")
+                else:
+                    later = (
+                        datetime.fromisoformat(self.clock_value) + timedelta(days=2)
+                    ).isoformat()
+                    reports.review_due(conn, self.settings(), later)
+                    reports.review_due(conn, self.settings(), later)
+                self.assertEqual(
+                    len(reports.selected(conn, self.settings())), int(choice != "abandon")
+                )
+                self.assertEqual(
+                    conn.execute("SELECT count(*) FROM research_report_decisions").fetchone()[0], 2
+                )
+                self.assertFalse(conn.execute("SELECT 1 FROM actions").fetchone())
+                raise RuntimeError("rollback")
+        with self.assertRaises(IntegrityError):
+            store.govern_reassessment(
+                rid, self.settings(enabled=False), decision="select_for_research", reason="blocked"
+            )
         store.resolve_report_reassessment(pending[0]["request_id"], now=self.clock_value)
         self.assertEqual(store.pending_report_reassessments(topic.topic_id), [])
         assert second_report_version["report_id"]

@@ -341,5 +341,72 @@ ON research_report_reassessments BEGIN
 CREATE TRIGGER IF NOT EXISTS prevent_research_report_reassessment_delete
 BEFORE DELETE ON research_report_reassessments BEGIN
  SELECT RAISE(ABORT,'research report reassessments are append-only'); END;
-"""
+""",
+    136: r"""
+CREATE TABLE IF NOT EXISTS research_report_cursor (
+    subject_id TEXT PRIMARY KEY REFERENCES subject_identity(subject_id),
+    last_topic TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_report_review_topics
+ ON research_topic_links(subject_id,link_type,topic_id);
+CREATE TABLE IF NOT EXISTS research_report_diffs (
+    diff_id TEXT PRIMARY KEY,
+    subject_id TEXT NOT NULL REFERENCES subject_identity(subject_id),
+    topic_id TEXT NOT NULL REFERENCES research_topics(topic_id),
+    from_report_id TEXT NOT NULL REFERENCES research_report_versions(report_id),
+    to_report_id TEXT NOT NULL REFERENCES research_report_versions(report_id),
+    diff_hash TEXT NOT NULL CHECK(length(diff_hash)=64),
+    diff_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(from_report_id,to_report_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_report_diff_target
+ ON research_report_diffs(to_report_id);
+CREATE INDEX IF NOT EXISTS idx_research_report_diffs_topic
+ ON research_report_diffs(subject_id,topic_id,created_at,diff_id);
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_diff_update
+BEFORE UPDATE ON research_report_diffs BEGIN
+ SELECT RAISE(ABORT,'research report diffs are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_diff_delete
+BEFORE DELETE ON research_report_diffs BEGIN
+ SELECT RAISE(ABORT,'research report diffs are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS research_report_decisions (
+    sequence INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES research_report_reassessments(request_id),
+    decision TEXT NOT NULL CHECK(decision IN ('defer','select_for_research','abandon','resolve')),
+    reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 2000),
+    context_json TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    decision_hash TEXT NOT NULL UNIQUE CHECK(length(decision_hash)=64)
+);
+CREATE INDEX IF NOT EXISTS idx_report_decisions_request
+ ON research_report_decisions(request_id,sequence);
+CREATE TRIGGER IF NOT EXISTS prevent_report_decision_update
+ BEFORE UPDATE ON research_report_decisions BEGIN
+ SELECT RAISE(ABORT,'report decisions are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_report_decision_delete
+ BEFORE DELETE ON research_report_decisions BEGIN
+ SELECT RAISE(ABORT,'report decisions are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS guard_report_decision
+ BEFORE INSERT ON research_report_decisions
+WHEN NOT EXISTS (SELECT 1 FROM research_report_reassessments
+ WHERE request_id=NEW.request_id AND status IN ('pending','deferred')) BEGIN
+ SELECT RAISE(ABORT,'closed reassessment'); END;
+CREATE TRIGGER IF NOT EXISTS apply_report_decision
+ AFTER INSERT ON research_report_decisions BEGIN
+ UPDATE research_report_reassessments SET
+ status=CASE WHEN NEW.decision='defer' THEN 'deferred' ELSE 'resolved' END,
+ resolved_at=CASE WHEN NEW.decision!='defer' THEN NEW.decided_at END
+ WHERE request_id=NEW.request_id; END;
+CREATE TRIGGER IF NOT EXISTS guard_report_queue
+ BEFORE UPDATE OF request_id,status,resolved_at
+ON research_report_reassessments WHEN NEW.request_id!=OLD.request_id OR NOT EXISTS (
+ SELECT 1 FROM research_report_decisions d WHERE d.request_id=OLD.request_id
+ AND d.sequence=(SELECT max(sequence) FROM research_report_decisions
+ WHERE request_id=OLD.request_id)
+ AND NEW.status=CASE WHEN d.decision='defer' THEN 'deferred' ELSE 'resolved' END
+ AND NEW.resolved_at IS CASE WHEN d.decision!='defer' THEN d.decided_at END)
+BEGIN SELECT RAISE(ABORT,'invalid reassessment transition'); END;
+""",
 }

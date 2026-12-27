@@ -10,7 +10,8 @@ from noyra.core.types import canonical_json, content_hash, new_id, strict_json_l
 from noyra.world.store import ObservationStore, WorldClaimStore
 from noyra.world.types import ClaimEvidenceAssessment
 
-from . import inquiry, research_topics
+from . import inquiry, research_topics, topic_evidence
+from .settings import CognitionSettings
 
 
 def _citation(
@@ -274,6 +275,82 @@ def _render(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def compare_reports(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Compare usable judgments only. Suspension is not a substantive retraction."""
+    if old["topic_id"] != new["topic_id"]:
+        raise IntegrityError("report comparison crosses topics")
+    a, b = old["sources"], new["sources"]
+    left, right = ({f["slot"]: f for f in r["current_findings"]} for r in (old, new))
+    shared = sorted(left.keys() & right.keys())
+    changes = []
+    for key in shared:
+        before, after = left[key], right[key]
+        if before == after:
+            continue
+        state = after["state"]
+        kind = (
+            "replaced"
+            if before["statement"] != after["statement"]
+            else (
+                "revised"
+                if before["state"] == state
+                else {
+                    "provisional": "strengthened",
+                    "weakened": "weakened",
+                    "withdrawn": "withdrawn",
+                }.get(state, "changed")
+            )
+        )
+        changes.append(
+            dict(
+                slot=key,
+                kind=kind,
+                before=before["state"],
+                after=state,
+                previous_citations=before["citations"],
+                citations=after["citations"],
+            )
+        )
+
+    def questions(r: dict[str, Any]) -> set[str]:
+        return {h["next_question"] for h in r["history"] if h["next_question"]}
+
+    body = dict(
+        format="noyra-research-report-diff/v1",
+        topic_id=new["topic_id"],
+        from_report_hash=old["report_hash"],
+        to_report_hash=new["report_hash"],
+        status_change=[old["status"], new["status"]],
+        sources=dict(
+            added=sorted(b.keys() - a.keys()),
+            removed=sorted(a.keys() - b.keys()),
+            changed=[e for e in sorted(a.keys() & b.keys()) if a[e] != b[e]],
+            invalidated={
+                e: b[e]["issues"]
+                for e in sorted(b)
+                if b[e]["issues"] and not a.get(e, {}).get("issues")
+            },
+            restored=sorted(
+                e for e in a.keys() & b.keys() if a[e]["issues"] and not b[e]["issues"]
+            ),
+        ),
+        findings=dict(
+            added=sorted(right.keys() - left.keys()),
+            removed=sorted(left.keys() - right.keys()),
+            changes=changes,
+            suspended=sorted(left) if new["status"] == "requires_reassessment" else [],
+        ),
+        uncertainties={
+            k: [old["uncertainties"][k], v]
+            for k, v in new["uncertainties"].items()
+            if old["uncertainties"][k] != v
+        },
+        new_questions=sorted(questions(new) - questions(old)),
+        new_follow_on_topics=sorted(set(new["follow_on_topics"]) - set(old["follow_on_topics"])),
+    )
+    return {**body, "diff_hash": content_hash(body)}
+
+
 class ResearchReportStore:
     """Append-only report versions and explicit, non-dispatching re-assessment work."""
 
@@ -289,93 +366,144 @@ class ResearchReportStore:
             raise IntegrityError("research report hash mismatch")
         return body
 
+    def _read(self, row: Any) -> dict[str, Any]:
+        if not row or row["subject_id"] != self.subject_id:
+            raise IntegrityError("report unavailable")
+        report = strict_json_loads(row["report_json"])
+        if (
+            not isinstance(report, dict)
+            or report.get("format") != "noyra-research-report/v1"
+            or any(
+                report.get(k) != row[k]
+                for k in ("report_hash", "topic_id", "topic_revision", "status")
+            )
+        ):
+            raise IntegrityError("inconsistent report version")
+        self._body(report)
+        return report
+
+    def _head(self, db: Any, topic_id: str) -> Any:
+        return db.execute(
+            "SELECT * FROM research_report_versions WHERE subject_id=? AND topic_id=? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (self.subject_id, topic_id),
+        ).fetchone()
+
+    def _live(self, db: Any, topic: Any, settings: CognitionSettings) -> dict[str, Any]:
+        dossier = topic_evidence.dossier(db, self.subject_id, topic, settings)
+        return build_report(self.database, db, self.subject_id, topic, dossier)
+
     def snapshot(
-        self, topic_id: str, report: dict[str, Any], *, now: str | None = None
+        self, topic_id: str, settings: CognitionSettings, *, now: str | None = None
     ) -> dict[str, Any]:
-        body = self._body(report)
-        if body.get("topic_id") != topic_id or body.get("format") != "noyra-research-report/v1":
-            raise IntegrityError("research report topic binding is invalid")
-        created_at = now or utc_now()
-        with self.database.transaction() as connection:
-            topic = connection.execute(
-                "SELECT topic_id,subject_id,current_revision FROM research_topics "
-                "WHERE topic_id=? AND subject_id=?",
-                (topic_id, self.subject_id),
-            ).fetchone()
-            if topic is None or int(topic["current_revision"]) != int(body["topic_revision"]):
-                raise IntegrityError("research report topic revision is stale")
-            previous = connection.execute(
-                "SELECT report_id FROM research_report_versions WHERE subject_id=? AND topic_id=? "
-                "ORDER BY created_at DESC,report_id DESC LIMIT 1",
+        from .topic_system import ResearchTopicStore
+
+        with self.database.transaction() as db:
+            topic = ResearchTopicStore(self.database, self.subject_id)._get(db, topic_id)
+            return self._save(db, self._live(db, topic, settings), now or utc_now())
+
+    def _save(self, db: Any, report: dict[str, Any], stamp: str) -> dict[str, Any]:
+        topic_id = report["topic_id"]
+        previous = self._head(db, topic_id)
+        existing = db.execute(
+            "SELECT * FROM research_report_versions WHERE subject_id=? AND topic_id=? "
+            "AND report_hash=?",
+            (self.subject_id, topic_id, report["report_hash"]),
+        ).fetchone()
+        if existing:
+            self._read(existing)
+            return dict(existing)
+        rid = new_id("rreport")
+        db.execute(
+            "INSERT INTO research_report_versions VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                rid,
+                self.subject_id,
+                topic_id,
+                report["topic_revision"],
+                report["report_hash"],
+                canonical_json(report),
+                report["status"],
+                previous["report_id"] if previous else None,
+                stamp,
+            ),
+        )
+        if previous:
+            diff = compare_reports(self._read(previous), report)
+            db.execute(
+                "INSERT INTO research_report_diffs VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    new_id("rdiff"),
+                    self.subject_id,
+                    topic_id,
+                    previous["report_id"],
+                    rid,
+                    diff["diff_hash"],
+                    canonical_json(diff),
+                    stamp,
+                ),
+            )
+        if report["status"] == "requires_reassessment":
+            db.execute(
+                "INSERT INTO research_report_reassessments VALUES(?,?,?,?,?,'pending',?,NULL)",
+                (new_id("rrequest"), self.subject_id, topic_id, rid, REASON, stamp),
+            )
+        return dict(self._head(db, topic_id))
+
+    def versions(self, topic_id: str) -> list[dict[str, Any]]:
+        with self.database.read_transaction() as db:
+            rows = db.execute(
+                "SELECT * FROM research_report_versions WHERE subject_id=? AND topic_id=? "
+                "ORDER BY rowid",
                 (self.subject_id, topic_id),
-            ).fetchone()
-            existing = connection.execute(
-                "SELECT * FROM research_report_versions "
-                "WHERE subject_id=? AND topic_id=? AND report_hash=?",
-                (self.subject_id, topic_id, report["report_hash"]),
-            ).fetchone()
-            report_id = str(existing["report_id"]) if existing else new_id("rreport")
-            if existing is None:
-                connection.execute(
-                    """INSERT INTO research_report_versions(
-                    report_id,subject_id,topic_id,topic_revision,report_hash,report_json,status,
-                    supersedes_report_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
-                    (
-                        report_id,
-                        self.subject_id,
-                        topic_id,
-                        body["topic_revision"],
-                        report["report_hash"],
-                        canonical_json(report),
-                        body["status"],
-                        None if previous is None else previous["report_id"],
-                        created_at,
-                    ),
-                )
-            if body["status"] == "requires_reassessment":
-                connection.execute(
-                    """INSERT OR IGNORE INTO research_report_reassessments(
-                    request_id,subject_id,topic_id,report_id,reason,status,created_at,resolved_at)
-                    VALUES(?,?,?,?,?,'pending',?,NULL)""",
-                    (
-                        new_id("rrequest"),
-                        self.subject_id,
-                        topic_id,
-                        report_id,
-                        "research report evidence or context changed",
-                        created_at,
-                    ),
-                )
-            return dict(
-                connection.execute(
-                    "SELECT * FROM research_report_versions WHERE report_id=?", (report_id,)
+            ).fetchall()
+            for row in rows:
+                self._read(row)
+            return [dict(r) for r in rows]
+
+    def load(self, report_id: str) -> dict[str, Any]:
+        with self.database.read_transaction() as db:
+            return self._read(
+                db.execute(
+                    "SELECT * FROM research_report_versions WHERE subject_id=? AND report_id=?",
+                    (self.subject_id, report_id),
                 ).fetchone()
             )
 
-    def versions(self, topic_id: str) -> list[dict[str, Any]]:
-        with self.database.read_transaction() as connection:
-            rows = connection.execute(
-                "SELECT * FROM research_report_versions WHERE subject_id=? AND topic_id=? "
-                "ORDER BY created_at,report_id",
-                (self.subject_id, topic_id),
-            ).fetchall()
-            return [dict(row) for row in rows]
+    def _diff(self, db: Any, row: Any) -> dict[str, Any] | None:
+        parent = row["supersedes_report_id"]
+        if not parent:
+            return None
+        old = db.execute(
+            "SELECT * FROM research_report_versions WHERE report_id=?", (parent,)
+        ).fetchone()
+        expected = compare_reports(self._read(old), self._read(row))
+        stored = db.execute(
+            "SELECT * FROM research_report_diffs WHERE to_report_id=?", (row["report_id"],)
+        ).fetchall()
+        # Legacy v135 pairs have no materialized comparison.
+        if stored and (
+            len(stored) != 1
+            or stored[0]["subject_id"] != self.subject_id
+            or stored[0]["topic_id"] != row["topic_id"]
+            or stored[0]["from_report_id"] != parent
+            or stored[0]["diff_hash"] != expected["diff_hash"]
+            or stored[0]["diff_json"] != canonical_json(expected)
+        ):
+            raise IntegrityError("invalid report comparison")
+        return dict(from_report_id=parent, to_report_id=row["report_id"], diff=expected)
 
-    def load(self, report_id: str) -> dict[str, Any]:
-        with self.database.read_transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM research_report_versions WHERE subject_id=? AND report_id=?",
-                (self.subject_id, report_id),
-            ).fetchone()
-        if row is None:
-            raise IntegrityError("research report version is unavailable")
-        report = strict_json_loads(row["report_json"])
-        if not isinstance(report, dict):
-            raise IntegrityError("research report version is not an object")
-        if report.get("report_hash") != row["report_hash"]:
-            raise IntegrityError("stored research report hash mismatch")
-        self._body(report)
-        return report
+    def diffs(self, topic_id: str) -> list[dict[str, Any]]:
+        with self.database.read_transaction() as db:
+            return [
+                d
+                for r in db.execute(
+                    "SELECT * FROM research_report_versions WHERE subject_id=? AND topic_id=? "
+                    "ORDER BY rowid",
+                    (self.subject_id, topic_id),
+                )
+                if (d := self._diff(db, r))
+            ]
 
     def pending_reassessments(self, *, topic_id: str | None = None) -> list[dict[str, Any]]:
         with self.database.read_transaction() as connection:
@@ -392,18 +520,258 @@ class ResearchReportStore:
                     "AND status='pending' ORDER BY created_at,request_id",
                     (self.subject_id, topic_id),
                 ).fetchall()
-            return [dict(row) for row in rows]
+            return [dict(self._request(connection, row["request_id"])[0]) for row in rows]
 
-    def resolve_reassessment(self, request_id: str, *, now: str | None = None) -> None:
-        with self.database.transaction() as connection:
-            row = connection.execute(
-                "SELECT * FROM research_report_reassessments WHERE subject_id=? AND request_id=?",
-                (self.subject_id, request_id),
-            ).fetchone()
-            if row is None:
-                raise IntegrityError("research reassessment request is unavailable")
-            connection.execute(
-                "UPDATE research_report_reassessments SET status='resolved',resolved_at=? "
-                "WHERE subject_id=? AND request_id=? AND status='pending'",
-                (now or utc_now(), self.subject_id, request_id),
+    def _request(self, db: Any, rid: str) -> tuple[Any, dict[str, Any], Any]:
+        q = db.execute(
+            "SELECT * FROM research_report_reassessments WHERE subject_id=? AND request_id=?",
+            (self.subject_id, rid),
+        ).fetchone()
+        if not q or q["reason"] != REASON:
+            raise IntegrityError("unavailable reassessment")
+        row = db.execute(
+            "SELECT * FROM research_report_versions WHERE report_id=?", (q["report_id"],)
+        ).fetchone()
+        report = self._read(row)
+        if (
+            report["topic_id"] != q["topic_id"]
+            or report["status"] != "requires_reassessment"
+            or row["created_at"] != q["created_at"]
+        ):
+            raise IntegrityError("invalid reassessment binding")
+        self._diff(db, row)
+        last = db.execute(
+            "SELECT * FROM research_report_decisions WHERE request_id=? ORDER BY "
+            "sequence DESC LIMIT 1",
+            (rid,),
+        ).fetchone()
+        if last:
+            payload = dict(last)
+            payload.pop("sequence")
+            digest = payload.pop("decision_hash")
+            ctx = strict_json_loads(last["context_json"])
+            deferred = last["decision"] == "defer"
+            if (
+                content_hash(payload) != digest
+                or ctx["report_hash"] != report["report_hash"]
+                or ctx["subject_id"] != self.subject_id
+                or q["status"] != ("deferred" if deferred else "resolved")
+                or q["resolved_at"] != (None if deferred else last["decided_at"])
+            ):
+                raise IntegrityError("inconsistent reassessment decision")
+        return q, report, last
+
+    def decide(
+        self,
+        db: Any,
+        rid: str,
+        settings: CognitionSettings,
+        stamp: str,
+        decision: str | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        from .topic_system import ResearchTopicStore
+
+        q, report, last = self._request(db, rid)
+        if q["status"] == "resolved":
+            if last and last["decision"] == decision and last["reason"] == reason:
+                return dict(last)
+            raise IntegrityError("closed reassessment")
+        tid = q["topic_id"]
+        topic = ResearchTopicStore(self.database, self.subject_id)._get(db, tid)
+        current = self._head(db, tid)["report_id"] == q["report_id"]
+        terminal = topic["status"] in {"withdrawn", "completed", "evolving"}
+        if current and not terminal and decision in (None, "select_for_research"):
+            live = self._live(db, topic, settings)
+            current = live["report_hash"] == report["report_hash"]
+            if not current and decision is None:
+                self._save(db, live, stamp)
+        used = db.execute(
+            "SELECT count(*) FROM model_calls WHERE subject_id=? AND purpose LIKE "
+            "'research_%' AND substr(created_at,1,10)=?",
+            (self.subject_id, stamp[:10]),
+        ).fetchone()[0]
+        goals = [
+            dict(g)
+            for g in db.execute(
+                "SELECT goal_id,status,priority FROM goals WHERE subject_id=? AND goal_id IN "
+                "(SELECT target_id FROM research_topic_links WHERE subject_id=? AND "
+                "topic_id=? AND link_type='goal')",
+                (self.subject_id, self.subject_id, tid),
             )
+        ]
+        interest = (report["interest_context"] or {}).get("disposition")
+        context = dict(
+            subject_id=self.subject_id,
+            topic_id=tid,
+            topic_status=topic["status"],
+            revision=topic["current_revision"],
+            report_hash=report["report_hash"],
+            invalidated=report["invalidated_events"],
+            interest=interest,
+            goals=goals,
+            gain=topic["information_gain"],
+            cost=topic["resource_cost"],
+            calls_used=used,
+            limit=settings.max_research_model_calls_per_day,
+            enabled=settings.enabled,
+        )
+        eligible = (
+            current
+            and not terminal
+            and settings.enabled
+            and used < settings.max_research_model_calls_per_day
+            and topic["status"] != "paused"
+            and all(g["status"] in ("active", "candidate") for g in goals)
+        )
+        if decision is None:
+            if terminal or not current:
+                decision, reason = "abandon", "Topic closed or report superseded"
+            elif interest == "release":
+                decision, reason = "abandon", "Interest released; no change to existing goals"
+            elif not eligible:
+                decision, reason = "defer", "Resource or goal constraints"
+            elif (
+                interest in {"sustain", "reconsider"}
+                or any(g["status"] == "active" for g in goals)
+                or (not interest and topic["information_gain"] > topic["resource_cost"])
+            ):
+                decision, reason = (
+                    "select_for_research",
+                    "Sustained interest, active goal or prior net information gain",
+                )
+            else:
+                decision, reason = "defer", "Insufficient current interest or expected gain"
+        if decision == "select_for_research" and not eligible:
+            raise IntegrityError("ineligible reassessment")
+        if (
+            decision not in {"defer", "abandon", "select_for_research", "resolve"}
+            or not reason.strip()
+            or len(reason) > 2000
+        ):
+            raise ValueError("invalid reassessment decision")
+        payload = dict(
+            request_id=rid,
+            decision=decision,
+            reason=reason,
+            context_json=canonical_json(context),
+            decided_at=stamp,
+        )
+        if last and all(last[k] == v for k, v in payload.items()):
+            return dict(last)
+        payload["decision_hash"] = content_hash(payload)
+        cursor = db.execute(
+            "INSERT INTO research_report_decisions(request_id,decision,reason,"
+            "context_json,decided_at,decision_hash) VALUES(:request_id,:decision,:reason,"
+            ":context_json,:decided_at,:decision_hash)",
+            payload,
+        )
+        return dict(sequence=cursor.lastrowid, **payload)
+
+    def refresh_next(self, db: Any, settings: CognitionSettings, now: str) -> None:
+        """Rotate through previously compared topics, including pre-migration ones."""
+        from .topic_system import ResearchTopicStore
+
+        if not available(db):
+            return
+        cursor = db.execute(
+            "SELECT last_topic FROM research_report_cursor WHERE subject_id=?", (self.subject_id,)
+        ).fetchone()
+        for start in [cursor[0], ""] if cursor else [""]:
+            row = db.execute(
+                "SELECT topic_id FROM research_topic_links WHERE subject_id=? "
+                "AND link_type='hypothesis' AND topic_id>? ORDER BY topic_id LIMIT 1",
+                (self.subject_id, start),
+            ).fetchone()
+            if row:
+                break
+        if not row:
+            return
+        tid = row[0]
+        topic = ResearchTopicStore(self.database, self.subject_id)._get(db, tid)
+        live = self._live(db, topic, settings)
+        head = self._head(db, tid)
+        old = self._read(head) if head else {}
+        # Do not generate a new delivery for every planner call or passing thought.
+        # Admission of a new pair temporarily hides the previous comparison.
+        # This alone is not evidence of a correction or a request for more work.
+        transient = topic["status"] == "gathering" and not live["invalidated_events"]
+        if (
+            live["history"]
+            and not transient
+            and any(
+                live[k] != old.get(k)
+                for k in (
+                    "history",
+                    "sources",
+                    "status",
+                    "topic_revision",
+                    "interest_context",
+                    "follow_on_topics",
+                )
+            )
+        ):
+            self._save(db, live, now)
+        db.execute(
+            "INSERT INTO research_report_cursor VALUES(?,?) ON CONFLICT(subject_id) "
+            "DO UPDATE SET last_topic=excluded.last_topic",
+            (self.subject_id, tid),
+        )
+
+    def review_due(self, db: Any, settings: CognitionSettings, now: str) -> None:
+        if not available(db):
+            return
+        rows = db.execute(
+            """SELECT q.request_id FROM research_report_reassessments q
+            LEFT JOIN research_report_decisions d ON d.sequence=(SELECT max(sequence)
+            FROM research_report_decisions WHERE request_id=q.request_id)
+            WHERE q.subject_id=? AND (q.status='pending' OR (q.status='deferred' AND
+            (d.sequence IS NULL OR julianday(d.decided_at)<=julianday(?)-2)))
+            ORDER BY coalesce(d.decided_at,q.created_at),q.request_id LIMIT 2""",
+            (self.subject_id, now),
+        ).fetchall()
+        for row in rows:
+            self.decide(db, row[0], settings, now)
+
+    def selected(self, db: Any, settings: CognitionSettings) -> list[dict[str, Any]]:
+        if not available(db):
+            return []
+        from .topic_system import ResearchTopicStore
+
+        result = []
+        for row in db.execute(
+            """SELECT q.request_id,q.topic_id FROM research_report_reassessments q
+            JOIN research_report_decisions d ON d.request_id=q.request_id
+            JOIN research_report_versions v ON v.report_id=q.report_id AND v.subject_id=q.subject_id
+            JOIN research_topics t ON t.topic_id=q.topic_id AND t.subject_id=q.subject_id
+            WHERE q.subject_id=? AND d.decision='select_for_research'
+            AND t.current_revision=v.topic_revision
+            AND v.rowid=(SELECT max(rowid) FROM research_report_versions
+            WHERE subject_id=q.subject_id AND topic_id=q.topic_id)
+            ORDER BY d.sequence DESC LIMIT 4""",
+            (self.subject_id,),
+        ):
+            _, report, _ = self._request(db, row[0])
+            topic = ResearchTopicStore(self.database, self.subject_id)._get(db, row[1])
+            if self._live(db, topic, settings)["report_hash"] == report["report_hash"]:
+                result.append(
+                    dict(
+                        topic_id=row[1],
+                        request_id=row[0],
+                        goal_ids=report["goals"],
+                        question=topic["question"][:200],
+                        invalidated_count=len(report["invalidated_events"]),
+                        status="needs independent review; not evidence or authorization",
+                    )
+                )
+        return result
+
+
+def available(db: Any) -> bool:
+    return (
+        int(db.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()[0])
+        >= 136
+    )
+
+
+REASON = "research report evidence or context changed"

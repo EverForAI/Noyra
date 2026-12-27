@@ -418,8 +418,9 @@ class ResearchTopicStore:
         """Persist one immutable report version and queue, but never dispatch, re-assessment."""
         from .research_report import ResearchReportStore
 
-        report = self.dossier(topic_id, settings)["research_report"]
-        return ResearchReportStore(self.database, self.subject_id).snapshot(topic_id, report)
+        return ResearchReportStore(self.database, self.subject_id).snapshot(
+            topic_id, settings, now=self.clock()
+        )
 
     def report_versions(self, topic_id: str) -> list[dict[str, Any]]:
         from .research_report import ResearchReportStore
@@ -436,9 +437,35 @@ class ResearchTopicStore:
     def resolve_report_reassessment(self, request_id: str, *, now: str | None = None) -> None:
         from .research_report import ResearchReportStore
 
-        ResearchReportStore(self.database, self.subject_id).resolve_reassessment(
-            request_id, now=now
-        )
+        with self.database.transaction() as db:
+            ResearchReportStore(self.database, self.subject_id).decide(
+                db,
+                request_id,
+                CognitionSettings(),
+                now or self.clock(),
+                "resolve",
+                "Closed without asserting research completion",
+            )
+
+    def report_diffs(self, topic_id: str) -> list[dict[str, Any]]:
+        from .research_report import ResearchReportStore
+
+        return ResearchReportStore(self.database, self.subject_id).diffs(topic_id)
+
+    def govern_reassessment(
+        self,
+        request_id: str,
+        settings: CognitionSettings,
+        *,
+        decision: str | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        from .research_report import ResearchReportStore
+
+        with self.database.transaction() as db:
+            return ResearchReportStore(self.database, self.subject_id).decide(
+                db, request_id, settings, self.clock(), decision, reason
+            )
 
     @staticmethod
     def _ready(row: Any) -> bool:

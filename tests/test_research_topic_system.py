@@ -155,7 +155,7 @@ def test_topic_lineage_is_conservative_and_atomic() -> None:
         temp.cleanup()
 
 
-@pytest.mark.parametrize("version", [131, 132])
+@pytest.mark.parametrize("version", [131, 132, 135])
 def test_topic_migration_rollback_and_retry(tmp_path: Path, version: int) -> None:
     from unittest.mock import patch
 
