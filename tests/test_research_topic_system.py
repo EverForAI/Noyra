@@ -8,11 +8,12 @@ from pathlib import Path
 import pytest
 
 from noyra.cognition.growth import growth_snapshot
+from noyra.cognition.research_history import _cost, research_history
 from noyra.cognition.research_report import ResearchReportStore
 from noyra.cognition.settings import CognitionSettings
 from noyra.cognition.topic_system import ResearchTopicStore, fingerprint, normalize_question
 from noyra.core import SubjectKernel
-from noyra.core.errors import IntegrityError
+from noyra.core.errors import IntegrityError, NotFoundError
 from noyra.core.types import content_hash
 
 
@@ -246,6 +247,9 @@ def test_growth_is_private_scoped_and_read_only_with_adjacent_windows() -> None:
         with kernel.database.transaction() as db:
             store.defer(db, topic.topic_id, "private reason")
         with kernel.database.connection() as db:
+            index = research_history(kernel.database, "topic-test")
+            with pytest.raises(NotFoundError):
+                research_history(kernel.database, "other", index["items"][0]["ref"])
             before = db.total_changes
             data = growth_snapshot(db, "topic-test", end, float("inf"))
             for key in (
@@ -303,9 +307,74 @@ def test_growth_cost_is_scoped_counts_retries_and_degrades_independently() -> No
             outputs=[0, 1],
         )
         assert metrics["reading"] == {"status": "unavailable"}
+        db.executescript("""
+            INSERT INTO model_calls VALUES
+                ('rev','s','review','2026-11-03T00:00:00Z','succeeded',0);
+            INSERT INTO model_attempts VALUES
+                ('rev','s','succeeded','provider','{"status":"priced"}',3);
+        """)
+        usage = _cost(
+            db,
+            "s",
+            dict(
+                search_history=[],
+                sources={"one": {"observation_id": "page"}, "two": {"observation_id": "page"}},
+                history=[dict(call_id="rev", reviewed_at="2026-11-03T12:00:00Z")],
+            ),
+        )
+        assert usage["known_microusd"] == dict(search=0, reading=15, review=3)
+        assert usage["total_microusd"] == 18 and usage["estimated"] == 1
+        assert usage["calls"] == 3 and usage["attempts"] == 4
         db.executemany(
             "INSERT INTO model_attempts VALUES ('a','s','failed','provider',NULL,0)", [()] * 2049
         )
         assert growth_snapshot(db, "s", end, float("inf"))["efficiency"] == {"status": "limited"}
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(
+    "shared,matched,expected", [(False, True, True), (True, True, False), (False, False, False)]
+)
+def test_history_direction_needs_distinct_origins_and_shared_concepts(
+    shared: bool, matched: bool, expected: bool
+) -> None:
+    from contextlib import closing
+    from unittest.mock import patch
+
+    from noyra.cognition.research_history import _connections
+
+    current = dict(
+        related_revisions=["rev"], shared_origin_signal=False, repeated_origin_signal=False
+    )
+    prior = dict(
+        question="Ocean salinity response?",
+        claims=[
+            dict(
+                revision_id="rev",
+                proposition="feedback control" if matched else "unrelated phenomenon",
+                origins=["same" if shared else "different"],
+            )
+        ],
+    )
+    with (
+        closing(sqlite3.connect(":memory:")) as db,
+        patch(
+            "noyra.cognition.inquiry.materials",
+            return_value={"event": dict(origins=["same"], proposition="feedback control circuit")},
+        ),
+        patch("noyra.cognition.inquiry.related_materials", return_value=[prior]),
+    ):
+        result = _connections(db, "s", "agenda", "Electronic circuit stability?", current)
+        assert result[0]["direction_hint"] is expected
+        assert _connections(db, "s", "agenda", "Electronic circuit stability?", None) == []
+        assert (
+            _connections(
+                db,
+                "s",
+                "agenda",
+                "Electronic circuit stability?",
+                dict(current, related_revisions=[]),
+            )
+            == []
+        )

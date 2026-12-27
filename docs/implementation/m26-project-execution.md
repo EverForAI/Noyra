@@ -229,3 +229,35 @@ claim changes, 2048 for reads and attempt joins, and 64 for report joins, intere
 reviews and exploration outcomes. Reports over 256 KiB exceed the display budget.
 A limited or unverifiable section yields no totals; it does not override service
 health. No raw reason, question, report, provider response or address is exposed.
+
+### Operator research history
+
+The overview does not fetch research text on load. An explicit operator action
+reads `GET /api/v1/admin/research-history`. The catalog covers the 24 most
+recently updated topics, including paused and withdrawn work. `?ref=` selects
+one unambiguous entry from that same subject's current catalog. Refresh the
+catalog if the selected topic has aged out. This reference is not a credential.
+Read-only monitoring tokens cannot access the history. Hide the view before
+screen sharing; questions, hypothesis statements and interpretations are private.
+Leaving the overview, clearing the view or signing out invalidates pending reads.
+
+The detail view verifies up to 32 revisions, replays the latest agenda's
+comparisons and checks their pinned claim versions. It labels superseded claims
+and separates historical from current comparisons. Interest is the latest
+matching verified interpretation in the 16-review sample, not external proof.
+Related context is limited to three neighbors actually present in a current
+review. A direction hint requires different question vocabulary, at least two
+shared claim terms and no detected overlapping or repeated origins. This is a
+lexical lead, not a classification of disciplines or publisher independence.
+
+For the eight newest report versions, the earliest recorded delivery receipt per
+version is reconstructed. Costs are for linked calls only: recorded search plans
+with attributable decisions, world cognition of cited observations up to the
+last comparison, and comparison calls. Repeated call IDs count once within a
+version. Non-cancelled attempts include failed retries. Unknown pricing, missing
+links, the eight-plan cap and unpriced external searches prevent a complete
+linked total. Estimates are flagged. Subtotals are not marginal costs and must
+not be added across reports. Non-model overhead and unrelated planning work are
+outside this measure. The query uses a separate query-only transaction with a
+one-second execution budget. No archive download, model request or state
+transition is triggered by opening the view.

@@ -159,6 +159,48 @@ def admin_lifecycle_summary(self: RequestHandler, owner: NoyraHTTPServer) -> boo
     return False
 
 
+def admin_research_history(
+    self: RequestHandler, owner: NoyraHTTPServer, parsed: SplitResult
+) -> bool:
+    from noyra.cognition.research_history import research_history
+    from noyra.core.errors import KernelError
+
+    if not self._authorized("operator"):
+        self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        return True
+    try:
+        query = parse_qs(
+            parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1
+        )
+        if query and set(query) != {"ref"}:
+            raise ValueError
+        ref = query["ref"][0] if query else None
+        if ref is not None and (len(ref) != 16 or set(ref) - set("abcdef0123456789")):
+            raise ValueError
+    except ValueError:
+        self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_history_request"})
+        return True
+    try:
+        result = research_history(owner.kernel.database, owner.kernel.subject_id, ref)
+    except NotFoundError:
+        self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_history_request"})
+    except (
+        sqlite3.Error,
+        KernelError,
+        LookupError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        TimeoutError,
+        RecursionError,
+        AttributeError,
+    ):
+        self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "history_unavailable"})
+    else:
+        self._json(HTTPStatus.OK, result)
+    return True
+
+
 def admin_runtime_summary(self: RequestHandler, owner: NoyraHTTPServer) -> bool:
     if not self._authorized("operator"):
         self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})

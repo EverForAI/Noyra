@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from noyra.cognition import CognitionSettings, MotivationDevelopment, WorldSourceConfig
 from noyra.cognition.growth import growth_snapshot
+from noyra.cognition.research_history import research_history
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.cognitive_waits import terminal_wait_reason
 from noyra.core.database import CURRENT_SCHEMA_VERSION
@@ -576,6 +577,16 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
             topic.topic_id, self.settings()
         )["research_report"]
         self.assertEqual(report["interest_context"]["disposition"], "sustain")
+        catalog = research_history(self.kernel.database, self.subject_id)
+        detail = research_history(
+            self.kernel.database, self.subject_id, catalog["items"][0]["ref"]
+        )["detail"]
+        self.assertEqual(detail["interest"]["disposition"], "sustain")
+        self.assertEqual(
+            detail["interest"]["reconsider_if"],
+            report["interest_context"]["what_would_change"][:320],
+        )
+        self.assertNotIn("source_event_ids", str(detail))
         self.assertIn(report["interest_context"]["interpretation"], report["text"])
         self.assertEqual(report["current_findings"], [])
         self.assertEqual(report["sources"], {})

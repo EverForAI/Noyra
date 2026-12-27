@@ -183,6 +183,7 @@ async function request(path, options = {}) {
 
 function setStatus(target, message, error = false) { if (message === null) return; const node = $(target); node.textContent = message || ""; node.classList.toggle("error", error); }
 function showSection(section) {
+  if (section !== "overview") clearResearchHistory();
   stopRuntimeLogPolling();clearTimeout(chat.timer);activeSection=section;
   document.querySelectorAll("[data-section-panel]").forEach(panel=>{panel.hidden=panel.dataset.sectionPanel!==section;});
   document.querySelectorAll(".nav-item").forEach(item=>item.classList.toggle("active",item.dataset.section===section));
@@ -701,7 +702,7 @@ async function logout() {
   runtimeLogCursor=null;runtimeLogBrowsingHistory=false;upgradeSubmitting=false;upgradeConfirmedTarget=null;upgradeTaskMismatchSince=null;upgradeTaskId=null;upgradeStatusAvailable=false;upgradeCheckResult=null;
   publicPostCursor="";publicPostRows=[];publicPostActionKeys.clear();publicPostLoadVersion++;
   channelBindings=[]; modelPageOffset=0; usageResourcePage=0; usageLoadVersion++; usageResourceVersion++; healthLoadVersion++; healthPages.model=0; healthPages.search=0; renderedModelQuery=null;
-  for(const id of ["world-acquisition-summary","world-acquisition-status","model-list","runtime-log-list","lifecycle-summary","lifecycle-timeline","public-post-review-list","overview-attention","overview-observation","overview-events","overview-lifecycle","overview-metrics","overview-growth","cognition-summary","storage-summary","search-provider-list","capability-list","channel-list","binding-list","migration-policy-summary","migration-target-list","migration-proposal-list","migration-task-list","runtime-summary","project-recovery-list","public-post-usage","setup-guide-list","model-observability-summary","model-provider-health-list","search-provider-health-list","retention-summary","upgrade-log-summary","upgrade-confirmation-sha"])$("#"+id).replaceChildren();
+  for(const id of ["world-acquisition-summary","world-acquisition-status","model-list","runtime-log-list","lifecycle-summary","lifecycle-timeline","public-post-review-list","overview-attention","overview-observation","overview-events","overview-lifecycle","overview-metrics","overview-growth","history-index","history-detail","history-status","cognition-summary","storage-summary","search-provider-list","capability-list","channel-list","binding-list","migration-policy-summary","migration-target-list","migration-proposal-list","migration-task-list","runtime-summary","project-recovery-list","public-post-usage","setup-guide-list","model-observability-summary","model-provider-health-list","search-provider-health-list","retention-summary","upgrade-log-summary","upgrade-confirmation-sha"])$("#"+id).replaceChildren();
   for(const node of document.querySelectorAll("#admin-shell .form-status, #admin-shell .card-state, #admin-shell dd, #subject-name, #subject-meta, #overview-updated, #upgrade-commit-title"))node.textContent="";
   for(const form of document.querySelectorAll("#admin-shell form")){form.reset();for(const name of ["dirty","revision","lengthRevision"])delete form.dataset[name];}
   for(const control of document.querySelectorAll("#admin-shell button, #migration-policy-form input, #migration-policy-form select")) control.disabled=false;
@@ -891,6 +892,81 @@ function milestoneRows(contract) {
     return `${label}，核对阅读 ${r.reads} 次、来源 ${r.sources} 个、去重材料 ${r.distinct} 份，其中前序已计入 ${r.repeated} 份；${links}（可重叠，不证明目标修订）`;
   });
   return [[`里程碑 ${contract.reference}`, `${statuses[contract.status] || "未确认"} · ${contract.criteria} 项项目条件；当前有依据 ${contract.supported}/${details.length}，已完成但暂不计入 ${contract.held}。${details.join("；")}`]];
+}
+
+function historyLabel(value) {
+  const labels = {sustain:"维持",reconsider:"重新考虑",release:"放下",discovered:"已发现",gathering:"收集资料",candidate:"候选",proposed:"提议",accepted:"接纳",
+    active:"在研",paused:"暂停",deferred:"延后",evolving:"演化",completed:"结束",withdrawn:"撤回",
+    untested:"未验证",weakened:"削弱",contested:"有争议",provisional:"暂时支持",support:"支持",
+    counter:"反对",unrelated:"无关",uncertain:"未定",reviewed:"完成比较",awaiting_comparison:"等待比较",
+    requires_reassessment:"需要复核",search:"检索",reading:"阅读",review:"研究复核",
+    "topic discovered":"发现疑问", "hypothesis comparison completed":"完成假设比较",
+    "no fresh evidence after review":"复核后暂无新证据", "agenda retired: stale or withdrawn evidence":"证据过期或撤回",
+    "new evidence pair admitted for independent review":"新证据进入独立复核"};
+  return Object.hasOwn(labels,value) ? labels[value] : "其他";
+}
+function historyRows(d) {
+  const rows = [["研究问题",d.question],["形成时间",formatTimestamp(d.created_at)]];
+  if (d.parent_question) rows.push(["源于上一个问题",d.parent_question]);
+  if (d.interest) rows.push([`兴趣复核 · ${formatTimestamp(d.interest.at)}`,historyLabel(d.interest.disposition)],
+    ["当时的自我解释（非外部证据）",d.interest.interpretation],["重新考虑的条件",d.interest.reconsider_if]);
+  for (const item of [...d.timeline].reverse()) {
+    const reason = historyLabel(item.reason);
+    rows.push([`第 ${item.revision} 版 · ${formatTimestamp(item.at)}`,`${historyLabel(item.state)} · ${reason === "其他" ? item.reason : reason}`]);
+  }
+  if (d.older_revisions) rows.push(["未展开的早期版本",d.older_revisions]);
+  if (!d.reviews.length) rows.push(["最新周期","暂无已记录的比较"]);
+  for (const review of d.reviews) {
+    rows.push([formatTimestamp(review.at),review.current ? "当前比较 · 不等于已证实" : "历史比较 · 不作为当前结论"]);
+    review.evidence.forEach((e,i)=>rows.push([`当时的判断 ${i+1}${e.superseded ? " · 已修订或失效" : ""}`,e.statement]));
+    for (const f of review.findings) {
+      rows.push([`${historyLabel(f.before)} → ${historyLabel(f.after)}`,f.statement],
+        ["证据关系",f.evidence.map(historyLabel).join(" / ")],["可能推翻判断的条件",f.falsifier]);
+    }
+    if (review.next_question) rows.push(["后续疑问",review.next_question]);
+  }
+  for (const link of d.connections) {
+    const label=link.shared_origin ? "来源重叠" : link.direction_hint ? "跨方向线索，非学科认定" : "关联背景";
+    rows.push([`${label} · ${link.claims} 条旧判断 · ${link.shared_terms} 个共有词项`,link.question]);
+  }
+  for (const report of d.reports) {
+    rows.push([`课题第 ${report.revision} 版报告 · ${formatTimestamp(report.at)}`,historyLabel(report.state)]);
+    if (!report.accepted_at) continue;
+    rows.push(["历史验收", formatTimestamp(report.accepted_at)]);
+    const cost=report.cost;
+    const money=n => Number.isSafeInteger(n) && n>=0 ? formatMicroUsd(n) : "不可确认";
+    if (!cost) { rows.push(["关联费用","不可确认"]); continue; }
+    rows.push(["关联调用 / 尝试",`${cost.calls} / ${cost.attempts}`],
+      ["已知小计 · 检索 / 阅读 / 复核（USD）",["search","reading","review"].map(k=>money(cost.known_microusd[k])).join(" / ")],
+      [cost.estimated ? "关联模型费用（含估算）" : "关联模型费用（USD）",cost.missing.length ? `费用不全：${cost.missing.map(historyLabel).join("、")}` : money(cost.total_microusd)]);
+  }
+  if (d.reports.length) rows.push(["统计边界","版本内去重；不同版本可能共用资料与调用，不可相加。不是完整账单。"]);
+  return rows;
+}
+function clearResearchHistory() {
+  beginAdminRead("history");
+  for (const id of ["#history-detail","#history-index","#history-status"]) $(id).replaceChildren();
+}
+async function loadResearchHistory(ref="") {
+  const current=beginAdminRead("history");
+  $("#history-detail").replaceChildren();
+  if (!ref) $("#history-index").replaceChildren();
+  $("#history-status").textContent="正在核对研究记录…";
+  try {
+    const data=await adminRead(current,"/api/admin/research-history"+(ref ? `?ref=${encodeURIComponent(ref)}` : ""));
+    if (!current()) return;
+    if (data?.format!=="research-history/v1" || !Array.isArray(data.items) || data.items.length>24 ||
+        !data.items.every(item=>typeof item.ref==="string" && /^[a-f0-9]{16}$/.test(item.ref))) throw new Error();
+    const html=data.items.map(item=>`<button type="button" data-history="${item.ref}" aria-pressed="${item.ref===ref}">#${item.ref.slice(0,8)} · ${historyLabel(item.state)} · ${esc(item.question)}</button>`).join("");
+    $("#history-index").innerHTML=html;
+    $("#history-detail").innerHTML=ref ? summaryRows(historyRows(data.detail)) : "";
+    $("#history-status").textContent=!data.items.length ? "暂无课题记录" : data.truncated ? "仅展示最近更新的 24 个课题" : "选择课题以查看研究历程";
+  } catch (error) {
+    if (!current()) return;
+    clearResearchHistory();
+    if (error?.status===401) { await logout(); return; }
+    $("#history-status").textContent="暂时无法核实研究记录，请重新读取目录。";
+  }
 }
 
 function growthRows(g) {
@@ -2623,6 +2699,12 @@ $("#refresh-runtime-logs").addEventListener("click", () => { runtimeLogCursor = 
 $("#runtime-log-more").addEventListener("click", () => { void loadRuntimeLogs({ append: true }); });
 for (const selector of ["#runtime-log-category", "#runtime-log-status", "#runtime-log-since", "#runtime-log-until"]) $(selector).addEventListener("change", () => { runtimeLogCursor = null; void loadRuntimeLogs(); });
 $("#runtime-log-auto").addEventListener("change", () => { clearTimeout(runtimeLogTimer); scheduleRuntimeLogs(); });
+$("#history-load").addEventListener("click",()=>void loadResearchHistory());
+$("#history-clear").addEventListener("click",clearResearchHistory);
+$("#history-index").addEventListener("click",event=>{
+  const ref=event.target.closest("[data-history]")?.dataset.history;
+  if (ref) void loadResearchHistory(ref);
+});
 $("#logout").addEventListener("click", stopRuntimeLogPolling);
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopRuntimeLogPolling(); else if (activeSection === "logs") { runtimeLogCursor = null; void loadRuntimeLogs(); } });
 

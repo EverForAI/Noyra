@@ -1649,3 +1649,33 @@ test("growth compares retained windows, marks unknown prices and never renders r
   assert.doesNotMatch(text(),/private|<img>|125%|abcde123|NaN|Infinity|独立验收/);
   assert.match(JSON.stringify(sandbox.growthRows(null)),/暂不可读/);
 });
+
+test("research history is opt-in, escaped, cleared and bound to the newest request", async () => {
+  const pending=[];
+  const {sandbox,nodes}=observationContext({request:path=>new Promise(resolve=>pending.push({path,resolve}))});
+  vm.runInContext(functionsBetween("function summaryRows(","const integerFormatter"),sandbox);
+  const ref="abcd0123456789ef";
+  const catalog={format:"research-history/v1",items:[{ref,state:"active",question:"<private>"}]};
+  const detail={question:"<private>",timeline:[],connections:[],reviews:[],reports:[{state:"reviewed",accepted_at:"t",
+    cost:{known_microusd:{search:0,reading:120,review:0},calls:1,attempts:2,estimated:0,missing:["search"],total_microusd:null}}]};
+  assert.equal(pending.length,0);
+  const first=sandbox.loadResearchHistory();
+  pending[0].resolve(catalog);await first;
+  assert.doesNotMatch(nodes.get("#history-index").innerHTML,/<private>/);
+  assert.match(nodes.get("#history-index").innerHTML,/&lt;private/);
+  const older=sandbox.loadResearchHistory(ref),newer=sandbox.loadResearchHistory(ref);
+  assert.equal(pending[1].path,"/api/admin/research-history?ref="+ref);
+  pending[2].resolve({...catalog,detail});await newer;
+  pending[1].resolve({...catalog,detail:{...detail,question:"outdated"}});await older;
+  const text=nodes.get("#history-detail").innerHTML;
+  assert.match(text,/费用不全：检索/);
+  assert.doesNotMatch(text,/outdated|<private>/);
+  const late=sandbox.loadResearchHistory(ref);
+  sandbox.clearResearchHistory();pending[3].resolve({...catalog,detail});await late;
+  assert.equal(nodes.get("#history-detail").innerHTML,"");
+  assert.equal(nodes.get("#history-index").innerHTML,"");
+  const loggedOut=sandbox.loadResearchHistory(ref);
+  sandbox.adminSessionGeneration++;sandbox.csrfToken="";
+  pending[4].resolve({...catalog,detail});await loggedOut;
+  assert.equal(nodes.get("#history-detail").innerHTML,"");
+});

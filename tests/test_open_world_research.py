@@ -1266,6 +1266,19 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             growth = growth_snapshot(
                 db, self.subject, datetime.now(UTC) + timedelta(seconds=1), float("inf")
             )
+            from noyra.cognition.research_history import _cost
+
+            cost = _cost(
+                db,
+                self.subject,
+                dict(
+                    search_history=[dict(run=record.research_id)],
+                    goals=[record.goal_id],
+                    sources={},
+                    history=[],
+                ),
+            )
+            self.assertGreater(cost["calls"], 0)
             self.assertEqual(growth["exploration"]["queries"], [0, 1])
             self.assertNotIn(record.research_id, str(growth))
             self.assertEqual(growth["reading"]["reads"], [0, 0])

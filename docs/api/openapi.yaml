@@ -1469,6 +1469,34 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/JsonObject' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/admin/cognitive-activity:
+    get:
+      tags: [observation]
+      operationId: adminCognitiveActivity
+      security: [{ readBearer: [] }]
+      parameters:
+        - in: query
+          name: days
+          schema: { type: integer, minimum: 1, maximum: 365, default: 30 }
+      responses:
+        '200': { $ref: '#/components/responses/JsonObject' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/admin/research-history:
+    get:
+      tags: [observation]
+      operationId: adminResearchHistory
+      description: Explicit operator read of the latest 24 topics. Optional reference selects a bounded evidence timeline. Not a bill or a truth assessment.
+      security: [{ operatorBearer: [] }]
+      parameters:
+        - in: query
+          name: ref
+          schema: { type: string, pattern: '^[a-f0-9]{16}$' }
+      responses:
+        '200': { $ref: '#/components/responses/JsonObject' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/admin/runtime-summary:
     get:
       tags: [observation]

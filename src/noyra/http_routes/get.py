@@ -221,6 +221,9 @@ def dispatch(self: RequestHandler, owner: NoyraHTTPServer) -> None:
     elif parsed.path == "/api/admin/lifecycle-summary":
         if read_admin.admin_lifecycle_summary(self, owner):
             return
+    elif parsed.path == "/api/admin/research-history":
+        if read_admin.admin_research_history(self, owner, parsed):
+            return
     elif parsed.path == "/api/admin/runtime-summary":
         if read_admin.admin_runtime_summary(self, owner):
             return

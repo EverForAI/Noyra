@@ -1,0 +1,321 @@
+"""Explicit operator drill-down; never part of the cached runtime summary."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import suppress
+from typing import Any
+
+from noyra.core.database import Database
+from noyra.core.errors import IntegrityError, NotFoundError
+from noyra.core.types import content_hash, strict_json_loads
+from noyra.world.store import WorldClaimStore
+
+from . import inquiry, topic_evidence
+from .discovery import topic_terms
+from .growth import settled_cost
+from .research import topic_interest
+from .research_report import ResearchReportStore
+from .topic_system import _state_hash
+from .work_usage import CognitiveWorkUsageProjection
+
+
+def _ref(subject: str, topic: str) -> str:
+    return content_hash([subject, topic])[:16]
+
+
+def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[str, Any]:
+    """Deduplicate within this version only. Shared inputs are not marginal costs."""
+    calls: dict[str, str] = {}
+    gaps = set()
+    usage = CognitiveWorkUsageProjection(db, subject)
+    if len(report["search_history"]) >= 8:
+        gaps.add("search")  # Snapshot can omit earlier plans at its cap.
+    for plan in report["search_history"]:
+        rows = db.execute(
+            """SELECT decision_id FROM metacognitive_outcomes WHERE subject_id=?
+            AND strategy='research' AND source_type='research_run' AND source_id=? LIMIT 2""",
+            (subject, plan["run"]),
+        ).fetchall()
+        work = usage.for_decision(rows[0][0]) if len(rows) == 1 else None
+        if (
+            not work
+            or work.get("research_id") != plan["run"]
+            or work["actual_goal_id"] not in report["goals"]
+        ):
+            gaps.add("search")
+            continue
+        if not work["cost_complete"]:
+            gaps.add("search")
+        for call in work["calls"]:
+            calls[call["call_id"]] = "search"
+    for source in report["sources"].values():
+        matches = db.execute(
+            """SELECT call_id,status FROM model_calls WHERE subject_id=? AND purpose=?
+            AND julianday(created_at)<=julianday(?) LIMIT 17""",
+            (
+                subject,
+                "world_cognition:" + source["observation_id"],
+                report["history"][-1]["reviewed_at"],
+            ),
+        ).fetchall()
+        if not matches or len(matches) > 16:
+            gaps.add("reading")
+            continue
+        if not any(row[1] == "succeeded" for row in matches):
+            gaps.add("reading")
+        for row in matches:
+            calls[row[0]] = "reading"
+    for review in report["history"]:
+        calls[review["call_id"]] = "review"
+    costs = dict(search=0, reading=0, review=0)
+    estimated = attempts = 0
+    if len(calls) > 128:
+        raise OverflowError
+    for cid, stage in calls.items():
+        rows = db.execute(
+            """SELECT c.status,a.status AS attempt_status,a.cost_microusd,a.usage_source,
+            a.pricing_snapshot_json,c.usage_estimated FROM model_calls c JOIN model_attempts a
+            ON a.subject_id=c.subject_id AND a.call_id=c.call_id WHERE c.subject_id=?
+            AND c.call_id=? AND a.status!='cancelled' LIMIT 33""",
+            (subject, cid),
+        ).fetchall()
+        if not rows or len(rows) > 32:
+            gaps.add(stage)
+            continue
+        for row in rows:
+            attempts += 1
+            amount = settled_cost(row)
+            if amount is None:
+                gaps.add(stage)
+                continue
+            costs[stage] += amount
+            if row["usage_source"] == "estimated" or row["usage_estimated"]:
+                estimated += 1
+    return dict(
+        calls=len(calls),
+        attempts=attempts,
+        known_microusd=costs,
+        estimated=estimated,
+        missing=sorted(gaps),
+        total_microusd=None if gaps else sum(costs.values()),
+    )
+
+
+def _connections(
+    db: sqlite3.Connection, subject: str, agenda: str, question: str, current: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    if not current:
+        return []
+    evidence = inquiry.materials(db, subject, agenda)
+    origins = {k for item in evidence.values() for k in item["origins"]}
+    terms = topic_terms(question)
+    concepts = {term for item in evidence.values() for term in topic_terms(item["proposition"])}
+    result = []
+    for related in inquiry.related_materials(db, subject, agenda):
+        claims = related["claims"]
+        if not all(c["revision_id"] in current.get("related_revisions", []) for c in claims):
+            continue
+        other = topic_terms(related["question"])
+        shared_terms = concepts.intersection(
+            term for c in claims for term in topic_terms(c["proposition"])
+        )
+        overlap = any(origins.intersection(c["origins"]) for c in claims)
+        result.append(
+            dict(
+                question=related["question"],
+                claims=len(claims),
+                shared_origin=overlap,
+                shared_terms=len(shared_terms),
+                direction_hint=not overlap
+                and min(len(terms), len(other)) >= 2
+                and terms.isdisjoint(other)
+                and len(shared_terms) >= 2
+                and not current["repeated_origin_signal"]
+                and not current["shared_origin_signal"],
+            )
+        )
+    return result
+
+
+def _reports(db: sqlite3.Connection, subject: str, tid: str) -> list[dict[str, Any]]:
+    result = []
+    for row in db.execute(
+        """SELECT subject_id,topic_id,topic_revision,status,report_id,report_hash,
+        created_at,CASE WHEN length(CAST(report_json AS BLOB))<=262144
+        THEN report_json END report_json
+        FROM research_report_versions WHERE subject_id=? AND topic_id=?
+        ORDER BY rowid DESC LIMIT 8""",
+        (subject, tid),
+    ):
+        if row["report_json"] is None:
+            raise OverflowError
+        report = ResearchReportStore.read_version(row, subject)
+        receipt = db.execute(
+            """SELECT * FROM research_report_deliveries WHERE subject_id=?
+            AND report_id=? ORDER BY rowid LIMIT 1""",
+            (subject, row["report_id"]),
+        ).fetchone()
+        cost = None
+        if receipt:
+            ResearchReportStore.checked_receipt(receipt, report)
+            # A missing billing link cannot revoke a validated historical receipt.
+            with suppress(
+                ValueError, TypeError, AttributeError, LookupError, IntegrityError, OverflowError
+            ):
+                cost = _cost(db, subject, report)
+        result.append(
+            dict(
+                at=row["created_at"],
+                state=row["status"],
+                revision=row["topic_revision"],
+                accepted_at=receipt["created_at"] if receipt else None,
+                cost=cost,
+            )
+        )
+    return result
+
+
+def _evidence(db: sqlite3.Connection, subject: str, review: dict[str, Any]) -> list[dict[str, Any]]:
+    result = []
+    for event, revision in review["revisions"].items():
+        r = db.execute(
+            """SELECT r.*,c.current_revision,c.status AS head_status,o.observation_id
+            FROM world_claim_revisions r JOIN world_claims c ON c.claim_id=r.claim_id
+            JOIN observations o ON o.subject_id=c.subject_id AND o.event_id=?
+            WHERE c.subject_id=? AND r.revision_id=?""",
+            (event, subject, revision),
+        ).fetchone()
+        if (
+            not r
+            or strict_json_loads(r["evidence_observation_ids_json"]) != [r["observation_id"]]
+            or content_hash(r["proposition"]) != r["proposition_hash"]
+            or WorldClaimStore._state_hash(r["proposition"], r["confidence"], r["status"])
+            != r["state_hash"]
+        ):
+            raise IntegrityError("invalid historical claim")
+        result.append(
+            dict(
+                statement=r["proposition"][:320],
+                superseded=r["current_revision"] != r["revision_number"]
+                or r["head_status"] != "active",
+            )
+        )
+    return result
+
+
+def _detail(db: sqlite3.Connection, subject: str, topic: sqlite3.Row) -> dict[str, Any]:
+    tid = topic["topic_id"]
+    timeline: list[dict[str, Any]] = []
+    expected = topic["current_revision"]
+    for r in db.execute(
+        """SELECT * FROM research_topic_revisions WHERE subject_id=?
+        AND topic_id=? ORDER BY revision_number DESC LIMIT 32""",
+        (subject, tid),
+    ):
+        if (
+            r["revision_number"] != expected
+            or _state_hash({**dict(topic), **dict(r), "current_revision": expected})
+            != r["state_hash"]
+            or (not timeline and r["state_hash"] != topic["state_hash"])
+        ):
+            raise IntegrityError("invalid topic history")
+        timeline.append(
+            dict(at=r["created_at"], revision=expected, state=r["status"], reason=r["reason"][:240])
+        )
+        expected -= 1
+    if len(timeline) != min(32, topic["current_revision"]):
+        raise IntegrityError("missing revisions")
+    agenda = topic_evidence.latest_agenda(db, subject, tid)
+    reviews = []
+    connections = []
+    if agenda:
+        current = topic_evidence.current_review(db, subject, agenda[0])
+        connections = _connections(db, subject, agenda[0], topic["question"], current)
+        previous: dict[str, str] = {}
+        for review in inquiry.history(db, subject, agenda[0]):
+            findings = []
+            for h in review["hypotheses"]:
+                slot = h["slot"]
+                findings.append(
+                    dict(
+                        statement=h["statement"][:320],
+                        falsifier=h["falsifier"][:320],
+                        before=previous.get(slot, "untested"),
+                        after=review["states"][slot],
+                        evidence=[
+                            {e["event_id"]: e["relation"] for e in h["evidence"]}[event]
+                            for event in review["revisions"]
+                        ],
+                    )
+                )
+            previous = review["states"]
+            reviews.append(
+                dict(
+                    at=review["created_at"],
+                    findings=findings,
+                    evidence=_evidence(db, subject, review),
+                    current=bool(
+                        current
+                        and current["call"] == review["call"]
+                        and topic["status"] != "withdrawn"
+                    ),
+                    next_question=(review["next_question"] or "")[:320],
+                )
+            )
+    parent = db.execute(
+        """SELECT t.question FROM research_topic_edges e
+        JOIN research_topics t ON t.topic_id=e.source_id AND t.subject_id=e.subject_id
+        WHERE e.subject_id=? AND e.target_id=? AND e.kind='related'
+        AND e.reason='review follow-up' LIMIT 1""",
+        (subject, tid),
+    ).fetchone()
+    interest = topic_interest(db, subject, tid)
+    return dict(
+        interest=dict(
+            at=interest["reviewed_at"],
+            disposition=interest["disposition"],
+            interpretation=interest["interpretation"][:400],
+            reconsider_if=interest["what_would_change"][:320],
+        )
+        if interest
+        else None,
+        created_at=topic["created_at"],
+        parent_question=parent[0][:320] if parent else None,
+        question=topic["question"],
+        timeline=timeline,
+        older_revisions=expected,
+        reviews=reviews,
+        connections=connections,
+        reports=_reports(db, subject, tid),
+    )
+
+
+def research_history(database: Database, subject: str, ref: str | None = None) -> dict[str, Any]:
+    deadline = time.monotonic() + 1.0
+    with database.read_transaction() as db:
+        db.execute("PRAGMA query_only=ON")
+        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
+        rows = db.execute(
+            """SELECT * FROM research_topics WHERE subject_id=?
+            ORDER BY updated_at DESC,topic_id LIMIT 25""",
+            (subject,),
+        ).fetchall()
+        items = []
+        selected = []
+        for row in rows[:24]:
+            if _state_hash(dict(row)) != row["state_hash"]:
+                raise IntegrityError("invalid topic")
+            key = _ref(subject, row["topic_id"])
+            if key == ref:
+                selected.append(row)
+            items.append(dict(ref=key, question=row["question"][:160], state=row["status"]))
+        if ref is not None and len(selected) != 1:
+            raise NotFoundError("topic not in current selection")
+        detail = _detail(db, subject, selected[0]) if selected else None
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        return dict(
+            format="research-history/v1", items=items, truncated=len(rows) > 24, detail=detail
+        )

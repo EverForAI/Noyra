@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from noyra.cognition import CognitionSettings, IntrinsicThought, WorldSourceConfig
 from noyra.cognition.growth import growth_snapshot
+from noyra.cognition.research_history import research_history
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.database import CURRENT_SCHEMA_VERSION
 from noyra.core.errors import IntegrityError
@@ -830,6 +831,16 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 metrics["results"], dict(status="ok", comparisons=[0, 1], deliveries=[0, 1])
             )
+        catalog = research_history(self.kernel.database, self.subject_id)
+        detail = research_history(
+            self.kernel.database, self.subject_id, catalog["items"][0]["ref"]
+        )["detail"]
+        self.assertEqual(detail["question"], parent.question)
+        self.assertTrue(detail["reviews"][-1]["current"])
+        self.assertEqual(detail["reports"][0]["accepted_at"], self.clock_value)
+        self.assertIn("reading", detail["reports"][0]["cost"]["missing"])
+        self.assertIsNone(detail["reports"][0]["cost"]["total_microusd"])
+        self.assertNotIn("https://", str(detail))
         (queued,) = store.research_followups()
         self.assertEqual(queued["question"], child)
         self.assertEqual(queued["status"], "pending")
@@ -1097,6 +1108,15 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             evidence_observation_ids=(first["observation_id"],),
             reason="Independent recalibration",
         )
+        catalog = research_history(db, self.subject_id)
+        detail = research_history(db, self.subject_id, catalog["items"][0]["ref"])["detail"]
+        self.assertEqual(len(detail["reviews"]), 3)
+        self.assertTrue(any(e["superseded"] for e in detail["reviews"][0]["evidence"]))
+        self.assertEqual(
+            [r["findings"][0]["after"] for r in detail["reviews"]],
+            ["provisional", "contested", "withdrawn"],
+        )
+        self.assertFalse(any(r["current"] for r in detail["reviews"]))
         revised = store.dossier(topic.topic_id, self.settings())["research_report"]
         second_report_version = store.snapshot_report(topic.topic_id, self.settings())
         self.assertNotEqual(second_report_version["report_id"], first_report_version["report_id"])
@@ -1385,6 +1405,10 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                 (other,) = [a for a in thought.agenda() if a.topic == second]
                 self.assertEqual(other.status, "open" if day < 27 else "resolved", day)
             self.assertEqual(len(provider.requests), 1)
+        catalog = research_history(db, self.subject_id)
+        key = next(item["ref"] for item in catalog["items"] if item["question"] == first)
+        paused = research_history(db, self.subject_id, key)["detail"]
+        self.assertEqual(paused["timeline"][0]["state"], "deferred")
         self.assertEqual(current.recurrence_count, 3)
         self.clock_value = (
             datetime.fromisoformat(self.clock_value) + timedelta(days=40)
@@ -1402,6 +1426,9 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual(
             [a.status for a in thought.agenda() if a.topic == first], ["resolved", "open"]
         )
+        awake = research_history(db, self.subject_id, key)["detail"]
+        self.assertEqual(awake["timeline"][0]["state"], "gathering")
+        self.assertEqual(awake["timeline"][1:], paused["timeline"])
         self.assertEqual(topics.verify_integrity(), 3)
         self.assertEqual(thought.verify_integrity()["thought_episodes"], 1)
         with db.connection() as conn:

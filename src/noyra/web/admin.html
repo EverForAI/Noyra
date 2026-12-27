@@ -68,6 +68,13 @@
           <p class="muted">按保留的业务记录比较，不是成长评分。记录可能不足 60 天；零表示窗口内没有匹配记录。编号已匿名化。</p>
           <div id="overview-growth" class="summary-list">尚未读取成长记录</div>
           <p class="muted">新主机与课题关联是探索线索，不代表独立发布者或已进入新学科。修订不等于纠错成功，历史验收不保证结论仍有效。</p>
+          <h3>研究历程</h3>
+          <p class="muted">仅供运营人员按需查看。包含研究问题与假设，请勿在共享屏幕上打开。显示最近 24 个课题、每题最近 32 次状态变化、最新研究周期和最近 8 份报告。</p>
+          <button type="button" id="history-load">读取课题目录</button>
+          <button type="button" id="history-clear">隐藏并清空</button>
+          <p id="history-status" role="status" class="muted"></p>
+          <div id="history-index" class="history-index"></div>
+          <div id="history-detail" class="summary-list"></div>
         </details>
         <div class="two-column"><section class="overview-band"><h2>运行与生命周期</h2><div id="overview-lifecycle" class="summary-list"></div><button type="button" data-setup-go="logs">查看活动日志</button></section><section class="overview-band"><h2>近期活动</h2><div id="overview-events"></div></section></div>
         <div class="two-column"><article class="surface-card"><div class="card-heading"><h2>认知资源</h2><span class="card-state" id="cognition-state">-</span></div><div id="cognition-summary" class="summary-list"></div><button type="button" data-setup-go="models">管理资源</button></article><article class="surface-card"><div class="card-heading"><h2>资源与检查边界</h2></div><div id="storage-summary" class="summary-list"></div><button type="button" data-setup-go="runtime">查看运行防护</button></article></div>

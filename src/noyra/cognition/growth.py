@@ -16,6 +16,20 @@ from .discovery import host_key, topic_terms
 from .topic_system import _state_hash
 
 
+def settled_cost(row: sqlite3.Row) -> int | None:
+    """Only settled, traceably priced attempts; an explicit free price is valid."""
+    if (
+        row["status"] not in ("succeeded", "failed")
+        or row["attempt_status"] not in ("succeeded", "failed")
+        or row["usage_source"] not in ("provider", "estimated")
+        or strict_json_loads(row["pricing_snapshot_json"] or "{}").get("status")
+        not in ("priced", "free")
+    ):
+        return None
+    amount = row["cost_microusd"]
+    return amount if isinstance(amount, int) and amount >= 0 else None
+
+
 class GrowthWindow:
     """Two adjacent UTC cohorts on the observer's existing read transaction."""
 
@@ -315,15 +329,9 @@ class GrowthWindow:
             if r["attempt_status"] != "cancelled":
                 if r["usage_estimated"] or r["usage_source"] == "estimated":
                     estimated[w].add(r["call_id"])
-                price = strict_json_loads(r["pricing_snapshot_json"] or "{}")
-                missing[w] += int(
-                    r["cost_microusd"] is None
-                    or r["status"] not in ("succeeded", "failed")
-                    or r["attempt_status"] not in ("succeeded", "failed")
-                    or r["usage_source"] not in ("provider", "estimated")
-                    or price.get("status") not in ("priced", "free")
-                )
-                costs[w] += r["cost_microusd"] or 0
+                amount = settled_cost(r)
+                missing[w] += int(amount is None)
+                costs[w] += amount or 0
             if r["status"] == "succeeded" and r["content_hash"]:
                 outputs[w].add(r["content_hash"])
         return dict(
