@@ -1053,6 +1053,12 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                 0,
             )
 
+        # Persist the reviewed report as an immutable delivery version before
+        # testing a later correction.
+        first_report_version = store.snapshot_report(topic.topic_id, self.settings())
+        self.assertEqual(first_report_version["status"], "reviewed")
+        self.assertEqual(len(store.report_versions(topic.topic_id)), 1)
+
         # Later judgments inherit the first comparison. A correction to its
         # evidence must retire the derived finding without erasing its history.
         from noyra.world import ClaimProposal, WorldClaimStore
@@ -1067,6 +1073,19 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             reason="Independent recalibration",
         )
         revised = store.dossier(topic.topic_id, self.settings())["research_report"]
+        second_report_version = store.snapshot_report(topic.topic_id, self.settings())
+        self.assertNotEqual(second_report_version["report_id"], first_report_version["report_id"])
+        pending = store.pending_report_reassessments(topic.topic_id)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["status"], "pending")
+        self.assertEqual(pending[0]["report_id"], second_report_version["report_id"])
+        store.resolve_report_reassessment(pending[0]["request_id"], now=self.clock_value)
+        self.assertEqual(store.pending_report_reassessments(topic.topic_id), [])
+        assert second_report_version["report_id"]
+        self.assertEqual(
+            store.report_versions(topic.topic_id)[-1]["report_id"],
+            second_report_version["report_id"],
+        )
         self.assertEqual(revised["status"], "requires_reassessment")
         self.assertEqual(revised["current_findings"], [])
         self.assertEqual(revised["history"], snapshot["history"])

@@ -110,3 +110,22 @@ checks reproducibility against current records, not third-party truth. Even a
 valid historical copy may no longer match as the topic evolves. This API does
 not create immutable report versions, mark projects complete, schedule fresh
 reads, change beliefs or grant permission to publish.
+
+
+## Versioned delivery and re-assessment queue
+
+Schema 135 adds `research_report_versions` and
+`research_report_reassessments`. `ResearchTopicStore.snapshot_report()` stores
+one immutable, subject-bound report snapshot. The same report hash is
+idempotent; a changed snapshot gets a new report ID and a `supersedes` link.
+Report JSON and its digest are checked when loaded. Version rows have append-
+only update/delete guards, and reassessment provenance cannot be rewritten or
+deleted.
+
+A report marked `requires_reassessment` creates one pending, deduplicated
+reassessment request. This is a durable candidate only: it does not dispatch a
+search, activate a goal, spend a budget, or claim that the issue has been
+resolved. `pending_report_reassessments()` exposes the queue for autonomous
+scheduling policy; `resolve_report_reassessment()` is an explicit resolution
+marker and does not itself assert that new evidence exists. A later snapshot
+must be generated from the current records before a request is resolved.

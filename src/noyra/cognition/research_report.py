@@ -6,7 +6,7 @@ from typing import Any
 
 from noyra.core.database import Database
 from noyra.core.errors import IntegrityError
-from noyra.core.types import content_hash, strict_json_loads
+from noyra.core.types import canonical_json, content_hash, new_id, strict_json_loads, utc_now
 from noyra.world.store import ObservationStore, WorldClaimStore
 from noyra.world.types import ClaimEvidenceAssessment
 
@@ -272,3 +272,138 @@ def _render(report: dict[str, Any]) -> str:
             ]
         )
     return "\n".join(lines)
+
+
+class ResearchReportStore:
+    """Append-only report versions and explicit, non-dispatching re-assessment work."""
+
+    def __init__(self, database: Database, subject_id: str):
+        self.database = database
+        self.subject_id = subject_id
+
+    @staticmethod
+    def _body(report: dict[str, Any]) -> dict[str, Any]:
+        body = dict(report)
+        report_hash = body.pop("report_hash", None)
+        if not isinstance(report_hash, str) or content_hash(body) != report_hash:
+            raise IntegrityError("research report hash mismatch")
+        return body
+
+    def snapshot(
+        self, topic_id: str, report: dict[str, Any], *, now: str | None = None
+    ) -> dict[str, Any]:
+        body = self._body(report)
+        if body.get("topic_id") != topic_id or body.get("format") != "noyra-research-report/v1":
+            raise IntegrityError("research report topic binding is invalid")
+        created_at = now or utc_now()
+        with self.database.transaction() as connection:
+            topic = connection.execute(
+                "SELECT topic_id,subject_id,current_revision FROM research_topics "
+                "WHERE topic_id=? AND subject_id=?",
+                (topic_id, self.subject_id),
+            ).fetchone()
+            if topic is None or int(topic["current_revision"]) != int(body["topic_revision"]):
+                raise IntegrityError("research report topic revision is stale")
+            previous = connection.execute(
+                "SELECT report_id FROM research_report_versions WHERE subject_id=? AND topic_id=? "
+                "ORDER BY created_at DESC,report_id DESC LIMIT 1",
+                (self.subject_id, topic_id),
+            ).fetchone()
+            existing = connection.execute(
+                "SELECT * FROM research_report_versions "
+                "WHERE subject_id=? AND topic_id=? AND report_hash=?",
+                (self.subject_id, topic_id, report["report_hash"]),
+            ).fetchone()
+            report_id = str(existing["report_id"]) if existing else new_id("rreport")
+            if existing is None:
+                connection.execute(
+                    """INSERT INTO research_report_versions(
+                    report_id,subject_id,topic_id,topic_revision,report_hash,report_json,status,
+                    supersedes_report_id,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (
+                        report_id,
+                        self.subject_id,
+                        topic_id,
+                        body["topic_revision"],
+                        report["report_hash"],
+                        canonical_json(report),
+                        body["status"],
+                        None if previous is None else previous["report_id"],
+                        created_at,
+                    ),
+                )
+            if body["status"] == "requires_reassessment":
+                connection.execute(
+                    """INSERT OR IGNORE INTO research_report_reassessments(
+                    request_id,subject_id,topic_id,report_id,reason,status,created_at,resolved_at)
+                    VALUES(?,?,?,?,?,'pending',?,NULL)""",
+                    (
+                        new_id("rrequest"),
+                        self.subject_id,
+                        topic_id,
+                        report_id,
+                        "research report evidence or context changed",
+                        created_at,
+                    ),
+                )
+            return dict(
+                connection.execute(
+                    "SELECT * FROM research_report_versions WHERE report_id=?", (report_id,)
+                ).fetchone()
+            )
+
+    def versions(self, topic_id: str) -> list[dict[str, Any]]:
+        with self.database.read_transaction() as connection:
+            rows = connection.execute(
+                "SELECT * FROM research_report_versions WHERE subject_id=? AND topic_id=? "
+                "ORDER BY created_at,report_id",
+                (self.subject_id, topic_id),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def load(self, report_id: str) -> dict[str, Any]:
+        with self.database.read_transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM research_report_versions WHERE subject_id=? AND report_id=?",
+                (self.subject_id, report_id),
+            ).fetchone()
+        if row is None:
+            raise IntegrityError("research report version is unavailable")
+        report = strict_json_loads(row["report_json"])
+        if not isinstance(report, dict):
+            raise IntegrityError("research report version is not an object")
+        if report.get("report_hash") != row["report_hash"]:
+            raise IntegrityError("stored research report hash mismatch")
+        self._body(report)
+        return report
+
+    def pending_reassessments(self, *, topic_id: str | None = None) -> list[dict[str, Any]]:
+        with self.database.read_transaction() as connection:
+            if topic_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM research_report_reassessments "
+                    "WHERE subject_id=? AND status='pending' "
+                    "ORDER BY created_at,request_id",
+                    (self.subject_id,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM research_report_reassessments WHERE subject_id=? AND topic_id=? "
+                    "AND status='pending' ORDER BY created_at,request_id",
+                    (self.subject_id, topic_id),
+                ).fetchall()
+            return [dict(row) for row in rows]
+
+    def resolve_reassessment(self, request_id: str, *, now: str | None = None) -> None:
+        with self.database.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM research_report_reassessments WHERE subject_id=? AND request_id=?",
+                (self.subject_id, request_id),
+            ).fetchone()
+            if row is None:
+                raise IntegrityError("research reassessment request is unavailable")
+            connection.execute(
+                "UPDATE research_report_reassessments SET status='resolved',resolved_at=? "
+                "WHERE subject_id=? AND request_id=? AND status='pending'",
+                (now or utc_now(), self.subject_id, request_id),
+            )

@@ -414,6 +414,32 @@ class ResearchTopicStore:
         if content_hash(report) != content_hash(expected):
             raise IntegrityError("research report changed or no longer current")
 
+    def snapshot_report(self, topic_id: str, settings: CognitionSettings) -> dict[str, Any]:
+        """Persist one immutable report version and queue, but never dispatch, re-assessment."""
+        from .research_report import ResearchReportStore
+
+        report = self.dossier(topic_id, settings)["research_report"]
+        return ResearchReportStore(self.database, self.subject_id).snapshot(topic_id, report)
+
+    def report_versions(self, topic_id: str) -> list[dict[str, Any]]:
+        from .research_report import ResearchReportStore
+
+        return ResearchReportStore(self.database, self.subject_id).versions(topic_id)
+
+    def pending_report_reassessments(self, topic_id: str | None = None) -> list[dict[str, Any]]:
+        from .research_report import ResearchReportStore
+
+        return ResearchReportStore(self.database, self.subject_id).pending_reassessments(
+            topic_id=topic_id
+        )
+
+    def resolve_report_reassessment(self, request_id: str, *, now: str | None = None) -> None:
+        from .research_report import ResearchReportStore
+
+        ResearchReportStore(self.database, self.subject_id).resolve_reassessment(
+            request_id, now=now
+        )
+
     @staticmethod
     def _ready(row: Any) -> bool:
         return (

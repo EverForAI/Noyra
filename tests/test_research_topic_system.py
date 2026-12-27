@@ -57,9 +57,25 @@ def test_topic_lifecycle_does_not_reopen_terminal_or_mutate_history() -> None:
         before = store.dossier(record.topic_id, settings)["research_report"]
         assert before["status"] == "awaiting_comparison"
         assert not before["sources"] and not before["current_findings"]
+        first_version = store.snapshot_report(record.topic_id, settings)
+        assert first_version["report_id"]
+        assert first_version["report_hash"] == before["report_hash"]
+        assert len(store.report_versions(record.topic_id)) == 1
+        assert store.report_versions(record.topic_id)[0]["status"] == "awaiting_comparison"
+        assert store.pending_report_reassessments(record.topic_id) == []
+        assert (
+            store.snapshot_report(record.topic_id, settings)["report_id"]
+            == first_version["report_id"]
+        )
         store.withdraw(record.topic_id, "insufficient evidence")
         after = store.dossier(record.topic_id, settings)["research_report"]
         assert after["status"] == "withdrawn" and not after["current_findings"]
+        second_version = store.snapshot_report(record.topic_id, settings)
+        assert second_version["report_id"] != first_version["report_id"]
+        assert [v["status"] for v in store.report_versions(record.topic_id)] == [
+            "awaiting_comparison",
+            "withdrawn",
+        ]
         with pytest.raises(IntegrityError):
             store.verify_report(record.topic_id, settings, before)
         with pytest.raises(IntegrityError):

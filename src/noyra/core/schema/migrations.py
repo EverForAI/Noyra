@@ -299,4 +299,47 @@ CREATE TRIGGER IF NOT EXISTS prevent_claim_revision_evidence_delete
 BEFORE DELETE ON world_claim_revision_evidence BEGIN
  SELECT RAISE(ABORT,'claim revision evidence is append-only'); END;
 """,
+    135: r"""
+CREATE TABLE IF NOT EXISTS research_report_versions (
+    report_id TEXT PRIMARY KEY,
+    subject_id TEXT NOT NULL REFERENCES subject_identity(subject_id),
+    topic_id TEXT NOT NULL REFERENCES research_topics(topic_id),
+    topic_revision INTEGER NOT NULL CHECK(topic_revision>0),
+    report_hash TEXT NOT NULL CHECK(length(report_hash)=64),
+    report_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN (
+        'reviewed','awaiting_comparison','requires_reassessment','withdrawn')),
+    supersedes_report_id TEXT REFERENCES research_report_versions(report_id),
+    created_at TEXT NOT NULL,
+    UNIQUE(subject_id,topic_id,report_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_research_report_versions_topic
+ ON research_report_versions(subject_id,topic_id,created_at DESC,report_id);
+CREATE TABLE IF NOT EXISTS research_report_reassessments (
+    request_id TEXT PRIMARY KEY,
+    subject_id TEXT NOT NULL REFERENCES subject_identity(subject_id),
+    topic_id TEXT NOT NULL REFERENCES research_topics(topic_id),
+    report_id TEXT NOT NULL REFERENCES research_report_versions(report_id),
+    reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 2000),
+    status TEXT NOT NULL CHECK(status IN ('pending','deferred','resolved')),
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    UNIQUE(report_id,reason)
+);
+CREATE INDEX IF NOT EXISTS idx_research_report_reassessments_pending
+ ON research_report_reassessments(subject_id,status,created_at,request_id);
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_version_update
+BEFORE UPDATE ON research_report_versions BEGIN
+ SELECT RAISE(ABORT,'research report versions are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_version_delete
+BEFORE DELETE ON research_report_versions BEGIN
+ SELECT RAISE(ABORT,'research report versions are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_reassessment_update
+BEFORE UPDATE OF subject_id,topic_id,report_id,reason,created_at
+ON research_report_reassessments BEGIN
+ SELECT RAISE(ABORT,'research report reassessment provenance is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_reassessment_delete
+BEFORE DELETE ON research_report_reassessments BEGIN
+ SELECT RAISE(ABORT,'research report reassessments are append-only'); END;
+"""
 }
