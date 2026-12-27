@@ -447,6 +447,18 @@ class ResearchTopicStore:
                 "Closed without asserting research completion",
             )
 
+    def accept_research_delivery(self, report_id: str, criteria: tuple[str, ...]) -> dict[str, Any]:
+        from .research_report import ResearchReportStore
+
+        return ResearchReportStore(self.database, self.subject_id).accept_delivery(
+            report_id, criteria, now=self.clock()
+        )
+
+    def verify_research_delivery(self, delivery_id: str) -> dict[str, Any]:
+        from .research_report import ResearchReportStore
+
+        return ResearchReportStore(self.database, self.subject_id).verify_delivery(delivery_id)
+
     def report_diffs(self, topic_id: str) -> list[dict[str, Any]]:
         from .research_report import ResearchReportStore
 

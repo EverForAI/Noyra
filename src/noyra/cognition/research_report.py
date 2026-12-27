@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from noyra.core.database import Database
@@ -717,6 +718,122 @@ class ResearchReportStore:
             "DO UPDATE SET last_topic=excluded.last_topic",
             (self.subject_id, tid),
         )
+
+    @staticmethod
+    def delivery_receipt(report: dict[str, Any], criteria: tuple[str, ...]) -> dict[str, Any]:
+        if report.get("format") != "noyra-research-report/v1":
+            raise IntegrityError("research delivery report format is invalid")
+        if report.get("status") != "reviewed":
+            raise IntegrityError("research delivery requires a reviewed report")
+        if report.get("invalidated_events"):
+            raise IntegrityError("research delivery contains invalidated evidence")
+        sources = report.get("sources")
+        if not isinstance(sources, dict) or not sources:
+            raise IntegrityError("research delivery has no cited sources")
+        if any(not isinstance(v, dict) or v.get("issues") for v in sources.values()):
+            raise IntegrityError("research delivery has ineligible citations")
+        rules: list[tuple[int, int]] = []
+        for index, criterion in enumerate(criteria):
+            match = re.fullmatch(
+                r"noyra-check/v1:distinct-content:([1-9]|1[0-2])", criterion.strip()
+            )
+            if match is None:
+                raise IntegrityError("research delivery criterion is unsupported")
+            rules.append((index, int(match[1])))
+        distinct = len({v.get("content_hash") for v in sources.values()})
+        if not distinct:
+            raise IntegrityError("research delivery has no content hashes")
+        failures = [index for index, expected in rules if distinct < expected]
+        if failures:
+            raise IntegrityError(f"research delivery criteria failed: {failures}")
+        body = dict(
+            format="noyra-research-delivery/v1",
+            report_id=report.get("report_id"),
+            report_hash=report["report_hash"],
+            criteria=list(criteria),
+            criteria_hash=content_hash(criteria),
+            passed_indices=[index for index, _ in rules],
+            measurements={
+                "distinct_contents": distinct,
+                "cited_sources": len(sources),
+                "history_reviews": len(report.get("history", [])),
+                "current_findings": len(report.get("current_findings", [])),
+            },
+            evidence_scope="cited_observations_and_versioned_judgments_not_model_self_report",
+        )
+        return {**body, "acceptance_hash": content_hash(body)}
+
+    def accept_delivery(
+        self, report_id: str, criteria: tuple[str, ...], *, now: str | None = None
+    ) -> dict[str, Any]:
+        stamp = now or utc_now()
+        with self.database.transaction() as db:
+            row = db.execute(
+                "SELECT * FROM research_report_versions WHERE subject_id=? AND report_id=?",
+                (self.subject_id, report_id),
+            ).fetchone()
+            report = {**self._read(row), "report_id": report_id}
+            receipt = self.delivery_receipt(report, criteria)
+            existing = db.execute(
+                "SELECT * FROM research_report_deliveries WHERE subject_id=? AND report_id=? "
+                "AND criteria_hash=?",
+                (self.subject_id, report_id, receipt["criteria_hash"]),
+            ).fetchone()
+            if existing:
+                stored = strict_json_loads(existing["acceptance_json"])
+                if (
+                    not isinstance(stored, dict)
+                    or stored != receipt
+                    or existing["acceptance_hash"] != receipt["acceptance_hash"]
+                ):
+                    raise IntegrityError("stored research delivery was altered")
+                return dict(existing)
+            delivery_id = new_id("rdelivery")
+            db.execute(
+                "INSERT INTO research_report_deliveries VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    delivery_id,
+                    self.subject_id,
+                    report["topic_id"],
+                    report_id,
+                    receipt["criteria_hash"],
+                    receipt["acceptance_hash"],
+                    canonical_json(receipt),
+                    stamp,
+                ),
+            )
+            return dict(
+                db.execute(
+                    "SELECT * FROM research_report_deliveries WHERE delivery_id=?", (delivery_id,)
+                ).fetchone()
+            )
+
+    def verify_delivery(self, delivery_id: str) -> dict[str, Any]:
+        with self.database.read_transaction() as db:
+            row = db.execute(
+                "SELECT * FROM research_report_deliveries WHERE subject_id=? AND delivery_id=?",
+                (self.subject_id, delivery_id),
+            ).fetchone()
+            if row is None:
+                raise IntegrityError("research delivery is unavailable")
+            receipt = strict_json_loads(row["acceptance_json"])
+            report = {
+                **self._read(
+                    db.execute(
+                        "SELECT * FROM research_report_versions WHERE report_id=?",
+                        (row["report_id"],),
+                    ).fetchone()
+                ),
+                "report_id": row["report_id"],
+            }
+            expected = self.delivery_receipt(report, tuple(receipt.get("criteria", [])))
+            if (
+                expected != receipt
+                or row["acceptance_hash"] != receipt.get("acceptance_hash")
+                or row["criteria_hash"] != receipt.get("criteria_hash")
+            ):
+                raise IntegrityError("research delivery acceptance mismatch")
+            return dict(row, acceptance=receipt)
 
     def review_due(self, db: Any, settings: CognitionSettings, now: str) -> None:
         if not available(db):

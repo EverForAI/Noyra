@@ -1206,6 +1206,34 @@ class ProjectExecutionLedger:
             "result_count": record.result_count,
             "accepted_source_ids": accepted,
         }
+        delivery_id = evidence.get("report_delivery_id")
+        if delivery_id is not None:
+            if not isinstance(delivery_id, str) or not delivery_id:
+                raise ProjectExecutionValidationError("research delivery link is invalid")
+            delivery = connection.execute(
+                "SELECT d.*,v.report_json FROM research_report_deliveries d "
+                "JOIN research_report_versions v ON v.report_id=d.report_id "
+                "WHERE d.subject_id=? AND d.delivery_id=?",
+                (execution.subject_id, delivery_id),
+            ).fetchone()
+            if delivery is None:
+                raise ProjectExecutionValidationError("linked research delivery is missing")
+            report = strict_json_loads(delivery["report_json"])
+            receipt = strict_json_loads(delivery["acceptance_json"])
+            if (
+                not isinstance(report, dict)
+                or not isinstance(receipt, dict)
+                or report.get("report_hash") != receipt.get("report_hash")
+                or receipt.get("acceptance_hash")
+                != content_hash({k: v for k, v in receipt.items() if k != "acceptance_hash"})
+                or delivery["acceptance_hash"] != receipt.get("acceptance_hash")
+                or report.get("topic_id") is None
+                or row["goal_id"] not in report.get("goals", [])
+            ):
+                raise IntegrityError("research delivery is not bound to this research goal")
+            expected_evidence["report_delivery_id"] = delivery_id
+            expected_evidence["report_id"] = delivery["report_id"]
+            expected_evidence["report_hash"] = report["report_hash"]
         if require_reading_archive:
             archive = _research_reading_archive(
                 connection,
@@ -1236,7 +1264,10 @@ class ProjectExecutionLedger:
             )
         if canonical_json(evidence) != canonical_json(expected_evidence):
             raise ProjectExecutionValidationError("research evidence archive was forged")
-        return ["research_state", "research_sources", "research_model_call"]
+        checks = ["research_state", "research_sources", "research_model_call"]
+        if evidence.get("report_delivery_id") is not None:
+            checks.append("research_report_delivery")
+        return checks
 
     def _validate_software_connection(
         self,

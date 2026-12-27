@@ -342,6 +342,27 @@ CREATE TRIGGER IF NOT EXISTS prevent_research_report_reassessment_delete
 BEFORE DELETE ON research_report_reassessments BEGIN
  SELECT RAISE(ABORT,'research report reassessments are append-only'); END;
 """,
+    137: r"""
+CREATE TABLE IF NOT EXISTS research_report_deliveries (
+    delivery_id TEXT PRIMARY KEY,
+    subject_id TEXT NOT NULL REFERENCES subject_identity(subject_id),
+    topic_id TEXT NOT NULL REFERENCES research_topics(topic_id),
+    report_id TEXT NOT NULL REFERENCES research_report_versions(report_id),
+    criteria_hash TEXT NOT NULL CHECK(length(criteria_hash)=64),
+    acceptance_hash TEXT NOT NULL CHECK(length(acceptance_hash)=64),
+    acceptance_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(report_id,criteria_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_research_report_deliveries_topic
+ ON research_report_deliveries(subject_id,topic_id,created_at,delivery_id);
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_delivery_update
+ BEFORE UPDATE ON research_report_deliveries BEGIN
+ SELECT RAISE(ABORT,'research report deliveries are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS prevent_research_report_delivery_delete
+ BEFORE DELETE ON research_report_deliveries BEGIN
+ SELECT RAISE(ABORT,'research report deliveries are append-only'); END;
+""",
     136: r"""
 CREATE TABLE IF NOT EXISTS research_report_cursor (
     subject_id TEXT PRIMARY KEY REFERENCES subject_identity(subject_id),

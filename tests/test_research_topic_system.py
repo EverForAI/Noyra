@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from noyra.cognition.research_report import ResearchReportStore
 from noyra.cognition.settings import CognitionSettings
 from noyra.cognition.topic_system import ResearchTopicStore, fingerprint, normalize_question
 from noyra.core import SubjectKernel
@@ -200,3 +201,32 @@ def test_topic_migration_rollback_and_retry(tmp_path: Path, version: int) -> Non
     reopened = ResearchTopicStore(Database(path, strict_schema_contract=True), "topic-test")
     assert reopened.verify_integrity() == 3
     assert reopened.list() == topics.list()
+
+
+def test_research_delivery_requires_real_reviewed_citations_and_is_idempotent() -> None:
+    report = {
+        "format": "noyra-research-report/v1",
+        "report_id": "rreport-1",
+        "report_hash": "a" * 64,
+        "status": "reviewed",
+        "invalidated_events": [],
+        "sources": {
+            "event-a": {"content_hash": "1" * 64, "issues": []},
+            "event-b": {"content_hash": "2" * 64, "issues": []},
+        },
+        "history": [{"findings": []}],
+        "current_findings": [],
+    }
+    receipt = ResearchReportStore.delivery_receipt(report, ("noyra-check/v1:distinct-content:2",))
+    assert receipt["format"] == "noyra-research-delivery/v1"
+    assert receipt["measurements"]["distinct_contents"] == 2
+    with pytest.raises(IntegrityError):
+        ResearchReportStore.delivery_receipt(
+            {**report, "status": "requires_reassessment"},
+            ("noyra-check/v1:distinct-content:2",),
+        )
+    with pytest.raises(IntegrityError):
+        ResearchReportStore.delivery_receipt(
+            {**report, "sources": {"event-a": {"content_hash": "1" * 64, "issues": ["stale"]}}},
+            ("noyra-check/v1:distinct-content:1",),
+        )

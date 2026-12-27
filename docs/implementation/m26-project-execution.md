@@ -150,3 +150,23 @@ thought refresh rotates through previously compared topics and revisits at most
 one bounded candidate per refresh, so one stale report cannot monopolize the
 research loop. Governance context receives selected candidates as optional
 inputs and retains the existing isolated-goal guard.
+
+
+## Independent research delivery acceptance
+
+Schema 137 adds `research_report_deliveries`. A report can be accepted only when
+it is a current `reviewed` report with non-invalidated cited observations and
+precommitted `noyra-check/v1:distinct-content:N` criteria. The acceptance receipt
+contains the report hash, criteria hash, measured distinct content count, cited
+source count, and an acceptance hash. It is idempotent for the same report and
+criteria and is append-only.
+
+`ResearchTopicStore.accept_research_delivery()` creates the receipt and
+`verify_research_delivery()` reconstructs it from the immutable report. A report
+marked `requires_reassessment`, a report with stale/invalid citations, model
+self-reports, or prose-only criteria cannot pass.
+
+When a project execution includes `report_delivery_id` in its evidence, the
+project execution validator additionally checks that the delivery is present,
+untampered, hash-consistent, and bound to the research goal. This is an
+optional stronger gate and does not change historical v2/v3 executions.

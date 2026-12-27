@@ -19,6 +19,7 @@ from __future__ import annotations
 
 
 _SCHEMA_DDL_FINGERPRINTS: dict[int, str] = {
+    137: "203e17bbfb45d1710791b210d3f3ba8e8026a424287eb65325d73985e806131c",
     136: "f3761bdb4af4fdebcd9c6aad8c486cffae51231938be228afe2221195d42d292",
     135: "b1fd7f2135a3573dae6bc356cff37ec04e404b00f01e28c8d88281d5ce9076e0",
     134: "bf573475870f42c65207a0197cc865bf7cb8d505ff338a080b6848ee72e6e10b",
@@ -83,6 +84,7 @@ _SCHEMA_DDL_FINGERPRINTS: dict[int, str] = {
 
 
 _SCHEMA_STRUCTURE_FINGERPRINTS: dict[int, str] = {
+    137: "3489669fa143c5ef61b2a35f0024ee0819b584457f788ba38976e1d7dfb404db",
     136: "2eb514767f6731e3cb108ea6816f3ebdc63dd886b9c75acc9ea7bd547c672984",
     135: "ec7a50bb6fd8df59ea9992ce6d2ec05761e4985b632c4717376fe1fef7427961",
     134: "6ec33e2e95b48f74e4fd3eb7654ed4efe76c0288ab413846b1ad5bfded7bff97",
@@ -242,3 +244,4 @@ def _canonical_schema_sql(source: str) -> str:
             index += 1
         tokens.append(source[start:index])
     return "\x1f".join(tokens)
+
