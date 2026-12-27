@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from noyra.core.errors import IntegrityError
+
+
+def _instant(value: str) -> datetime:
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise ValueError("ambiguous research timestamp")
+    return stamp.astimezone(UTC)
 
 
 def interest_behavior_since_review(
@@ -21,7 +29,12 @@ def interest_behavior_since_review(
     A bounded interval supports retrospective comparison without counting the same run
     as evidence for multiple consecutive motivation reviews.
     """
-    if observed_until is not None and observed_until <= reviewed_at:
+    try:
+        start = _instant(reviewed_at)
+        end = _instant(observed_until) if observed_until is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return _feedback(topic_id, reviewed_at, "ambiguous_review_time_order", observed_until)
+    if end is not None and end <= start:
         return _feedback(topic_id, reviewed_at, "ambiguous_review_time_order", observed_until)
     owned = db.execute(
         "SELECT 1 FROM research_topics WHERE subject_id=? AND topic_id=?",
@@ -73,20 +86,58 @@ def interest_behavior_since_review(
 
     goal_ids = [str(row["goal_id"]) for row in uniquely_linked]
     marks = ",".join("?" for _ in goal_ids)
-    upper_clause = "" if observed_until is None else " AND created_at<?"
+    # SQLite dates round to milliseconds. Keep both boundary buckets, then
+    # compare exact instants (including UTC offsets and microseconds) in Python.
+    upper_clause = "" if end is None else " AND julianday(created_at)<=julianday(?)"
     parameters: tuple[Any, ...] = (
         (subject_id, *goal_ids, reviewed_at)
         if observed_until is None
         else (subject_id, *goal_ids, reviewed_at, observed_until)
     )
     sampled_runs = db.execute(
-        f"""SELECT * FROM research_search_runs
-            WHERE subject_id=? AND goal_id IN ({marks}) AND created_at>?{upper_clause}
-            ORDER BY created_at DESC, research_id DESC LIMIT 25""",
+        f"""SELECT research_id,created_at FROM research_search_runs
+            WHERE subject_id=? AND goal_id IN ({marks})
+            AND project_id IS NULL AND phase_id IS NULL
+            AND status IN ('accepted','no_results','failed')
+            AND julianday(created_at)>=julianday(?){upper_clause}
+            ORDER BY julianday(created_at) DESC, research_id DESC LIMIT 65""",
         parameters,
     ).fetchall()
-    runs_truncated = len(sampled_runs) > 24
-    runs = sampled_runs[:24]
+    try:
+        ordered = sorted(
+            ((_instant(row["created_at"]), row) for row in sampled_runs),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+    except (ValueError, TypeError, OverflowError):
+        return _feedback(topic_id, reviewed_at, "ambiguous_review_time_order", observed_until)
+    eligible = [
+        (instant, row["research_id"])
+        for instant, row in ordered
+        if start < instant and (end is None or instant < end)
+    ]
+    # A dense timestamp bucket can hide potentially newer rows. Do not
+    # attribute a partial sample or silently treat it as no activity.
+    if len(ordered) == 65 and (
+        len(eligible) < 25 or (eligible[23][0] - ordered[-1][0]).total_seconds() < 0.002
+    ):
+        limited = _feedback(topic_id, reviewed_at, "ambiguous_run_sample", observed_until)
+        limited["research_run_sample_truncated"] = True
+        return limited
+    runs_truncated = len(eligible) > 24
+    ids = [key for _, key in eligible[:24]]
+    runs = []
+    if ids:
+        placeholders = ",".join("?" for _ in ids)
+        selected = db.execute(
+            "SELECT * FROM research_search_runs WHERE subject_id=? "
+            f"AND research_id IN ({placeholders})",
+            (subject_id, *ids),
+        ).fetchall()
+        by_id = {row["research_id"]: row for row in selected}
+        if len(by_id) != len(ids):
+            raise IntegrityError("ambiguous interest research sample")
+        runs = [by_id[key] for key in ids]
 
     verified_ids: list[str] = []
     unverified = 0

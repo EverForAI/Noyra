@@ -257,6 +257,46 @@ reviews and exploration outcomes. Reports over 256 KiB exceed the display budget
 A limited or unverifiable section yields no totals; it does not override service
 health. No raw reason, question, report, provider response or address is exposed.
 
+### Evidence coverage and planner feedback
+
+The separate pipeline sample uses the most recent 100 logical calls across all
+purposes, not the monthly cohorts. A dispatched call has at least one attempt
+beyond authorization or cancellation. Missing legacy attempt evidence is not
+proof that a request was never sent. A structured success can still be rejected,
+committed without effect, or unverified. Rejections are matched only to retained
+receipts. A pending or unknown response never triggers a retry from this view.
+World effects require the subject's private commit receipt, an analyzed clean
+observation, and original claim revisions bound to that observation. A later
+correction does not erase the original work. Thought effects are state changes
+or created goals; planning effects require accepted reading evidence; sleep and
+expression use their own reflection or action receipts. A review with no unique
+selection proof remains unverified. No stage counts imply factual correctness.
+
+Research cohorts count result hits across search rounds (including duplicates),
+then distinct clean bodies with verified reading receipts, current analysis
+status, and linked claim receipts. Missing historical reading evidence is
+reported separately. Never add these counts to the all-source reading totals.
+A stricter unit cost uses the same attempt numerator and only distinct bodies
+with verified claim effects. Missing prices or unverified successes suppress
+that rate instead of presenting a misleading zero.
+
+Interest cohorts count review entries followed by autonomous research, and the
+subset with a verified reading, strictly before the next review of that topic
+or the current cutoff. Reports use the review date, not the action date. Offset
+and submillisecond comparisons use exact UTC instants. Project work, waits and
+ambiguous goal bindings earn no credit. The 24-run sample limit, incomplete
+validation or insufficient linkage is disclosed as insufficient attribution.
+These are associations, not proof that the reflection caused the action.
+
+An eligible independent planner may consider a counterexample to a provisional
+or disputed hypothesis tied to its active goal. The prompt uses the current
+verified comparison and a concrete falsifier; it does not generate an extra
+request. Existing diversification and serendipity turns take priority. The
+challenge marker is pinned in the request identity across interruption and
+suppressed when either of the last two independent runs used it. Waiting and
+choosing another goal remain legal. A prompt is not evidence that a
+counterexample was found.
+
 ### Operator research history
 
 The overview does not fetch research text on load. An explicit operator action

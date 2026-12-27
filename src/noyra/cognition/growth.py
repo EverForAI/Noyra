@@ -158,11 +158,44 @@ class GrowthWindow:
             recent=refs,
         )
 
+    def pipeline(self) -> dict[str, Any]:
+        """Different denominator from the two calendar windows: recent logical calls."""
+        from .output_window import output_window
+
+        sample = output_window(self.db, self.subject, checkpoint=self.check)
+        fields = (
+            "calls",
+            "dispatched_calls",
+            "succeeded",
+            "failed",
+            "invalid_structure",
+            "unknown",
+            "committed",
+            "effect",
+            "rejected",
+            "unverified",
+        )
+        return dict(
+            limit=100,
+            families={
+                family: {key: counts.get(key, 0) for key in fields}
+                for family, counts in sample.items()
+                if family != "other"
+            },
+            other_calls=sample.get("other", {}).get("calls", 0),
+        )
+
     def exploration(self) -> dict[str, Any]:
         from .exploration_trace import _verified_run
+        from .output_window import _outcome
 
         seen: set[str] = set()
         queries: list[set[str]] = [set(), set()]
+        leads = [0, 0]
+        missing = [0, 0]
+        fetched: list[set[str]] = [set(), set()]
+        analyzed: list[set[str]] = [set(), set()]
+        linked: list[set[str]] = [set(), set()]
         recent: list[str] = []
         for outcome in self.rows(
             """SELECT * FROM metacognitive_outcomes WHERE subject_id=:subject
@@ -175,14 +208,50 @@ class GrowthWindow:
             w = self.cohort(outcome["created_at"])
             if w is None:
                 continue
-            _, run, _ = _verified_run(self.db, self.subject, outcome, seen)
+            _, run, readings = _verified_run(self.db, self.subject, outcome, seen)
             if run["status"] not in ("accepted", "no_results", "failed") or not run["goal_id"]:
                 continue
             queries[w].add(run["query_hash"])
+            leads[w] += run["result_count"]
+            missing[w] += int(readings is None)
+            for reading in readings or []:
+                self.check()
+                obs = self.db.execute(
+                    "SELECT status,injection_signals_json,content_hash FROM observations "
+                    "WHERE subject_id=? AND observation_id=?",
+                    (self.subject, reading["observation_id"]),
+                ).fetchone()
+                if not obs or obs[2] != reading["content_hash"]:
+                    raise IntegrityError("unbound reading")
+                if obs[1] != "[]":
+                    continue
+                fetched[w].add(obs[2])
+                if obs[0] != "analyzed":
+                    continue
+                analyzed[w].add(obs[2])
+                oid = reading["observation_id"]
+                calls = self.db.execute(
+                    "SELECT call_id FROM model_calls WHERE subject_id=? "
+                    "AND purpose=? AND status='succeeded' LIMIT 2",
+                    (self.subject, "world_cognition:" + oid),
+                ).fetchall()
+                if (
+                    len(calls) == 1
+                    and _outcome(self.db, self.subject, "world", oid, calls[0][0]) == "effect"
+                ):
+                    linked[w].add(obs[2])
             ref = content_hash([self.subject, run["query_hash"]])[:8]
             if w and len(recent) < 5 and ref not in recent:
                 recent.append(ref)
-        return dict(queries=list(map(len, queries)), recent=recent)
+        return dict(
+            queries=list(map(len, queries)),
+            recent=recent,
+            leads=leads,
+            missing=missing,
+            fetched=list(map(len, fetched)),
+            analyzed=list(map(len, analyzed)),
+            with_claims=list(map(len, linked)),
+        )
 
     def reading(self) -> dict[str, Any]:
         hosts: list[Counter[str]] = [Counter(), Counter()]
@@ -249,13 +318,33 @@ class GrowthWindow:
 
     def interests(self) -> dict[str, Any]:
         from .motivation import MotivationDevelopment
+        from .research import AutonomousResearch
+        from .research_behavior import interest_behavior_since_review
 
-        counts = {k: [0, 0] for k in ("sustain", "reconsider", "release", "uncertain")}
-        for r in self.rows(
+        counts = {
+            k: [0, 0]
+            for k in (
+                "sustain",
+                "reconsider",
+                "release",
+                "uncertain",
+                "with_search",
+                "with_reading",
+                "unattributed",
+            )
+        }
+        boundaries: dict[str, str] = {}
+        trajectories = 0
+        reviews = self.rows(
             """SELECT * FROM motivation_reviews WHERE subject_id=:subject
             AND status IN ('committed','no_change') AND proposal_json LIKE '%interest_trajectories%'
-            AND julianday(created_at) BETWEEN julianday(:start) AND julianday(:end)""",
+            AND julianday(created_at) BETWEEN julianday(:start) AND julianday(:end)
+            ORDER BY julianday(created_at) DESC,rowid DESC""",
             64,
+        )
+        # SQLite may collapse several microsecond values into one millisecond.
+        for r in sorted(
+            reviews, key=lambda x: datetime.fromisoformat(x["created_at"]), reverse=True
         ):
             self.check()
             w = self.cohort(r["created_at"])
@@ -265,7 +354,32 @@ class GrowthWindow:
             if proposal["interest_trajectories"]:
                 MotivationDevelopment.verify_review_call(self.db, self.subject, r)
                 for t in proposal["interest_trajectories"]:
+                    self.check()
+                    trajectories += 1
+                    if trajectories > 64:
+                        raise OverflowError
                     counts[t["disposition"]][w] += 1
+                    topic = t["topic_id"]
+                    behavior = interest_behavior_since_review(
+                        self.db,
+                        self.subject,
+                        topic,
+                        r["created_at"],
+                        AutonomousResearch.verified_readings,
+                        observed_until=boundaries.get(topic, self.end.isoformat()),
+                    )
+                    boundaries[topic] = r["created_at"]
+                    if (
+                        behavior["research_run_sample_truncated"]
+                        or behavior.get("unverified_run_count")
+                        or "integrity_verified_run_count" not in behavior
+                    ):
+                        counts["unattributed"][w] += 1
+                    else:
+                        counts["with_search"][w] += int(
+                            behavior["integrity_verified_run_count"] > 0
+                        )
+                        counts["with_reading"][w] += int(behavior["verified_reading_count"] > 0)
         return counts
 
     def results(self) -> dict[str, Any]:
@@ -307,13 +421,17 @@ class GrowthWindow:
 
     def efficiency(self) -> dict[str, Any]:
         # Cohort by call creation, including failed retries in the numerator.
+        from .output_window import _outcome
+
+        verified: list[set[str]] = [set(), set()]
+        unverified = [0, 0]
         costs = [0, 0]
         missing = [0, 0]
         estimated: list[set[str]] = [set(), set()]
         outputs: list[set[str]] = [set(), set()]
         calls: list[set[str]] = [set(), set()]
         for r in self.rows(
-            """SELECT c.call_id,c.created_at,c.usage_estimated,c.status,
+            """SELECT c.call_id,c.created_at,c.usage_estimated,c.status,substr(c.purpose,17) AS oid,
             a.status AS attempt_status,a.usage_source,a.pricing_snapshot_json,
             a.cost_microusd,o.content_hash FROM model_calls c
             LEFT JOIN model_attempts a ON a.call_id=c.call_id AND a.subject_id=c.subject_id
@@ -327,6 +445,7 @@ class GrowthWindow:
             w = self.cohort(r["created_at"])
             if w is None:
                 continue
+            first = r["call_id"] not in calls[w]
             calls[w].add(r["call_id"])
             if r["attempt_status"] != "cancelled":
                 if r["usage_estimated"] or r["usage_source"] == "estimated":
@@ -334,14 +453,21 @@ class GrowthWindow:
                 amount = settled_cost(r)
                 missing[w] += int(amount is None)
                 costs[w] += amount or 0
-            if r["status"] == "succeeded" and r["content_hash"]:
-                outputs[w].add(r["content_hash"])
+            if first and r["status"] == "succeeded":
+                outcome = _outcome(self.db, self.subject, "world", r["oid"], r["call_id"])
+                unverified[w] += int(outcome == "unverified")
+                if r["content_hash"]:
+                    outputs[w].add(r["content_hash"])
+                    if outcome == "effect":
+                        verified[w].add(r["content_hash"])
         return dict(
             calls=list(map(len, calls)),
             cost=costs,
             missing=missing,
             estimated=list(map(len, estimated)),
             outputs=list(map(len, outputs)),
+            verified=list(map(len, verified)),
+            unverified=unverified,
         )
 
 
@@ -359,6 +485,7 @@ def growth_snapshot(
         window.interests,
         window.efficiency,
         window.exploration,
+        window.pipeline,
     ):
         key = measure.__name__
         try:

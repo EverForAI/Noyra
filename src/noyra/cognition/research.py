@@ -59,18 +59,18 @@ from .topic_evidence import planner_brief
 
 def _motivation_trajectory(db: Any, subject_id: str, goal_id: str) -> dict[str, Any] | None:
     """Return only the latest private interpretation for the topic bound to this goal."""
-    topic = db.execute(
-        "SELECT t.topic_id FROM research_topics t JOIN research_topic_links l "
+    topics = db.execute(
+        "SELECT DISTINCT t.topic_id FROM research_topics t JOIN research_topic_links l "
         "ON l.topic_id=t.topic_id AND l.subject_id=t.subject_id "
         "JOIN goals g ON g.subject_id=l.subject_id AND g.goal_id=l.target_id "
         "WHERE t.subject_id=? AND l.target_id=? AND l.link_type='goal' "
         "AND l.relation='candidate_goal' AND g.origin='self' AND g.status='active' "
-        "AND t.status NOT IN ('withdrawn') ORDER BY l.created_at DESC,l.link_id DESC LIMIT 1",
+        "AND t.status NOT IN ('withdrawn') LIMIT 2",
         (subject_id, goal_id),
-    ).fetchone()
-    if topic is None:
+    ).fetchall()
+    if len(topics) != 1:
         return None
-    return topic_interest(db, subject_id, str(topic["topic_id"]))
+    return topic_interest(db, subject_id, str(topics[0]["topic_id"]))
 
 
 def topic_interest(db: Any, subject_id: str, topic_id: str) -> dict[str, Any] | None:
@@ -105,6 +105,33 @@ def topic_interest(db: Any, subject_id: str, topic_id: str) -> dict[str, Any] | 
                     "reviewed_at": str(row["created_at"]),
                 }
     return None
+
+
+def _challenge_due(db: Any, subject: str, goal: str, serialized: str) -> bool:
+    """One optional falsification lens per three independent planner turns.
+
+    Only a current comparison that actually gave rise to this active goal
+    qualifies. No new planner turn, forced search or project authority.
+    """
+    payload = durable_json(serialized, "research context", goal)
+    brief = payload.get("topic_review")
+    if (
+        not brief
+        or brief.get("goal_id") != goal
+        or not any(
+            h.get("state") in ("provisional", "contested") and h.get("test_against")
+            for h in brief.get("alternatives", [])
+        )
+    ):
+        return False
+    recent = db.execute(
+        """SELECT c.idempotency_key FROM research_search_runs r
+        JOIN model_calls c ON c.subject_id=r.subject_id AND c.call_id=r.planner_call_id
+        WHERE r.subject_id=? AND r.project_id IS NULL AND r.phase_id IS NULL
+        ORDER BY r.rowid DESC LIMIT 2""",
+        (subject,),
+    )
+    return not any(":discovery-v1:challenge" in row[0] for row in recent)
 
 
 class AutonomousResearchValidationError(ValueError):
@@ -342,13 +369,23 @@ class AutonomousResearch:
             else:
                 with self.database.connection() as connection:
                     mode, established = discovery_policy(connection, self.subject_id)
+                    if (
+                        not mode
+                        and context.brief_hash
+                        and _challenge_due(
+                            connection, self.subject_id, goals[0].goal_id, context.serialized
+                        )
+                    ):
+                        mode = "challenge"
                     lead = (
                         unread_lead(
                             unread_candidates(connection, self.subject_id),
                             goals[0].title,
                             goals[0].description,
                         )
-                        if mode and self.settings.max_research_reads_per_run >= 2
+                        if mode
+                        and mode != "challenge"
+                        and self.settings.max_research_reads_per_run >= 2
                         else None
                     )
                 if context.brief_hash:
@@ -956,7 +993,16 @@ class AutonomousResearch:
                     "Reconsider it against current evidence and the subject's own history. "
                     "Never copy its private text or identifiers into a query."
                 )
-        if mode == "serendipity":
+        if mode == "challenge":
+            system += (
+                " For the matching topic_review goal only, consider a falsification search. "
+                "Seek an independent measurement or counterexample that could overturn a "
+                "provisional or contested explanation. Describe the discriminating result in "
+                "expected_information. Missing evidence is not a refutation. A reconsider or "
+                "release reflection is a reason to reassess effort, not an order. Wait or "
+                "choose another goal if this check would not be informative."
+            )
+        elif mode == "serendipity":
             system += (
                 " Consider an unexpected connection outside the familiar field. "
                 "Only pursue it if a specific unresolved question for the chosen goal "

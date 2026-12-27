@@ -638,6 +638,12 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
                 # The manually analyzed seed counts as reading but not model output.
                 self.assertEqual(growth["reading"]["distinct"], [0, 2])
                 self.assertEqual(growth["efficiency"]["outputs"], [0, 1])
+                self.assertEqual(growth["efficiency"]["verified"], [0, 1])
+                self.assertEqual(growth["efficiency"]["unverified"], [0, 0])
+                stages = growth["pipeline"]["families"]["world"]
+                for k in ("calls", "dispatched_calls", "succeeded", "committed", "effect"):
+                    self.assertEqual(stages[k], 1)
+                self.assertNotIn(oid, str(growth))
             WorldIntegrity(self.db).verify(self.subject)
             self.sources.revise(
                 seed.source_id,
@@ -1280,6 +1286,10 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             )
             self.assertGreater(cost["calls"], 0)
             self.assertEqual(growth["exploration"]["queries"], [0, 1])
+            self.assertGreater(growth["exploration"]["leads"][1], 0)
+            self.assertEqual(growth["exploration"]["fetched"], [0, 1])
+            self.assertEqual(growth["exploration"]["analyzed"], [0, 0])
+            self.assertEqual(growth["exploration"]["with_claims"], [0, 0])
             self.assertNotIn(record.research_id, str(growth))
             self.assertEqual(growth["reading"]["reads"], [0, 0])
             assert db.total_changes == 0
@@ -1337,6 +1347,10 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             after = exploration_trace(db, self.subject, history, float("inf"))["runs"][0]
             assert after["support"] == after["counter"] == after["analyzed"] == 1
             assert after["missing_receipts"] == 1 and after["forecasts"] == 0
+            counts = growth_snapshot(
+                db, self.subject, datetime.now(UTC) + timedelta(seconds=1), float("inf")
+            )["exploration"]
+            assert counts["analyzed"] == [0, 1] and counts["with_claims"] == [0, 0]
             assert after["tokens"] == trace["tokens"]
         with patch.object(
             AutonomousResearch, "verified_readings", side_effect=IntegrityError("fixture")

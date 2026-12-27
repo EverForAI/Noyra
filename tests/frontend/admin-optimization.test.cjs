@@ -1628,6 +1628,20 @@ test("budgeted maintenance shows memory retry separately from validation progres
   assert.doesNotMatch(summary.innerHTML,/内存压力延期/);
 });
 
+test("growth separates evidence stages, keeps unknowns and fails closed on inconsistent counts", () => {
+  const {sandbox}=observationContext();
+  const world={calls:8,dispatched_calls:7,succeeded:5,failed:2,invalid_structure:1,unknown:1,committed:3,effect:2,rejected:1,unverified:1};
+  const g={format:"growth/v1",as_of:"2026-12-01T00:00:00Z",
+    pipeline:{status:"ok",limit:100,families:{world,private:{text:"secret"}},other_calls:1},
+    exploration:{status:"ok",queries:[0,1],recent:[],leads:[0,9],fetched:[0,4],analyzed:[0,3],with_claims:[0,2],missing:[0,1]},
+    interests:{status:"ok",sustain:[0,3],release:[0,1],reconsider:[0,0],uncertain:[0,0],with_search:[0,3],with_reading:[0,1],unattributed:[0,1]}};
+  const text=()=>JSON.stringify(sandbox.growthRows(g));
+  for (const v of ["8 / 7 / 5 / 3 / 2","2（1） / 1 / 0 / 1 / 1","4 / 3 / 2","3 / 1 / 1"]) assert.ok(text().includes(v),text());
+  assert.doesNotMatch(text(),/secret/);
+  world.effect=6;g.exploration.with_claims[1]=5;g.interests.with_reading[1]=6;
+  assert.doesNotMatch(text(),/效果凭据|研究正文|非因果/);
+});
+
 test("growth compares retained windows, marks unknown prices and never renders raw notes", () => {
   const {sandbox} = observationContext();
   const g = {format:"growth/v1",as_of:"2026-12-01T00:00:00Z",
@@ -1637,10 +1651,10 @@ test("growth compares retained windows, marks unknown prices and never renders r
       new:[0,2],links:[0,1],recent:[{ref:"abcde123",state:"active",observations:2,hypotheses:1,question:"private"}]},
     reading:{status:"ok",reads:[0,4],distinct:[0,3],hosts:[0,2],largest:[0,3],new_hosts:2},
     exploration:{status:"ok",queries:[0,1],recent:["123456ab"]},
-    efficiency:{status:"ok",calls:[1,3],cost:[0,10000],missing:[1,0],estimated:[0,1],outputs:[1,2]},
+    efficiency:{status:"ok",calls:[1,3],verified:[0,1],unverified:[1,0],cost:[0,10000],missing:[1,0],estimated:[0,1],outputs:[1,2]},
     interests:{status:"limited"},results:{status:"ok",comparisons:[1,2],deliveries:[0,1]}};
   const text = () => JSON.stringify(sandbox.growthRows(g));
-  for (const label of ["新增争议","1 → 7","窗口不足","abcde123","123456ab","暂无新证据","0 → 2","无样本 → 75.0%","费用不全 → 估算 0.005","统计上限"]) assert.ok(text().includes(label),text());
+  for (const label of ["新增争议","1 → 7","窗口不足","abcde123","123456ab","暂无新证据","0 → 2","无样本 → 75.0%","费用不全 → 估算 0.005","依据不全 → 估算 0.01","统计上限"]) assert.ok(text().includes(label),text());
   assert.ok(!text().includes("private"));
   g.topics.recent[0].ref="<img>";
   g.exploration.recent=["private"];

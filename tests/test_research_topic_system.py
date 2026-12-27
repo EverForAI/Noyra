@@ -278,6 +278,8 @@ def test_growth_cost_is_scoped_counts_retries_and_degrades_independently() -> No
     db.row_factory = sqlite3.Row
     try:
         db.executescript("""
+            CREATE TABLE events(event_id,subject_id,event_type,source,privacy_level,
+                payload_archive_key,payload_json,payload_hash);
             CREATE TABLE model_calls(call_id,subject_id,purpose,created_at,status,usage_estimated);
             CREATE TABLE model_attempts(call_id,subject_id,status,usage_source,
                 pricing_snapshot_json,cost_microusd);
@@ -305,6 +307,8 @@ def test_growth_cost_is_scoped_counts_retries_and_degrades_independently() -> No
             estimated=[0, 1],
             missing=[1, 0],
             outputs=[0, 1],
+            verified=[0, 0],
+            unverified=[0, 2],
         )
         assert metrics["reading"] == {"status": "unavailable"}
         db.executescript("""

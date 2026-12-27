@@ -18,7 +18,8 @@ class ResearchBehaviorTests(unittest.TestCase):
                 link_type TEXT, relation TEXT
             );
             CREATE TABLE research_search_runs(
-                research_id TEXT, subject_id TEXT, goal_id TEXT, created_at TEXT
+                research_id TEXT, subject_id TEXT, goal_id TEXT, created_at TEXT,
+                project_id TEXT, phase_id TEXT, status TEXT DEFAULT 'accepted'
             );
             CREATE TABLE outcome_evaluations(
                 subject_id TEXT, source_type TEXT, source_id TEXT
@@ -34,7 +35,7 @@ class ResearchBehaviorTests(unittest.TestCase):
 
     def test_only_strictly_later_integrity_verified_runs_are_counted(self) -> None:
         self.db.executemany(
-            "INSERT INTO research_search_runs VALUES(?,?,?,?)",
+            "INSERT INTO research_search_runs VALUES(?,?,?,?,NULL,NULL,'accepted')",
             [
                 ("same-time", "s", "g", "2026-12-01T00:00:00Z"),
                 ("later", "s", "g", "2026-12-01T00:00:01Z"),
@@ -57,7 +58,7 @@ class ResearchBehaviorTests(unittest.TestCase):
 
     def test_bounded_interval_excludes_equal_time_and_later_runs(self) -> None:
         self.db.executemany(
-            "INSERT INTO research_search_runs VALUES(?,?,?,?)",
+            "INSERT INTO research_search_runs VALUES(?,?,?,?,NULL,NULL,'accepted')",
             [
                 ("at-start", "s", "g", "2026-12-01T00:00:00Z"),
                 ("within", "s", "g", "2026-12-01T00:00:01Z"),
@@ -90,7 +91,7 @@ class ResearchBehaviorTests(unittest.TestCase):
 
     def test_research_run_sample_discloses_truncation(self) -> None:
         self.db.executemany(
-            "INSERT INTO research_search_runs VALUES(?,?,?,?)",
+            "INSERT INTO research_search_runs VALUES(?,?,?,?,NULL,NULL,'accepted')",
             [
                 (f"run-{index:02d}", "s", "g", f"2026-12-01T00:00:{index:02d}Z")
                 for index in range(26)
@@ -108,7 +109,7 @@ class ResearchBehaviorTests(unittest.TestCase):
 
     def test_outcome_evaluations_are_counted_by_distinct_research_run(self) -> None:
         self.db.execute(
-            "INSERT INTO research_search_runs VALUES(?,?,?,?)",
+            "INSERT INTO research_search_runs VALUES(?,?,?,?,NULL,NULL,'accepted')",
             ("run", "s", "g", "2026-12-01T00:00:01Z"),
         )
         self.db.executemany(
@@ -160,6 +161,57 @@ class ResearchBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(result["behavior_state"], "no_post_review_research_observed")
         self.assertTrue(result["no_action_is_not_disinterest"])
+
+    def test_dense_boundary_is_not_reported_as_inactivity(self) -> None:
+        self.db.executemany(
+            "INSERT INTO research_search_runs VALUES(?,?,?, ?,NULL,NULL,'accepted')",
+            [(str(i), "s", "g", "2026-12-01T01:00:00Z") for i in range(65)],
+        )
+        result = interest_behavior_since_review(
+            self.db,
+            "s",
+            "t",
+            "2026-12-01T00:00:00Z",
+            lambda *_: self.fail("ambiguous sample"),
+            observed_until="2026-12-01T01:00:00Z",
+        )
+        self.assertTrue(result["research_run_sample_truncated"])
+        self.assertEqual(result["behavior_state"], "ambiguous_run_sample")
+
+    def test_project_work_never_counts_as_independent_interest(self) -> None:
+        self.db.execute(
+            "INSERT INTO research_search_runs VALUES('r','s','g',?, 'p','ph','accepted')",
+            ("2026-12-01T00:00:01Z",),
+        )
+        result = interest_behavior_since_review(
+            self.db, "s", "t", "2026-12-01T00:00:00Z", lambda *_: self.fail("project")
+        )
+        self.assertEqual(result["research_run_count"], 0)
+
+    def test_offsets_and_submillisecond_boundaries_do_not_double_credit(self) -> None:
+        self.db.executemany(
+            "INSERT INTO research_search_runs VALUES(?,?,?,?,NULL,NULL,'accepted')",
+            [
+                ("start", "s", "g", "2026-12-01T08:00:00+08:00"),
+                ("inside", "s", "g", "2026-11-30T19:00:00.000002-05:00"),
+                ("end", "s", "g", "2026-12-01T00:00:00.000003Z"),
+            ],
+        )
+        seen: list[str] = []
+
+        def verify(_db: sqlite3.Connection, _subject: str, row: sqlite3.Row) -> None:
+            seen.append(row["research_id"])
+
+        result = interest_behavior_since_review(
+            self.db,
+            "s",
+            "t",
+            "2026-12-01T08:00:00+08:00",
+            verify,
+            observed_until="2026-12-01T00:00:00.000003Z",
+        )
+        self.assertEqual(seen, ["inside"])
+        self.assertEqual(result["research_run_count"], 1)
 
 
 if __name__ == "__main__":

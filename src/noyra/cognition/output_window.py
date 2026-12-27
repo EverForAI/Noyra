@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter
+from collections.abc import Callable
 from typing import Any
 
 from noyra.core.errors import IntegrityError
@@ -37,13 +38,35 @@ def _outcome(db: sqlite3.Connection, subject: str, family: str, target: str, cal
             """SELECT e.payload_json,e.payload_hash,o.status FROM events e
             JOIN observations o ON o.subject_id=e.subject_id AND o.observation_id=?
             WHERE e.subject_id=? AND e.event_id=? AND e.event_type='cognition_committed'
-            AND e.source='cognition_supervisor' AND e.payload_archive_key IS NULL
+            AND e.source='cognition_supervisor' AND e.privacy_level='private'
+            AND o.injection_signals_json='[]' AND e.payload_archive_key IS NULL
             AND length(CAST(e.payload_json AS BLOB))<=16384""",
             (target, subject, "evt_world_commit_" + content_hash([subject, target])),
         ).fetchone()
         data = _payload(row)
         if row and data.get("model_call_id") == call and data.get("observation_id") == target:
-            return "effect" if row[2] == "analyzed" and data.get("claim_ids") else "commit_only"
+            ids = data.get("claim_ids")
+            if (
+                not isinstance(ids, list)
+                or len(ids) > 4
+                or not all(isinstance(i, str) and i for i in ids)
+            ):
+                raise IntegrityError("invalid cognition claim references")
+            if row[2] != "analyzed" or not ids:
+                return "commit_only"
+            # Check the first revision, not today's potentially corrected head.
+            marks = ",".join("?" for _ in ids)
+            linked = db.execute(
+                f"""SELECT count(*) FROM world_claims c
+                JOIN world_claim_revisions r ON r.claim_id=c.claim_id AND r.revision_number=1
+                WHERE c.subject_id=? AND c.claim_id IN ({marks})
+                AND json_array_length(r.evidence_observation_ids_json)=1
+                AND json_extract(r.evidence_observation_ids_json,'$[0]')=?""",
+                (subject, *ids, target),
+            ).fetchone()[0]
+            if linked != len(ids):
+                raise IntegrityError("unbound cognition claim references")
+            return "effect"
     elif family == "thought":
         agenda, _, number = target.partition(":")
         if not number.isascii() or not number.isdigit() or len(number) > 9:
@@ -135,7 +158,9 @@ def _outcome(db: sqlite3.Connection, subject: str, family: str, target: str, cal
     return "unverified"
 
 
-def output_window(db: sqlite3.Connection, subject: str) -> dict[str, Any]:
+def output_window(
+    db: sqlite3.Connection, subject: str, *, checkpoint: Callable[[], None] | None = None
+) -> dict[str, Any]:
     """Last 100 logical calls across all purposes. Include failures in unit cost."""
     groups: dict[str, Counter[str]] = {}
     rejection_ids = set()
@@ -148,6 +173,8 @@ def output_window(db: sqlite3.Connection, subject: str) -> dict[str, Any]:
         ORDER BY rowid DESC LIMIT 100""",
         (subject,),
     ):
+        if checkpoint:
+            checkpoint()
         kind = {
             "cognition_rejected": "world",
             "research_rejected": "planning",
@@ -159,6 +186,8 @@ def output_window(db: sqlite3.Connection, subject: str) -> dict[str, Any]:
         FROM model_calls WHERE subject_id=? ORDER BY rowid DESC LIMIT 100""",
         (subject,),
     ):
+        if checkpoint:
+            checkpoint()
         cid, purpose, status, error, _ = call
         prefix, _, target = purpose.partition(":")
         family = _FAMILIES.get(prefix, "other")
@@ -173,6 +202,9 @@ def output_window(db: sqlite3.Connection, subject: str) -> dict[str, Any]:
         ).fetchall()
         if len(attempts) > 32:
             raise IntegrityError("too many attempts in output sample")
+        group["dispatched_calls"] += int(
+            any(a[1] not in ("authorized", "cancelled") for a in attempts)
+        )
         group.update(CognitiveWorkUsageProjection._usage_for_call(call, attempts))
         group["invalid_structure"] += int(
             status == "failed" and error == "structured_output_invalid"

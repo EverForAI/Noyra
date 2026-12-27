@@ -645,6 +645,8 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
             end = datetime.fromisoformat(self.clock_value) + timedelta(seconds=1)
             metrics = growth_snapshot(db, self.subject_id, end, float("inf"))
             self.assertEqual(metrics["interests"]["sustain"], [0, 1])
+            self.assertEqual(metrics["interests"]["unattributed"], [0, 1])
+            self.assertEqual(metrics["interests"]["with_search"], [0, 0])
         # A fresh coordinator must recover the immutable trajectory history from storage.
         development = MotivationDevelopment(
             self.kernel.database,

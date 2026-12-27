@@ -990,6 +990,33 @@ function growthRows(g) {
     if (!Array.isArray(d.recent) || d.recent.length > Math.min(5,d.queries[1]) || !d.recent.every(ref)) return null;
     return [["主动研究 · 不同检索式（含失败）", trend(d.queries)], ["近 30 天检索编号", d.recent.join(" · ") || "无记录"]];
   });
+  group("exploration", "研究阅读证据", ["leads","fetched","analyzed","with_claims","missing"], d => {
+    if (!d.analyzed.every((n,i) => d.with_claims[i] <= n && n <= d.fetched[i])) return null;
+    return [["各轮检索命中（含重复，非阅读）",trend(d.leads)],
+      ["研究正文 · 去重获取 / 已分析 / 有判断回执",trend([0,1].map(i =>
+        `${d.fetched[i]} / ${d.analyzed[i]} / ${d.with_claims[i]}`))],
+      ["缺少阅读回执的研究次数",trend(d.missing)]];
+  });
+  group("pipeline", "近期认知产出", [], d => {
+    if (d.limit !== 100 || !count(d.other_calls) || !d.families || typeof d.families !== "object" || Array.isArray(d.families)) return null;
+    const labels = {world:"世界认知",thought:"自主思考",planning:"研究规划",sleep:"睡眠反思",expression:"表达规划",review:"表达复核"};
+    let total=d.other_calls;
+    const stages=[];
+    for (const [key,label] of Object.entries(labels)) {
+      const x=d.families[key];
+      if (x===undefined) continue;
+      if (!["calls","dispatched_calls","succeeded","failed","unknown","invalid_structure","rejected","unverified","committed","effect"].every(k=>count(x?.[k])) ||
+          x.dispatched_calls>x.calls || x.succeeded+x.failed+x.unknown>x.calls || x.invalid_structure>x.failed ||
+          x.committed+x.rejected+x.unverified!==x.succeeded || x.effect>x.committed) return null;
+      total+=x.calls;
+      stages.push([`${label} · 调用 / 有发送记录 / 结构成功 / 提交 / 效果凭据`,
+        [x.calls,x.dispatched_calls,x.succeeded,x.committed,x.effect].join(" / ")]);
+      stages.push([`${label} · 失败（其中结构错误）/ 未知 / 未终结 / 业务拒绝 / 成功未核实`,
+        `${x.failed}（${x.invalid_structure}） / ${x.unknown} / ${x.calls-x.succeeded-x.failed-x.unknown} / ${x.rejected} / ${x.unverified}`]);
+    }
+    if (total>100) return null;
+    return [["最近最多 100 次模型调用（非月度）",total ? `样本 ${total} · 其他 ${d.other_calls} · 效果凭据不代表结论正确` : "无样本"], ...stages];
+  });
   group("topics", "研究课题", ["new","links"], d => {
     const states = {discovered:"已发现", proposed:"已提议", accepted:"已接纳", active:"在研", gathering:"收集", candidate:"候选", paused:"暂停", deferred:"延后"};
     const reasons = {idle:"暂无新证据", stale:"证据过期或撤回", insufficient:"缺少有效比较", goal:"关联目标变化", other:"其他"};
@@ -1021,6 +1048,10 @@ function growthRows(g) {
   group("interests", "兴趣轨迹", ["sustain","reconsider","release","uncertain"], d => [
     ["兴趣复核 · 维持 / 重新考虑 / 放下 / 未定",trend([0,1].map(i =>
       [d.sustain[i],d.reconsider[i],d.release[i],d.uncertain[i]].join(" / ")))]]);
+  group("interests", "复核后行为", ["with_search","with_reading","unattributed","sustain","reconsider","release","uncertain"], d =>
+    d.with_search.every((n,i) => d.with_reading[i]<=n && n+d.unattributed[i]<=d.sustain[i]+d.reconsider[i]+d.release[i]+d.uncertain[i]) &&
+    [["兴趣复核后 · 有研究 / 有阅读 / 归因不足（非因果）",trend([0,1].map(i =>
+      `${d.with_search[i]} / ${d.with_reading[i]} / ${d.unattributed[i]}`))]]);
   group("efficiency", "世界认知成本", ["calls","outputs","cost","missing","estimated"], d => {
     if (!d.calls.every((n,i) => d.outputs[i] <= n && d.estimated[i] <= n)) return null;
     return [["世界认知调用 / 关联去重正文",trend(d.calls.map((n,i) => `${n} / ${d.outputs[i]}`))],
@@ -1029,6 +1060,16 @@ function growthRows(g) {
         if (!n) return "无产出";
         const unit = d.cost[i]/n;
         return (d.estimated[i] ? "估算 " : "") + (unit > 0 && unit < 1 ? "<0.000001" : formatMicroUsd(Math.round(unit)));
+      }))]];
+  });
+  group("efficiency", "有判断回执的正文成本", ["calls","outputs","verified","unverified","cost","missing","estimated"], d => {
+    if (!d.calls.every((n,i) => d.verified[i]<=d.outputs[i] && d.outputs[i]<=n && d.estimated[i]<=n && d.verified[i]+d.unverified[i]<=n)) return null;
+    return [["去重正文 · 有判断回执 / 未核实成功调用",trend(d.verified.map((n,i) => `${n} / ${d.unverified[i]}`))],
+      ["每份有判断回执的正文成本（USD，含重试）",trend(d.verified.map((n,i) => {
+        if (d.missing[i] || d.unverified[i]) return "依据不全";
+        if (!n) return "无可核实产出";
+        const unit=d.cost[i]/n;
+        return (d.estimated[i] ? "估算 " : "") + (unit>0 && unit<1 ? "<0.000001" : formatMicroUsd(Math.round(unit)));
       }))]];
   });
   return rows;
