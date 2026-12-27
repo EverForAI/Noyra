@@ -701,7 +701,7 @@ async function logout() {
   runtimeLogCursor=null;runtimeLogBrowsingHistory=false;upgradeSubmitting=false;upgradeConfirmedTarget=null;upgradeTaskMismatchSince=null;upgradeTaskId=null;upgradeStatusAvailable=false;upgradeCheckResult=null;
   publicPostCursor="";publicPostRows=[];publicPostActionKeys.clear();publicPostLoadVersion++;
   channelBindings=[]; modelPageOffset=0; usageResourcePage=0; usageLoadVersion++; usageResourceVersion++; healthLoadVersion++; healthPages.model=0; healthPages.search=0; renderedModelQuery=null;
-  for(const id of ["world-acquisition-summary","world-acquisition-status","model-list","runtime-log-list","lifecycle-summary","lifecycle-timeline","public-post-review-list","overview-attention","overview-observation","overview-events","overview-lifecycle","overview-metrics","cognition-summary","storage-summary","search-provider-list","capability-list","channel-list","binding-list","migration-policy-summary","migration-target-list","migration-proposal-list","migration-task-list","runtime-summary","project-recovery-list","public-post-usage","setup-guide-list","model-observability-summary","model-provider-health-list","search-provider-health-list","retention-summary","upgrade-log-summary","upgrade-confirmation-sha"])$("#"+id).replaceChildren();
+  for(const id of ["world-acquisition-summary","world-acquisition-status","model-list","runtime-log-list","lifecycle-summary","lifecycle-timeline","public-post-review-list","overview-attention","overview-observation","overview-events","overview-lifecycle","overview-metrics","overview-growth","cognition-summary","storage-summary","search-provider-list","capability-list","channel-list","binding-list","migration-policy-summary","migration-target-list","migration-proposal-list","migration-task-list","runtime-summary","project-recovery-list","public-post-usage","setup-guide-list","model-observability-summary","model-provider-health-list","search-provider-health-list","retention-summary","upgrade-log-summary","upgrade-confirmation-sha"])$("#"+id).replaceChildren();
   for(const node of document.querySelectorAll("#admin-shell .form-status, #admin-shell .card-state, #admin-shell dd, #subject-name, #subject-meta, #overview-updated, #upgrade-commit-title"))node.textContent="";
   for(const form of document.querySelectorAll("#admin-shell form")){form.reset();for(const name of ["dirty","revision","lengthRevision"])delete form.dataset[name];}
   for(const control of document.querySelectorAll("#admin-shell button, #migration-policy-form input, #migration-policy-form select")) control.disabled=false;
@@ -723,6 +723,9 @@ async function loadOverview() {
   const failures=results.flatMap((row,index)=>row.status==="rejected" ? [{label:sources[index],error:row.reason}] : []);
   const state=results[0].status==="fulfilled" ? results[0].value : null;
   const diagnostics=results[1].status==="fulfilled" ? results[1].value : null;
+  $("#overview-growth").innerHTML = summaryRows(growthRows(
+    diagnostics?.format === "noyra-runtime-observation/v1" ? diagnostics.growth : null
+  ));
   const runtimeReadError = results[1].status === "rejected" ? results[1].reason : null;
   const encryptedStorageBlocked = isEncryptedStorageBlocked(runtimeReadError);
   if(state){$("#subject-name").textContent=state.display_name || state.subject_id || "Noyra";$("#subject-meta").textContent=lifecycleLabels[state.lifecycle?.state] || "生命周期未知";$("#health-mark").textContent=state.online ? "●":"○";}
@@ -888,6 +891,71 @@ function milestoneRows(contract) {
     return `${label}，核对阅读 ${r.reads} 次、来源 ${r.sources} 个、去重材料 ${r.distinct} 份，其中前序已计入 ${r.repeated} 份；${links}（可重叠，不证明目标修订）`;
   });
   return [[`里程碑 ${contract.reference}`, `${statuses[contract.status] || "未确认"} · ${contract.criteria} 项项目条件；当前有依据 ${contract.supported}/${details.length}，已完成但暂不计入 ${contract.held}。${details.join("；")}`]];
+}
+
+function growthRows(g) {
+  if (g?.format !== "growth/v1" || typeof g.as_of !== "string" || !Number.isFinite(Date.parse(g.as_of))) {
+    return [["成长记录", "暂不可读"]];
+  }
+  const rows = [["统计截止", formatTimestamp(new Date(g.as_of).toISOString())]];
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const pair = v => Array.isArray(v) && v.length === 2 && count(v[0]) && count(v[1]);
+  const ref = v => typeof v === "string" && /^[a-f0-9]{8}$/.test(v);
+  function group(key, title, fields, render) {
+    const data = g[key];
+    const values = data?.status === "ok" && fields.every(k => pair(data[k])) && render(data);
+    if (values) rows.push(...values);
+    else rows.push([title, data?.status === "limited" ? "记录超出统计上限" : "暂不可读"]);
+  }
+  const trend = v => v.join(" → ");
+  group("coverage", "可观察时长", ["days"], d => d.days[0] <= d.days[1] && d.days[1] <= 30 && [
+    ["主体存续整天数（不保证记录完整）", trend(d.days) + (d.days[0] < 30 ? " · 窗口不足，不宜直接比较" : "")]]);
+  group("exploration", "主动探索", ["queries"], d => {
+    if (!Array.isArray(d.recent) || d.recent.length > Math.min(5,d.queries[1]) || !d.recent.every(ref)) return null;
+    return [["主动研究 · 不同检索式（含失败）", trend(d.queries)], ["近 30 天检索编号", d.recent.join(" · ") || "无记录"]];
+  });
+  group("topics", "研究课题", ["new","links"], d => {
+    const states = {discovered:"已发现", proposed:"已提议", accepted:"已接纳", active:"在研", gathering:"收集", candidate:"候选", paused:"暂停", deferred:"延后"};
+    const reasons = {idle:"暂无新证据", stale:"证据过期或撤回", insufficient:"缺少有效比较", goal:"关联目标变化", other:"其他"};
+    if (![d.active,d.gathering,d.candidates,d.paused,d.deferred].every(count) || !d.reasons ||
+        !Array.isArray(d.recent) || d.recent.length > 5 || !d.recent.every(t => ref(t?.ref) &&
+          typeof t.state === "string" && Object.hasOwn(states,t.state) && count(t.observations) && count(t.hypotheses))) return null;
+    const entries = Object.entries(d.reasons);
+    if (!entries.every(([k,n]) => Object.hasOwn(reasons,k) && count(n)) ||
+        entries.reduce((sum,[,n]) => sum+n,0) !== d.paused+d.deferred) return null;
+    return [["当前在研 / 收集 / 候选", `${d.active} / ${d.gathering} / ${d.candidates}`],
+      ["暂停 / 延后", `${d.paused} / ${d.deferred}`],
+      ["暂停与延后原因", entries.map(([k,n]) => `${reasons[k]} ${n}`).join(" · ") || "无记录"],
+      ["新方向线索 · 与前期无词项重叠的至少两条来源记录的课题", d.new_directions === null ? "前期样本不足" :
+        count(d.new_directions) && d.new_directions <= d.new[1] ? d.new_directions : "暂不可读"],
+      ["新建课题",trend(d.new)], ["新增课题关联",trend(d.links)],
+      ...d.recent.map(t => [`近期课题 #${t.ref}`, `${states[t.state]} · 来源 ${t.observations} · 假设 ${t.hypotheses}`])];
+  });
+  group("reading", "网页阅读", ["reads","distinct","hosts","largest"], d => {
+    if (!count(d.new_hosts) || d.new_hosts > d.hosts[1] || !d.reads.every((n,i) =>
+        [d.distinct[i],d.hosts[i],d.largest[i]].every(x => n ? x > 0 && x <= n : x === 0))) return null;
+    return [["已分析网页 / 去重正文",trend(d.reads.map((n,i) => `${n} / ${d.distinct[i]}`))],
+      ["来源主机数",trend(d.hosts)], ["本期出现、前期未见的主机", d.new_hosts],
+      ["最大单一主机占比",trend(d.reads.map((n,i) => n ? `${(100*d.largest[i]/n).toFixed(1)}%` : "无样本"))]];
+  });
+  group("results", "研究成果", ["comparisons","deliveries"], d => [
+    ["报告中的阶段比较",trend(d.comparisons)], ["通过独立验收的报告版本",trend(d.deliveries)]]);
+  group("corrections", "知识修订", ["changed","retracted"], d => [
+    ["命题改写",trend(d.changed)], ["判断撤回",trend(d.retracted)]]);
+  group("interests", "兴趣轨迹", ["sustain","reconsider","release","uncertain"], d => [
+    ["兴趣复核 · 维持 / 重新考虑 / 放下 / 未定",trend([0,1].map(i =>
+      [d.sustain[i],d.reconsider[i],d.release[i],d.uncertain[i]].join(" / ")))]]);
+  group("efficiency", "世界认知成本", ["calls","outputs","cost","missing","estimated"], d => {
+    if (!d.calls.every((n,i) => d.outputs[i] <= n && d.estimated[i] <= n)) return null;
+    return [["世界认知调用 / 关联去重正文",trend(d.calls.map((n,i) => `${n} / ${d.outputs[i]}`))],
+      ["每份去重正文成本（USD，含重试）",trend(d.outputs.map((n,i) => {
+        if (d.missing[i]) return "费用不全";
+        if (!n) return "无产出";
+        const unit = d.cost[i]/n;
+        return (d.estimated[i] ? "估算 " : "") + (unit > 0 && unit < 1 ? "<0.000001" : formatMicroUsd(Math.round(unit)));
+      }))]];
+  });
+  return rows;
 }
 
 function inquiryQualityRows(q) {

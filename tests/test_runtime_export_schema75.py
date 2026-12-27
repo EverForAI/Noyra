@@ -36,8 +36,18 @@ def test_current_schema_ownership_graph_classifies_migration_tables(tmp_path: Pa
         "migration_rejections",
         "migration_targets",
         "migration_tasks",
+        "research_report_versions",
+        "research_report_reassessments",
+        "research_report_cursor",
+        "research_report_diffs",
+        "research_report_deliveries",
+        "research_report_followups",
     ):
         assert graph[table].mode == "subject"
+    decision = graph["research_report_decisions"]
+    assert decision.mode == "parent"
+    assert decision.parent_table == "research_report_reassessments"
+    assert decision.parent_key == decision.child_key == "request_id"
     assert graph["migration_target_challenges"].mode == "parent"
     assert graph["persistent_features"].mode == "skipped"
     assert {"recipient_public_key", "recipient_key_fingerprint"} <= set(target_columns)

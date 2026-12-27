@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from noyra.cognition.growth import growth_snapshot
 from noyra.cognition.research_report import ResearchReportStore
 from noyra.cognition.settings import CognitionSettings
 from noyra.cognition.topic_system import ResearchTopicStore, fingerprint, normalize_question
@@ -156,7 +158,7 @@ def test_topic_lineage_is_conservative_and_atomic() -> None:
         temp.cleanup()
 
 
-@pytest.mark.parametrize("version", [131, 132, 135])
+@pytest.mark.parametrize("version", [131, 132, 135, 137])
 def test_topic_migration_rollback_and_retry(tmp_path: Path, version: int) -> None:
     from unittest.mock import patch
 
@@ -232,35 +234,78 @@ def test_research_delivery_requires_real_reviewed_citations_and_is_idempotent() 
         )
 
 
-def test_accepted_report_followups_are_queued_without_creating_goals() -> None:
+def test_growth_is_private_scoped_and_read_only_with_adjacent_windows() -> None:
     temp, kernel = case()
     try:
-        store = ResearchTopicStore(kernel.database, "topic-test")
-        topic = store.ensure_from_question("What makes a stable test question?")
-        report = store.snapshot_report(topic.topic_id, CognitionSettings())
-        reports = ResearchReportStore(kernel.database, "topic-test")
+        end = datetime(2026, 12, 1, tzinfo=UTC)
+        stamp = end.isoformat()
+        store = ResearchTopicStore(kernel.database, "topic-test", clock=lambda: stamp)
+        for days in (61, 60, 30, 0):
+            stamp = (end - timedelta(days=days)).isoformat()
+            topic = store.ensure_from_question(f"private question {days}?")
         with kernel.database.transaction() as db:
-            reports._queue_followups(
-                db,
-                report["report_id"],
-                {"status": "reviewed", "follow_on_topics": ["Why does this stability change?"]},
-                "2026-12-27T00:00:00+00:00",
-            )
-        queued = reports.followups(status="pending")
-        assert len(queued) == 1 and queued[0]["topic_id"] is None
-        admitted = reports.decide_followup(
-            queued[0]["followup_id"],
-            "admit",
-            reason="A bounded next question",
-            now="2026-12-27T00:01:00+00:00",
-        )
-        assert admitted["status"] == "admitted" and admitted["topic_id"]
-        assert (
-            not kernel.database.connection()
-            .__enter__()
-            .execute("SELECT 1 FROM goals WHERE subject_id=?", ("topic-test",))
-            .fetchone()
-        )
+            store.defer(db, topic.topic_id, "private reason")
+        with kernel.database.connection() as db:
+            before = db.total_changes
+            data = growth_snapshot(db, "topic-test", end, float("inf"))
+            for key in (
+                "topics",
+                "exploration",
+                "reading",
+                "results",
+                "interests",
+                "efficiency",
+                "corrections",
+            ):
+                assert data[key]["status"] == "ok", key
+            assert data["topics"]["new"] == [1, 1]
+            assert data["topics"]["reasons"] == {"other": 1}
+            assert "private" not in str(data) and topic.topic_id not in str(data)
+            assert growth_snapshot(db, "other", end, float("inf"))["topics"]["recent"] == []
+            assert growth_snapshot(db, "topic-test", end, 0)["reading"] == {"status": "unavailable"}
+            assert before == db.total_changes
     finally:
         kernel.close()
         temp.cleanup()
+
+
+def test_growth_cost_is_scoped_counts_retries_and_degrades_independently() -> None:
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    try:
+        db.executescript("""
+            CREATE TABLE model_calls(call_id,subject_id,purpose,created_at,status,usage_estimated);
+            CREATE TABLE model_attempts(call_id,subject_id,status,usage_source,
+                pricing_snapshot_json,cost_microusd);
+            CREATE TABLE observations(observation_id,subject_id,status,injection_signals_json,
+                content_hash);
+            INSERT INTO observations VALUES ('page','s','analyzed','[]','body');
+            INSERT INTO model_calls VALUES
+                ('a','s','world_cognition:page','2026-11-01T00:00:00Z','succeeded',0),
+                ('b','s','world_cognition:page','2026-11-02T00:00:00Z','succeeded',1),
+                ('c','s','world_cognition:other','2026-10-31T23:59:59Z','failed',0),
+                ('d','s','world_cognition:page','2026-12-01T00:00:00Z','succeeded',1);
+            INSERT INTO model_attempts VALUES
+                ('a','s','failed','provider','{"status":"priced"}',4),
+                ('a','s','succeeded','provider','{"status":"priced"}',6),
+                ('a','other','succeeded','provider','{"status":"priced"}',800),
+                ('b','s','succeeded','estimated','{"status":"priced"}',5),
+                ('c','s','failed','provider','{"status":"unknown"}',0);
+        """)
+        end = datetime(2026, 12, 1, tzinfo=UTC)
+        metrics = growth_snapshot(db, "s", end, float("inf"))
+        assert metrics["efficiency"] == dict(
+            status="ok",
+            calls=[1, 2],
+            cost=[0, 15],
+            estimated=[0, 1],
+            missing=[1, 0],
+            outputs=[0, 1],
+        )
+        assert metrics["reading"] == {"status": "unavailable"}
+        db.executemany(
+            "INSERT INTO model_attempts VALUES ('a','s','failed','provider',NULL,0)", [()] * 2049
+        )
+        assert growth_snapshot(db, "s", end, float("inf"))["efficiency"] == {"status": "limited"}
+    finally:
+        db.close()

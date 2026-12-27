@@ -175,8 +175,9 @@ optional stronger gate and does not change historical v2/v3 executions.
 ## Follow-up question lifecycle after accepted research
 
 Schema 138 adds `research_report_followups`. When a reviewed report passes
-independent delivery acceptance, its real `follow_on_topics` are copied into a
-deduplicated, subject-bound queue. The queue preserves the report that produced
+independent delivery acceptance, the latest reviewed `next_question` enters a
+queue only if there are no existing child IDs in `follow_on_topics`. The queue is
+deduplicated and subject-bound. The queue preserves the report that produced
 each question and the question hash. It does not create a goal or dispatch
 research.
 
@@ -187,3 +188,44 @@ provenance and reason. Follow-up provenance is append-only, and altered
 questions or cross-subject bindings fail closed. This prevents a successful
 report from silently creating an unbounded chain of autonomous work while still
 allowing genuine new questions to enter the normal topic lifecycle.
+
+For a queued question, agenda discovery respects pending, deferred and abandoned
+states. Admission alone does not open an agenda. The normal fresh material,
+independent origin, review and backlog checks still apply to the exact admitted
+child. A prior version can be replayed for historical verification but cannot
+be newly accepted after the live report changes.
+
+## Longitudinal evidence in the operator overview
+
+`growth/v1` is an optional projection of the runtime observer's existing read
+transaction. No new timer, database, model call or external fetch is involved.
+Each pair is `[previous, recent]` for two adjacent 30-day UTC periods ending at
+`as_of` (inclusive start, exclusive end). These are retained event cohorts, not
+historical database snapshots. Coverage shows whole days of subject lifetime
+within each period, not proof of continuous monitoring. Retention, later analysis and evidence changes
+can affect counts. Current topic states and reasons are not window totals.
+
+* Exploration counts distinct queries in verified, goal-linked research outcomes,
+  including unsuccessful searches but not waits or rejections. Short references
+  are display hints, not identifiers for joining evidence. No query or title is sent.
+* Reading counts analyzed, unflagged reader observations by fetch time and
+  deduplicates bodies within each period. Host concentration counts observations,
+  not publishers. A new-direction hint requires a non-withdrawn topic with at least
+  two source records and two extractable terms, sharing none with eligible topics
+  created in the previous window. Without a baseline the hint is unavailable.
+  Vocabulary drift is not proof of a new discipline.
+* Comparisons are deduplicated by review call across retained reviewed reports;
+  reconstructed acceptance receipts count each version once per window. Neither
+  metric certifies truth. Claim edits compare adjacent propositions; transitions
+  to retracted are separate, potentially overlapping events. Interest dispositions
+  are verified review entries, not an objective measure of motivation.
+* Unit cost uses all non-cancelled attempt costs for world cognition calls created
+  in the period, divided by distinct associated analyzed, unflagged bodies from
+  successful calls. Missing prices, legacy or unsettled usage suppress the rate;
+  estimates are labelled. This is neither a bill nor a whole-project cost.
+
+The shared observation deadline applies. Row caps are 512 for topics, links and
+claim changes, 2048 for reads and attempt joins, and 64 for report joins, interest
+reviews and exploration outcomes. Reports over 256 KiB exceed the display budget.
+A limited or unverifiable section yields no totals; it does not override service
+health. No raw reason, question, report, provider response or address is exposed.

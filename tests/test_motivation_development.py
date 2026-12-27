@@ -5,11 +5,13 @@ import sqlite3
 import tempfile
 import unittest
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Self
 from unittest.mock import patch
 
 from noyra.cognition import CognitionSettings, MotivationDevelopment, WorldSourceConfig
+from noyra.cognition.growth import growth_snapshot
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.cognitive_waits import terminal_wait_reason
 from noyra.core.database import CURRENT_SCHEMA_VERSION
@@ -628,6 +630,10 @@ class MotivationDevelopmentTestCase(unittest.IsolatedAsyncioTestCase):
                     now=self.clock_value,
                 )
 
+        with self.kernel.database.connection() as db:
+            end = datetime.fromisoformat(self.clock_value) + timedelta(seconds=1)
+            metrics = growth_snapshot(db, self.subject_id, end, float("inf"))
+            self.assertEqual(metrics["interests"]["sustain"], [0, 1])
         # A fresh coordinator must recover the immutable trajectory history from storage.
         development = MotivationDevelopment(
             self.kernel.database,

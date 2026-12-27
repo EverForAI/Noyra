@@ -5,12 +5,14 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Self
 from unittest.mock import patch
 
 import httpx
 
+from noyra.cognition.growth import growth_snapshot
 from noyra.core import (
     Database,
     IdentityStore,
@@ -453,6 +455,12 @@ class WorldTestCase(unittest.IsolatedAsyncioTestCase):
             expected_revision=1,
         )
         history = store.evidence_history(claim.claim_id, subject_id=self.subject_id)
+        with self.database.read_transaction() as db:
+            end = datetime.now(UTC) + timedelta(seconds=1)
+            growth = growth_snapshot(db, self.subject_id, end, float("inf"))
+            self.assertEqual(
+                growth["corrections"], dict(status="ok", changed=[0, 1], retracted=[0, 0])
+            )
         self.assertEqual(revised.current_revision, 2)
         self.assertEqual([item.revision_number for item in history], [1, 1, 2, 2])
         self.assertEqual(

@@ -599,6 +599,8 @@ def test_runtime_observation_reads_evidence_capacity_without_writes(
         cognition_enabled=True, interval_seconds=30
     )
 
+    assert observation["growth"]["coverage"]["days"] == [0, 0]
+    assert observation["growth"]["topics"]["status"] == "ok"
     capacity = observation["evidence_capacity"]
     assert observation["database_observation"] == "ok"
     assert capacity["available"] is True

@@ -1627,3 +1627,25 @@ test("budgeted maintenance shows memory retry separately from validation progres
   assert.match(summary.innerHTML,/640 条/);
   assert.doesNotMatch(summary.innerHTML,/内存压力延期/);
 });
+
+test("growth compares retained windows, marks unknown prices and never renders raw notes", () => {
+  const {sandbox} = observationContext();
+  const g = {format:"growth/v1",as_of:"2026-12-01T00:00:00Z",
+    coverage:{status:"ok",days:[12,30]},
+    topics:{status:"ok",active:1,gathering:0,candidates:0,paused:1,deferred:0,reasons:{idle:1},
+      new:[0,2],links:[0,1],recent:[{ref:"abcde123",state:"active",observations:2,hypotheses:1,question:"private"}]},
+    reading:{status:"ok",reads:[0,4],distinct:[0,3],hosts:[0,2],largest:[0,3],new_hosts:2},
+    exploration:{status:"ok",queries:[0,1],recent:["123456ab"]},
+    efficiency:{status:"ok",calls:[1,3],cost:[0,10000],missing:[1,0],estimated:[0,1],outputs:[1,2]},
+    interests:{status:"limited"},results:{status:"ok",comparisons:[1,2],deliveries:[0,1]}};
+  const text = () => JSON.stringify(sandbox.growthRows(g));
+  for (const label of ["窗口不足","abcde123","123456ab","暂无新证据","0 → 2","无样本 → 75.0%","费用不全 → 估算 0.005","统计上限"]) assert.ok(text().includes(label),text());
+  assert.ok(!text().includes("private"));
+  g.topics.recent[0].ref="<img>";
+  g.exploration.recent=["private"];
+  g.efficiency.outputs=[0,0];g.efficiency.missing=[0,0];
+  g.reading.largest=[0,5];g.results.deliveries=[0,Number.MAX_SAFE_INTEGER+1];
+  assert.ok(text().includes("无产出 → 无产出"));
+  assert.doesNotMatch(text(),/private|<img>|125%|abcde123|NaN|Infinity|独立验收/);
+  assert.match(JSON.stringify(sandbox.growthRows(null)),/暂不可读/);
+});

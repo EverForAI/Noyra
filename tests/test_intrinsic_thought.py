@@ -11,6 +11,7 @@ from typing import Literal, Self
 from unittest.mock import patch
 
 from noyra.cognition import CognitionSettings, IntrinsicThought, WorldSourceConfig
+from noyra.cognition.growth import growth_snapshot
 from noyra.core import EventStore, SubjectKernel
 from noyra.core.database import CURRENT_SCHEMA_VERSION
 from noyra.core.errors import IntegrityError
@@ -814,9 +815,33 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         ).isoformat()
         self.record_reading("new", "ocean salinity changed")
         thought._refresh_agenda()
-        store = ResearchTopicStore(self.kernel.database, self.subject_id)
+        store = ResearchTopicStore(
+            self.kernel.database, self.subject_id, clock=lambda: self.clock_value
+        )
         (parent,) = store.list()
+        version = store.snapshot_report(parent.topic_id, self.settings())
+        criteria = ("noyra-check/v1:distinct-content:2",)
+        delivery = store.accept_research_delivery(version["report_id"], criteria)
+        self.assertEqual(store.accept_research_delivery(version["report_id"], criteria), delivery)
+        store.verify_research_delivery(delivery["delivery_id"])
+        with self.kernel.database.connection() as db:
+            end = datetime.fromisoformat(self.clock_value) + timedelta(seconds=1)
+            metrics = growth_snapshot(db, self.subject_id, end, float("inf"))
+            self.assertEqual(
+                metrics["results"], dict(status="ok", comparisons=[0, 1], deliveries=[0, 1])
+            )
+        (queued,) = store.research_followups()
+        self.assertEqual(queued["question"], child)
+        self.assertEqual(queued["status"], "pending")
         self.record_reading("other", "ocean salinity control")
+        thought._refresh_agenda()
+        self.assertFalse(any(t.question == child for t in store.list()))
+        admitted = store.decide_research_followup(
+            queued["followup_id"], "admit", reason="bounded follow-up"
+        )
+        self.assertEqual(admitted["status"], "admitted")
+        with self.assertRaises(IntegrityError):
+            store.decide_research_followup(queued["followup_id"], "admit", reason="duplicate")
         thought._refresh_agenda()
         thought._refresh_agenda()
         (derived,) = [t for t in store.list() if t.question == child]
@@ -1134,6 +1159,10 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             store.report_versions(topic.topic_id)[-1]["report_id"],
             second_report_version["report_id"],
         )
+        with self.assertRaises(IntegrityError):
+            store.accept_research_delivery(
+                first_report_version["report_id"], ("noyra-check/v1:distinct-content:2",)
+            )
         self.assertEqual(revised["status"], "requires_reassessment")
         self.assertEqual(revised["current_findings"], [])
         self.assertEqual(revised["history"], snapshot["history"])

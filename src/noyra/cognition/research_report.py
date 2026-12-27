@@ -368,7 +368,11 @@ class ResearchReportStore:
         return body
 
     def _read(self, row: Any) -> dict[str, Any]:
-        if not row or row["subject_id"] != self.subject_id:
+        return self.read_version(row, self.subject_id)
+
+    @classmethod
+    def read_version(cls, row: Any, subject_id: str) -> dict[str, Any]:
+        if not row or row["subject_id"] != subject_id:
             raise IntegrityError("report unavailable")
         report = strict_json_loads(row["report_json"])
         if (
@@ -380,7 +384,7 @@ class ResearchReportStore:
             )
         ):
             raise IntegrityError("inconsistent report version")
-        self._body(report)
+        cls._body(report)
         return report
 
     def _head(self, db: Any, topic_id: str) -> Any:
@@ -732,6 +736,8 @@ class ResearchReportStore:
             raise IntegrityError("research delivery has no cited sources")
         if any(not isinstance(v, dict) or v.get("issues") for v in sources.values()):
             raise IntegrityError("research delivery has ineligible citations")
+        if not criteria:
+            raise IntegrityError("missing delivery criteria")
         rules: list[tuple[int, int]] = []
         for index, criterion in enumerate(criteria):
             match = re.fullmatch(
@@ -740,9 +746,13 @@ class ResearchReportStore:
             if match is None:
                 raise IntegrityError("research delivery criterion is unsupported")
             rules.append((index, int(match[1])))
-        distinct = len({v.get("content_hash") for v in sources.values()})
-        if not distinct:
+        if any(
+            not isinstance(v.get("content_hash"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", v["content_hash"])
+            for v in sources.values()
+        ):
             raise IntegrityError("research delivery has no content hashes")
+        distinct = len({v["content_hash"] for v in sources.values()})
         failures = [index for index, expected in rules if distinct < expected]
         if failures:
             raise IntegrityError(f"research delivery criteria failed: {failures}")
@@ -773,6 +783,7 @@ class ResearchReportStore:
                 (self.subject_id, report_id),
             ).fetchone()
             report = {**self._read(row), "report_id": report_id}
+            self._require_current(db, report_id, report)
             receipt = self.delivery_receipt(report, criteria)
             existing = db.execute(
                 "SELECT * FROM research_report_deliveries WHERE subject_id=? AND report_id=? "
@@ -791,7 +802,7 @@ class ResearchReportStore:
                 return dict(existing)
             delivery_id = new_id("rdelivery")
             db.execute(
-                "INSERT INTO research_report_deliveries VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO research_report_deliveries VALUES(?,?,?,?,?,?,?,?)",
                 (
                     delivery_id,
                     self.subject_id,
@@ -810,20 +821,26 @@ class ResearchReportStore:
                 ).fetchone()
             )
 
+    def _require_current(self, db: Any, rid: str, report: dict[str, Any]) -> None:
+        from .topic_system import ResearchTopicStore
+
+        topic = ResearchTopicStore(self.database, self.subject_id)._get(db, report["topic_id"])
+        if (
+            self._head(db, report["topic_id"])["report_id"] != rid
+            or self._live(db, topic, CognitionSettings())["report_hash"] != report["report_hash"]
+        ):
+            raise IntegrityError("report is no longer current")
+
     def _queue_followups(self, db: Any, report_id: str, report: dict[str, Any], stamp: str) -> None:
-        if report.get("status") != "reviewed":
+        # follow_on_topics holds child identifiers, never question text.
+        if (
+            report.get("status") != "reviewed"
+            or report["follow_on_topics"]
+            or not report["history"]
+        ):
             return
-        questions = report.get("follow_on_topics", [])
-        if not isinstance(questions, list):
-            raise IntegrityError("research follow-up questions are invalid")
-        for question in questions:
-            if (
-                not isinstance(question, str)
-                or not question.strip()
-                or len(question.strip()) < 3
-                or len(question) > 2000
-            ):
-                raise IntegrityError("research follow-up question is invalid")
+        question = report["history"][-1]["next_question"]
+        if question and 3 <= len(question.strip()) <= 2000:
             clean = question.strip()
             db.execute(
                 "INSERT OR IGNORE INTO research_report_followups "
@@ -884,7 +901,30 @@ class ResearchReportStore:
             if decision == "admit":
                 from .topic_system import ensure_topic_connection
 
+                parent = self._read(
+                    db.execute(
+                        "SELECT * FROM research_report_versions WHERE report_id=?",
+                        (row["report_id"],),
+                    ).fetchone()
+                )
+                self._require_current(db, row["report_id"], parent)
+                delivery = db.execute(
+                    "SELECT * FROM research_report_deliveries WHERE subject_id=? "
+                    "AND report_id=? ORDER BY rowid LIMIT 1",
+                    (self.subject_id, row["report_id"]),
+                ).fetchone()
+                if (
+                    parent["status"] != "reviewed"
+                    or not parent["history"]
+                    or (parent["history"][-1]["next_question"] or "").strip() != row["question"]
+                    or delivery is None
+                    or parent["follow_on_topics"]
+                ):
+                    raise IntegrityError("unverified follow-up")
+                self.checked_receipt(delivery, parent)
                 topic = ensure_topic_connection(db, self.subject_id, row["question"], now=stamp)
+                if topic.topic_id == parent["topic_id"] or topic.status != "gathering":
+                    raise IntegrityError("ineligible follow-up topic")
                 topic_id = topic.topic_id
                 status = "admitted"
             else:
@@ -901,6 +941,27 @@ class ResearchReportStore:
                 ).fetchone()
             )
 
+    @classmethod
+    def checked_receipt(cls, row: Any, report: dict[str, Any]) -> dict[str, Any]:
+        receipt = strict_json_loads(row["acceptance_json"])
+        if (
+            not isinstance(receipt, dict)
+            or not isinstance(receipt.get("criteria"), list)
+            or not all(isinstance(c, str) for c in receipt["criteria"])
+        ):
+            raise IntegrityError("invalid delivery criteria")
+        expected = cls.delivery_receipt(
+            {**report, "report_id": row["report_id"]}, tuple(receipt["criteria"])
+        )
+        if (
+            row["topic_id"] != report["topic_id"]
+            or expected != receipt
+            or row["acceptance_hash"] != receipt.get("acceptance_hash")
+            or row["criteria_hash"] != receipt.get("criteria_hash")
+        ):
+            raise IntegrityError("research delivery acceptance mismatch")
+        return expected
+
     def verify_delivery(self, delivery_id: str) -> dict[str, Any]:
         with self.database.read_transaction() as db:
             row = db.execute(
@@ -909,23 +970,12 @@ class ResearchReportStore:
             ).fetchone()
             if row is None:
                 raise IntegrityError("research delivery is unavailable")
-            receipt = strict_json_loads(row["acceptance_json"])
-            report = {
-                **self._read(
-                    db.execute(
-                        "SELECT * FROM research_report_versions WHERE report_id=?",
-                        (row["report_id"],),
-                    ).fetchone()
-                ),
-                "report_id": row["report_id"],
-            }
-            expected = self.delivery_receipt(report, tuple(receipt.get("criteria", [])))
-            if (
-                expected != receipt
-                or row["acceptance_hash"] != receipt.get("acceptance_hash")
-                or row["criteria_hash"] != receipt.get("criteria_hash")
-            ):
-                raise IntegrityError("research delivery acceptance mismatch")
+            report = self._read(
+                db.execute(
+                    "SELECT * FROM research_report_versions WHERE report_id=?", (row["report_id"],)
+                ).fetchone()
+            )
+            receipt = self.checked_receipt(row, report)
             return dict(row, acceptance=receipt)
 
     def review_due(self, db: Any, settings: CognitionSettings, now: str) -> None:

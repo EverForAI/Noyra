@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ from noyra.cognition import (
     GoalGovernance,
     MetacognitiveControl,
 )
+from noyra.cognition.growth import growth_snapshot
 from noyra.cognitive_wait_maintenance import exploration_summary, governance_summary
 from noyra.core import Database, EventStore, RuntimeLogExporter, SubjectKernel
 from noyra.core.actions import ActionLedger
@@ -631,6 +632,12 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
                     "SELECT evidence_observation_ids_json FROM world_claim_revisions"
                 ).fetchone()
                 self.assertEqual(json.loads(row[0]), [oid])
+                growth = growth_snapshot(
+                    db, self.subject, datetime.now(UTC) + timedelta(seconds=1), float("inf")
+                )
+                # The manually analyzed seed counts as reading but not model output.
+                self.assertEqual(growth["reading"]["distinct"], [0, 2])
+                self.assertEqual(growth["efficiency"]["outputs"], [0, 1])
             WorldIntegrity(self.db).verify(self.subject)
             self.sources.revise(
                 seed.source_id,
@@ -1256,6 +1263,12 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         with self.db.read_transaction() as db:
             db.execute("PRAGMA query_only=ON")
             sample = exploration_trace(db, self.subject, None, float("inf"))
+            growth = growth_snapshot(
+                db, self.subject, datetime.now(UTC) + timedelta(seconds=1), float("inf")
+            )
+            self.assertEqual(growth["exploration"]["queries"], [0, 1])
+            self.assertNotIn(record.research_id, str(growth))
+            self.assertEqual(growth["reading"]["reads"], [0, 0])
             assert db.total_changes == 0
             assert exploration_trace(db, "other", None, float("inf"))["runs"] == []
             with self.assertRaises(TimeoutError):

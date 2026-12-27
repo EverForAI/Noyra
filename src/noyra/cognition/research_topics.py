@@ -218,8 +218,30 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
                 continue
             question = topic["question"]
         parent_review = children_by_origin.get(thought_id)
-        if parent_review and (compound or topic is not None):
-            continue
+        if parent_review:
+            if compound:
+                continue
+            # A delivery may register a gathering topic before the independent
+            # evidence pair arrives. Only reuse that exact, unbound child.
+            decision = None
+            if topic_policy.available(db, 138):
+                decision = db.execute(
+                    """SELECT f.status,f.topic_id FROM research_report_followups f
+                    JOIN research_report_versions v ON v.report_id=f.report_id
+                    AND v.subject_id=f.subject_id WHERE f.subject_id=? AND v.topic_id=?
+                    AND f.question_hash=? AND f.question=? ORDER BY v.rowid DESC LIMIT 1""",
+                    (subject, parent_review[1], content_hash(original.strip()), original.strip()),
+                ).fetchone()
+            if decision and decision[0] != "admitted":
+                continue
+            if topic is not None and (
+                not decision
+                or decision[0] != "admitted"
+                or decision[1] != topic["topic_id"]
+                or topic["status"] != "gathering"
+                or latest_agenda(db, subject, topic["topic_id"])
+            ):
+                continue
         terms = topic_terms(question)
         if len(terms) < 2:
             continue

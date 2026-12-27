@@ -842,6 +842,27 @@ _OWNERSHIP_GRAPHS[134] = {
     **_OWNERSHIP_GRAPHS[133],
     "world_claim_revision_evidence": _subject_rule(),
 }
+_OWNERSHIP_GRAPHS[135] = {
+    **_OWNERSHIP_GRAPHS[134],
+    "research_report_versions": _subject_rule(),
+    "research_report_reassessments": _subject_rule(),
+}
+_OWNERSHIP_GRAPHS[136] = {
+    **_OWNERSHIP_GRAPHS[135],
+    "research_report_cursor": _subject_rule(),
+    "research_report_diffs": _subject_rule(),
+    "research_report_decisions": _parent_rule(
+        "research_report_reassessments", "request_id", "request_id"
+    ),
+}
+_OWNERSHIP_GRAPHS[137] = {
+    **_OWNERSHIP_GRAPHS[136],
+    "research_report_deliveries": _subject_rule(),
+}
+_OWNERSHIP_GRAPHS[138] = {
+    **_OWNERSHIP_GRAPHS[137],
+    "research_report_followups": _subject_rule(),
+}
 
 
 @dataclass(frozen=True)
