@@ -116,6 +116,38 @@ _UNREVIEWED_DOMAINS = (
 )
 
 
+# Only these evidence stores postdate the historical erasure recovery schema.
+_DERIVATIVE_STORE_VERSIONS = {
+    "relationship_identity_bindings": 107,
+    "world_claim_revision_evidence": 134,
+}
+
+
+def _derivative_store_available(connection: sqlite3.Connection, table: str) -> bool:
+    introduced = _DERIVATIVE_STORE_VERSIONS.get(table)
+    if (
+        introduced is None
+        or connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+    ):
+        return True
+    row = connection.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
+    version = row[0] if row else None
+    if (
+        isinstance(version, str)
+        and version.isascii()
+        and version.isdecimal()
+        and len(version) <= len(str(introduced))
+        and not version.startswith("0")
+        and int(version) < introduced
+    ):
+        return False
+    if table == "relationship_identity_bindings":
+        raise IntegrityError("relationship identity storage is unavailable")
+    raise IntegrityError("world claim revision evidence storage is unavailable")
+
+
 class ErasureReviewRequired(RuntimeError):
     """An opaque historical derivative cannot safely be treated as cleared."""
 
@@ -1955,24 +1987,8 @@ class ConversationErasure:
         for table in _UNREVIEWED_DOMAINS:
             if table == "state_snapshots" and reviewed_sleep_checkpoints:
                 continue
-            if (
-                table == "relationship_identity_bindings"
-                and not connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-                ).fetchone()
-            ):
-                # Historical privacy recovery can run before schema 107.
-                # Missing current-schema evidence is still an integrity error.
-                version = connection.execute(
-                    "SELECT value FROM schema_meta WHERE key='schema_version'"
-                ).fetchone()
-                try:
-                    historical_version = int(version[0]) if version is not None else 0
-                except (TypeError, ValueError):
-                    historical_version = 0
-                if 1 <= historical_version < 107:
-                    continue
-                raise IntegrityError("relationship identity storage is unavailable")
+            if not _derivative_store_available(connection, table):
+                continue
             if connection.execute(
                 f'SELECT 1 FROM "{table}" WHERE subject_id=? LIMIT 1', (subject,)
             ).fetchone():
