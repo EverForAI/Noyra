@@ -6,6 +6,9 @@ from .prediction import PredictionStore
 from .source import SafeWebReader, SourceRegistry, canonical_public_url
 from .store import ObservationStore, WorldClaimStore
 from .types import (
+    ClaimEvidenceAssessment,
+    ClaimEvidenceRecord,
+    ClaimEvidenceSummary,
     ClaimProposal,
     FetchedDocument,
     PredictionProposal,
@@ -13,6 +16,9 @@ from .types import (
 )
 
 __all__ = [
+    "ClaimEvidenceAssessment",
+    "ClaimEvidenceRecord",
+    "ClaimEvidenceSummary",
     "ClaimProposal",
     "FetchedDocument",
     "GenesisProtocol",

@@ -754,3 +754,123 @@ async def test_quarantined_planner_requires_independent_goal_and_fresh_evidence(
     else:
         assert result == "research_waited"
         assert reopened.verify_integrity() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lens", ["serendipity", "challenge"])
+async def test_topic_and_optional_lens_pinned_across_restart(
+    case: research_base.ResearchTestCase,
+    lens: str,
+) -> None:
+    provider = research_base.SearchFixtureProvider(
+        [ProviderResponse(wait_plan(case), ModelUsage(50, 15))]
+    )
+    worker = case.research(provider)
+    prepare = worker.gateway.ledger.prepare_call
+    brief = {
+        "goal_id": worker._active_goals()[0].goal_id,
+        "open_gap": "What observations distinguish drift mechanisms?",
+        "alternatives": [
+            {"statement": "Heating", "test_against": "controlled calibration", "state": "contested"}
+        ],
+    }
+
+    def stop(*args: Any, **kwargs: Any) -> None:
+        prepare(*args, **kwargs)
+        raise RuntimeError("interrupt before dispatch")
+
+    base = worker._context(worker._active_goals(), [])
+    from noyra.core.types import content_hash
+
+    with patch("noyra.cognition.research.planner_brief", return_value=brief):
+        enriched = worker._with_topic(base, case.goal.goal_id)
+        assert enriched.brief_hash == content_hash(
+            {"topic_review": brief, "interest_reflection": None}
+        )
+        assert "topic_review" in enriched.serialized
+    with (
+        patch("noyra.cognition.research.planner_brief", return_value=brief),
+        patch(
+            "noyra.cognition.research.discovery_policy",
+            return_value=("serendipity" if lens == "serendipity" else "", True),
+        ),
+        patch.object(worker.gateway.ledger, "prepare_call", side_effect=stop),
+        pytest.raises(RuntimeError, match="interrupt before dispatch"),
+    ):
+        await worker.run_due()
+    resumed = case.research(provider)
+    assert await resumed.run_due() == "research_planner_context_wait"
+    assert not provider.requests
+    with patch("noyra.cognition.research.planner_brief", return_value=brief):
+        assert await resumed.run_due() == "research_waited"
+    assert len(planning_calls(case)) == len(provider.requests) == 1
+    system, user = provider.requests[0].messages
+    assert "concentrated" not in system.content
+    assert ("unexpected connection" in system.content) == (lens == "serendipity")
+    assert ("falsification search" in system.content) == (lens == "challenge")
+    if lens == "challenge":
+        from noyra.cognition.research import _challenge_due
+
+        with case.kernel.database.read_transaction() as db:
+            assert not _challenge_due(
+                db, case.subject_id, case.goal.goal_id, json.dumps({"topic_review": brief})
+            )
+    assert "topic_review" in user.content and "alternatives" in user.content, user.content
+    assert "controlled calibration" in user.content
+    from noyra.cognition.output_window import output_window
+
+    with case.kernel.database.read_transaction() as db:
+        group = output_window(db, case.subject_id)["planning"]
+        assert group["commit_only"] == 1 and group["tokens_per_effect"] is None
+
+
+@pytest.mark.asyncio
+async def test_changed_topic_after_planning_blocks_search_and_records_rejection(
+    case: research_base.ResearchTestCase,
+) -> None:
+    provider = research_base.SearchFixtureProvider(
+        [ProviderResponse(case.plan(method="model"), ModelUsage(50, 15))]
+    )
+    worker = case.research(provider)
+    brief = {"goal_id": case.goal.goal_id, "question": "What causes the drift?"}
+    with (
+        patch("noyra.cognition.research.planner_brief", side_effect=[brief, None]),
+        patch.object(worker, "_search_round") as search,
+    ):
+        assert await worker.run_due() == "research_rejected"
+        search.assert_not_called()
+    from noyra.cognition.output_window import output_window
+
+    with case.kernel.database.read_transaction() as db:
+        sample = output_window(db, case.subject_id)["planning"]
+        assert sample["succeeded"] == sample["rejected"] == 1
+        assert sample["committed"] == 0 and sample["tokens_per_effect"] is None
+        assert "drift" not in json.dumps(sample)
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_interest_change_after_planning_prevents_unbound_search(
+    case: research_base.ResearchTestCase,
+) -> None:
+    provider = research_base.SearchFixtureProvider(
+        [ProviderResponse(case.plan(method="model"), ModelUsage(50, 15))]
+    )
+    worker = case.research(provider)
+    reflection = {"topic_id": "private-topic", "disposition": "sustain", "confidence": 0.7}
+    with patch(
+        "noyra.cognition.research._motivation_trajectory",
+        side_effect=[reflection, {**reflection, "disposition": "release"}],
+    ):
+        assert await worker.run_due() == "research_rejected"
+    assert len(provider.requests) == 1
+    assert "prior_interest_reflection" in provider.requests[0].messages[1].content
+    assert worker.latest() is None
+    with case.kernel.database.read_transaction() as db:
+        from noyra.cognition.growth import GrowthWindow
+
+        sample = GrowthWindow(db, case.subject_id, datetime.now(UTC), float("inf")).pipeline()
+        plan = sample["families"]["planning"]
+        assert plan["succeeded"] == plan["rejected"] == 1
+        assert plan["effect"] == plan["committed"] == 0
+        assert "private-topic" not in str(sample)

@@ -33,6 +33,7 @@ from noyra.model import ModelLedger, ModelMessage
 from noyra.model.errors import BudgetExhaustedError, ModelCallStateError, ProviderCallError
 from noyra.research.exploration import verify_reading_evidence
 from noyra.world import PredictionStore
+from noyra.world.store import ObservationStore
 from noyra.world.types import PredictionProposal
 
 from ._integrity import durable_boundary, durable_json
@@ -97,6 +98,75 @@ def _require_substantive_text(value: object, context: str) -> str:
     if not isinstance(value, str) or not value.strip() or _PLACEHOLDER_PATTERN.search(value):
         raise ProjectExecutionValidationError(f"{context} is empty or placeholder content")
     return value
+
+
+def _research_reading_archive(
+    connection: Any,
+    database: Database,
+    subject_id: str,
+    rounds: list[dict[str, Any]],
+    accepted: list[str],
+    *,
+    goal_id: str | None,
+    project_id: str,
+    phase_id: str,
+) -> dict[str, Any] | None:
+    """Build a deterministic archive from verified, actually-read observations."""
+    receipts_present = verify_reading_evidence(
+        connection,
+        subject_id,
+        rounds,
+        accepted,
+        goal_id=goal_id,
+        project_id=project_id,
+        phase_id=phase_id,
+    )
+    if not receipts_present:
+        return None
+    receipts = rounds[-1]["readings"]
+    observations = ObservationStore(database)
+    entries: list[dict[str, Any]] = []
+    for receipt in receipts:
+        row = connection.execute(
+            "SELECT * FROM observations WHERE observation_id=? AND subject_id=?",
+            (receipt["observation_id"], subject_id),
+        ).fetchone()
+        if row is None:
+            raise IntegrityError("research archive observation missing")
+        observation = observations._from_row(
+            observations._materialize_row(row, connection=connection)
+        )
+        if (
+            observation.source_id != receipt["source_id"]
+            or observation.content_hash != receipt["content_hash"]
+        ):
+            raise IntegrityError("research archive observation binding changed")
+        excerpt = observation.content[:1200]
+        entries.append(
+            {
+                "source_id": observation.source_id,
+                "observation_id": observation.observation_id,
+                "url": observation.canonical_url,
+                "title": observation.title,
+                "content_hash": observation.content_hash,
+                "fetched_at": observation.fetched_at,
+                "accepted_for_research": observation.source_id in accepted,
+                "usable_for_research": not observation.injection_signals,
+                "excerpt": excerpt,
+                "excerpt_truncated": len(observation.content) > len(excerpt),
+            }
+        )
+    return {
+        "format": "noyra-research-evidence/v1",
+        "kind": "verified_reading_archive",
+        "interpretation": (
+            "Source observations and bounded excerpts; not a synthesized or independently "
+            "validated research conclusion. Search-result counts are not reading counts."
+        ),
+        "accepted_source_count": len(accepted),
+        "verified_reading_count": len(entries),
+        "entries": entries,
+    }
 
 
 class _PrototypeHTMLValidator(HTMLParser):
@@ -267,6 +337,88 @@ class PrototypeFile(BaseModel):
         return path.as_posix()
 
 
+class _CriterionFailure(ProjectExecutionValidationError):
+    def __init__(self, index: int):
+        super().__init__("precommitted phase criterion failed")
+        self.index = index
+
+
+_DELIVERY_TYPES = {"research_note", "knowledge_collection", "software_prototype"}
+
+
+def delivery_rules(output: str, criteria: tuple[str, ...]) -> list[tuple[int, str, str]]:
+    """Interpret only the reserved phase criteria; prose is never a passed check."""
+    rules: list[tuple[int, str, str]] = []
+    for index, criterion in enumerate(criteria):
+        text = criterion.strip()
+        if not text.casefold().startswith("noyra-check"):
+            continue
+        if output in {"research_note", "knowledge_collection"}:
+            match = re.fullmatch(r"noyra-check/v1:distinct-content:([1-9]|1[0-2])", text)
+            if match:
+                rules.append((index, "distinct-content", match[1]))
+                continue
+        if output == "software_prototype":
+            match = re.fullmatch(r"noyra-check/v1:contains:([^:]+):(.+)", text)
+            if match:
+                path, needle = match.groups()
+                if (
+                    len(path) <= 256
+                    and "\\" not in path
+                    and "\x00" not in path
+                    and path.casefold() != "prototype-tests.json"
+                    and len(needle.strip()) >= 3
+                    and PrototypeFile.validate_path(path) == path
+                ):
+                    rules.append((index, path, needle))
+                    continue
+        raise ValueError("invalid or unsupported phase delivery criterion")
+    return rules
+
+
+def _delivery_receipt(
+    output: str,
+    criteria: list[str],
+    evidence: dict[str, Any],
+    tree: dict[str, bytes] | None,
+) -> dict[str, Any]:
+    """Replay precommitted criteria on verified inputs, never on model claims."""
+    try:
+        rules = delivery_rules(output, tuple(criteria))
+    except ValueError as error:
+        raise ProjectExecutionValidationError("invalid delivery contract") from error
+    if tree is None:
+        entries = evidence["reading_archive"]["entries"]
+        usable = [e for e in entries if e["usable_for_research"] and e["accepted_for_research"]]
+        distinct = len({e["content_hash"] for e in usable})
+        if not distinct or any(not e["excerpt"].strip() for e in usable):
+            raise ProjectExecutionValidationError("missing substantive accepted reading")
+        measurements = {"accepted_readings": len(usable), "distinct_contents": distinct}
+        scope = "reading_evidence_not_conclusion"
+    else:
+        measurements = {
+            "output_files": len(tree) - 1,
+            "manifest_tests": evidence["tests"]["test_count"],
+        }
+        scope = "static_files_not_runtime_behavior"
+    for index, target, expected in rules:
+        if tree is None:
+            passed = measurements["distinct_contents"] >= int(expected)
+        else:
+            passed = expected.encode("utf-8") in tree.get(target, b"")
+        if not passed:
+            raise _CriterionFailure(index)
+    checked = [index for index, _, _ in rules]
+    return {
+        "format": "noyra-delivery/v1",
+        "scope": scope,
+        "criteria_hash": content_hash(criteria),
+        "passed_indices": checked,
+        "unmeasured_indices": [i for i in range(len(criteria)) if i not in checked],
+        "measurements": measurements,
+    }
+
+
 class SoftwarePrototypeProposal(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -308,7 +460,8 @@ class ProjectExecutionRecord:
 class ProjectExecutionLedger:
     """Append-only execution identity and acceptance evidence for project phases."""
 
-    CONTRACT_VERSION = "project-execution/v2"
+    CONTRACT_VERSION = "project-execution/v3"
+    DELIVERY_VERSION = "project-execution/v4"
     VALIDATOR_VERSION = 1
 
     def __init__(
@@ -487,6 +640,9 @@ class ProjectExecutionLedger:
             effective_error_code = error_code
             completed_at = now if status in {"succeeded", "failed", "unknown", "blocked"} else None
             if status == "succeeded":
+                # Includes resumed attempts, without rewriting any historic success.
+                if current.execution_type in _DELIVERY_TYPES:
+                    acceptance["contract_version"] = self.DELIVERY_VERSION
                 validation = self._validate_success_connection(
                     connection,
                     current,
@@ -634,7 +790,11 @@ class ProjectExecutionLedger:
         )
         if not isinstance(criteria, list) or record.acceptance.get("phase_criteria") != criteria:
             raise IntegrityError("project execution acceptance criteria mismatch")
-        if record.acceptance.get("contract_version") != self.CONTRACT_VERSION:
+        if record.acceptance.get("contract_version") not in (
+            "project-execution/v2",
+            self.CONTRACT_VERSION,
+            self.DELIVERY_VERSION,
+        ):
             raise IntegrityError("project execution contract version mismatch")
         evidence = record.acceptance.get("evidence")
         if not isinstance(evidence, dict) or record.acceptance.get("evidence_hash") != content_hash(
@@ -736,7 +896,7 @@ class ProjectExecutionLedger:
                 )
             except ProjectExecutionValidationError as error:
                 raise IntegrityError("successful project execution no longer validates") from error
-            if validator != expected_validator:
+            if canonical_json(validator) != canonical_json(expected_validator):
                 raise IntegrityError("project execution validator evidence mismatch")
         elif isinstance(validator, dict) and validator.get("status") == "passed":
             raise IntegrityError("non-successful project execution has a passed validator")
@@ -869,6 +1029,8 @@ class ProjectExecutionLedger:
         for item in criteria:
             _require_substantive_text(item, "project phase acceptance criterion")
 
+        delivery = acceptance.get("contract_version") == self.DELIVERY_VERSION
+        tree: dict[str, bytes] | None = None
         checks = ["artifact_bytes", "evidence_digest", "phase_binding"]
         if action_id is not None:
             checks.extend(self._validate_action_connection(connection, execution, action_id))
@@ -880,18 +1042,20 @@ class ProjectExecutionLedger:
                     evidence,
                     research_id=research_id,
                     model_call_id=model_call_id,
+                    require_reading_archive=(
+                        delivery or acceptance.get("contract_version") == self.CONTRACT_VERSION
+                    ),
                 )
             )
         elif execution.execution_type == "software_prototype":
-            checks.extend(
-                self._validate_software_connection(
-                    connection,
-                    execution,
-                    evidence,
-                    model_call_id=model_call_id,
-                    artifact_path=artifact_path,
-                )
+            software_checks, tree = self._validate_software_connection(
+                connection,
+                execution,
+                evidence,
+                model_call_id=model_call_id,
+                artifact_path=artifact_path,
             )
+            checks.extend(software_checks)
         elif execution.execution_type == "prediction_record":
             checks.extend(
                 self._validate_prediction_connection(connection, execution, evidence, phase)
@@ -906,7 +1070,7 @@ class ProjectExecutionLedger:
             )
         else:
             raise ProjectExecutionValidationError("execution output validator is unavailable")
-        return {
+        validator: dict[str, Any] = {
             "name": execution.execution_type,
             "version": self.VALIDATOR_VERSION,
             "status": "passed",
@@ -915,6 +1079,13 @@ class ProjectExecutionLedger:
             "artifact_hash": artifact_hash,
             "validated_at": validated_at,
         }
+        if delivery:
+            if execution.execution_type not in _DELIVERY_TYPES:
+                raise ProjectExecutionValidationError("unsupported delivery type")
+            validator["delivery"] = _delivery_receipt(
+                execution.execution_type, criteria, evidence, tree
+            )
+        return validator
 
     @staticmethod
     def _validate_action_connection(
@@ -959,6 +1130,7 @@ class ProjectExecutionLedger:
         *,
         research_id: str | None,
         model_call_id: str | None,
+        require_reading_archive: bool,
     ) -> builtins.list[str]:
         if research_id is None or model_call_id is None:
             raise ProjectExecutionValidationError("research output lacks durable source links")
@@ -1034,18 +1206,68 @@ class ProjectExecutionLedger:
             "result_count": record.result_count,
             "accepted_source_ids": accepted,
         }
-        if evidence != expected_evidence:
-            raise ProjectExecutionValidationError("research acceptance evidence was forged")
-        verify_reading_evidence(
-            connection,
-            execution.subject_id,
-            rounds,
-            accepted,
-            goal_id=row["goal_id"],
-            project_id=execution.project_id,
-            phase_id=execution.phase_id,
-        )
-        return ["research_state", "research_sources", "research_model_call"]
+        delivery_id = evidence.get("report_delivery_id")
+        if delivery_id is not None:
+            if not isinstance(delivery_id, str) or not delivery_id:
+                raise ProjectExecutionValidationError("research delivery link is invalid")
+            delivery = connection.execute(
+                "SELECT d.*,v.report_json FROM research_report_deliveries d "
+                "JOIN research_report_versions v ON v.report_id=d.report_id "
+                "WHERE d.subject_id=? AND d.delivery_id=?",
+                (execution.subject_id, delivery_id),
+            ).fetchone()
+            if delivery is None:
+                raise ProjectExecutionValidationError("linked research delivery is missing")
+            report = strict_json_loads(delivery["report_json"])
+            receipt = strict_json_loads(delivery["acceptance_json"])
+            if (
+                not isinstance(report, dict)
+                or not isinstance(receipt, dict)
+                or report.get("report_hash") != receipt.get("report_hash")
+                or receipt.get("acceptance_hash")
+                != content_hash({k: v for k, v in receipt.items() if k != "acceptance_hash"})
+                or delivery["acceptance_hash"] != receipt.get("acceptance_hash")
+                or report.get("topic_id") is None
+                or row["goal_id"] not in report.get("goals", [])
+            ):
+                raise IntegrityError("research delivery is not bound to this research goal")
+            expected_evidence["report_delivery_id"] = delivery_id
+            expected_evidence["report_id"] = delivery["report_id"]
+            expected_evidence["report_hash"] = report["report_hash"]
+        if require_reading_archive:
+            archive = _research_reading_archive(
+                connection,
+                self.database,
+                execution.subject_id,
+                rounds,
+                accepted,
+                goal_id=row["goal_id"],
+                project_id=execution.project_id,
+                phase_id=execution.phase_id,
+            )
+            if archive is None:
+                raise ProjectExecutionValidationError(
+                    "new research execution lacks verified reading evidence"
+                )
+            expected_evidence["reading_archive"] = archive
+        else:
+            # Keep the full v2 receipt validation while preserving its historic
+            # no-archive evidence shape.
+            verify_reading_evidence(
+                connection,
+                execution.subject_id,
+                rounds,
+                accepted,
+                goal_id=row["goal_id"],
+                project_id=execution.project_id,
+                phase_id=execution.phase_id,
+            )
+        if canonical_json(evidence) != canonical_json(expected_evidence):
+            raise ProjectExecutionValidationError("research evidence archive was forged")
+        checks = ["research_state", "research_sources", "research_model_call"]
+        if evidence.get("report_delivery_id") is not None:
+            checks.append("research_report_delivery")
+        return checks
 
     def _validate_software_connection(
         self,
@@ -1055,7 +1277,7 @@ class ProjectExecutionLedger:
         *,
         model_call_id: str | None,
         artifact_path: str,
-    ) -> builtins.list[str]:
+    ) -> tuple[builtins.list[str], dict[str, bytes]]:
         if model_call_id is None:
             raise ProjectExecutionValidationError("software output lacks its model-call source")
         if set(evidence) != {
@@ -1190,7 +1412,7 @@ class ProjectExecutionLedger:
         if evidence["tests"] != expected_tests:
             raise ProjectExecutionValidationError("software test evidence was forged")
         checks.extend(["prototype_build", "prototype_tests"])
-        return checks
+        return checks, tree
 
     @staticmethod
     def _validate_prediction_connection(
@@ -2812,12 +3034,47 @@ class ProjectPhaseExecutor:
             and int(record["result_count"]) > 0
             and bool(record["accepted_source_ids_json"])
         )
+        accepted_source_ids = json.loads(record["accepted_source_ids_json"])
         evidence = {
             "research_id": record["research_id"],
             "status": record["status"],
             "result_count": int(record["result_count"]),
-            "accepted_source_ids": json.loads(record["accepted_source_ids_json"]),
+            "accepted_source_ids": accepted_source_ids,
         }
+        if success:
+            try:
+                with self.database.read_transaction() as connection:
+                    archive = _research_reading_archive(
+                        connection,
+                        self.database,
+                        self.subject_id,
+                        json.loads(record["rounds_json"]),
+                        accepted_source_ids,
+                        goal_id=record["goal_id"],
+                        project_id=project.project_id,
+                        phase_id=phase.phase_id,
+                    )
+            except (IntegrityError, OSError, ValueError) as error:
+                return self.ledger.transition(
+                    execution.execution_id,
+                    "blocked",
+                    evidence=evidence,
+                    research_id=record["research_id"],
+                    model_call_id=record["planner_call_id"],
+                    error_code=type(error).__name__,
+                    reason="verified research evidence could not be materialized safely",
+                )
+            if archive is None:
+                return self.ledger.transition(
+                    execution.execution_id,
+                    "blocked",
+                    evidence=evidence,
+                    research_id=record["research_id"],
+                    model_call_id=record["planner_call_id"],
+                    error_code="research_reading_evidence_missing",
+                    reason="new research output lacks verified reading evidence",
+                )
+            evidence["reading_archive"] = archive
         artifact_path: str | None = None
         artifact_hash: str | None = None
         if success:
@@ -2834,7 +3091,7 @@ class ProjectPhaseExecutor:
                     assert_current_lease()
                     artifact = workspace.write(
                         project.project_id,
-                        f"phases/{phase.phase_id}/research-result.json",
+                        f"phases/{phase.phase_id}/{execution.execution_id}/research-result.json",
                         payload,
                     )
                     artifact_path = str(artifact)
@@ -2927,7 +3184,10 @@ class ProjectPhaseExecutor:
                         content=(
                             "Create a small static prototype as bounded text files. Do not include "
                             "shell commands, binaries, credentials, network listeners, installers, "
-                            "or paths outside the project. Return only the requested JSON schema."
+                            "or paths outside the project. Include prototype-tests.json with "
+                            'schema {"version":1,"tests":[{"name":"label","path":"index.html",'
+                            '"contains":"expected text"}]}. Test every other file. Satisfy all '
+                            "predeclared contains checks. Return only the requested JSON schema."
                         ),
                     ),
                     ModelMessage(
@@ -3348,7 +3608,7 @@ class ProjectPhaseExecutor:
                 artifact_hash=artifact_hash,
                 reason=reason,
             )
-        except ProjectExecutionValidationError:
+        except ProjectExecutionValidationError as error:
             if cleanup_failed_artifact is not None:
                 cleanup_failed_artifact()
             return self.ledger.transition(
@@ -3360,7 +3620,11 @@ class ProjectPhaseExecutor:
                 model_call_id=model_call_id,
                 artifact_path=None if cleanup_failed_artifact is not None else artifact_path,
                 artifact_hash=None if cleanup_failed_artifact is not None else artifact_hash,
-                error_code="output_validation_failed",
+                error_code=(
+                    f"delivery_criterion_failed_{error.index}"
+                    if isinstance(error, _CriterionFailure)
+                    else "output_validation_failed"
+                ),
                 reason="project output failed executable acceptance validation",
             )
 

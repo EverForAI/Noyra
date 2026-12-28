@@ -18,9 +18,23 @@ from .injection import INJECTION_CLASSIFIER_VERSION, classify_external_text
 from .observation_archive import ObservationContentArchive
 from .poll import SourcePollStore
 from .source import canonical_public_url
-from .types import ClaimProposal, ClaimRecord, FetchedDocument, ObservationRecord
+from .types import (
+    ClaimEvidenceAssessment,
+    ClaimEvidenceRecord,
+    ClaimEvidenceSummary,
+    ClaimProposal,
+    ClaimRecord,
+    FetchedDocument,
+    ObservationRecord,
+)
 
 MAX_FEED_OBSERVATIONS_PER_POLL = 4
+
+
+def url_host(value: str) -> str:
+    from urllib.parse import urlsplit
+
+    return (urlsplit(value).hostname or "").casefold()
 
 
 class ObservationStore:
@@ -632,6 +646,7 @@ class WorldClaimStore:
         evidence_observation_ids: tuple[str, ...],
         reason: str = "claim inferred from observations",
         idempotency_key: str | None = None,
+        evidence_assessments: tuple[ClaimEvidenceAssessment, ...] | None = None,
     ) -> ClaimRecord:
         with self.database.transaction() as connection:
             return self._create_connection(
@@ -641,6 +656,7 @@ class WorldClaimStore:
                 evidence_observation_ids=evidence_observation_ids,
                 reason=reason,
                 idempotency_key=idempotency_key,
+                evidence_assessments=evidence_assessments,
             )
 
     def _create_connection(
@@ -652,10 +668,14 @@ class WorldClaimStore:
         evidence_observation_ids: tuple[str, ...],
         reason: str = "claim inferred from observations",
         idempotency_key: str | None = None,
+        evidence_assessments: tuple[ClaimEvidenceAssessment, ...] | None = None,
     ) -> ClaimRecord:
         if not reason.strip() or len(reason) > 10_000:
             raise ValueError("world claim reason is invalid")
         evidence = self._validate_evidence(connection, subject_id, evidence_observation_ids)
+        assessments = self._normalize_assessments(
+            evidence, evidence_assessments, default_stance="supports"
+        )
         resolved_key = idempotency_key or content_hash(
             {"proposition": proposal.proposition, "evidence": list(evidence)}
         )
@@ -666,12 +686,38 @@ class WorldClaimStore:
             (subject_id, resolved_key),
         ).fetchone()
         if existing is not None:
+            revision_row = connection.execute(
+                "SELECT revision_id,evidence_observation_ids_json FROM world_claim_revisions "
+                "WHERE claim_id=? AND revision_number=1",
+                (existing["claim_id"],),
+            ).fetchone()
+            stored_ids = strict_json_loads(revision_row["evidence_observation_ids_json"])
+            stored_rows = connection.execute(
+                "SELECT observation_id,stance,basis,freshness,reason "
+                "FROM world_claim_revision_evidence WHERE revision_id=?",
+                (revision_row["revision_id"],),
+            ).fetchall()
+            stored_assessments = tuple(
+                sorted(
+                    (r["observation_id"], r["stance"], r["basis"], r["freshness"], r["reason"])
+                    for r in stored_rows
+                )
+            )
+            requested_assessments = tuple(
+                sorted(
+                    (a.observation_id, a.stance, a.basis, a.freshness, a.reason)
+                    for a in assessments
+                )
+            )
             if (
                 existing["proposition_hash"] != content_hash(proposal.proposition)
                 or float(existing["confidence"]) != proposal.confidence
+                or stored_ids != list(evidence)
+                or (stored_rows and stored_assessments != requested_assessments)
+                or (not stored_rows and evidence_assessments is not None)
             ):
                 raise WorldStateConflictError(
-                    "world claim idempotency key identifies different content"
+                    "world claim idempotency key identifies different content or evidence"
                 )
             return self._from_row(existing)
         claim_id = new_id("claim")
@@ -695,7 +741,7 @@ class WorldClaimStore:
                 now,
             ),
         )
-        self._insert_revision(
+        revision_id = self._insert_revision(
             connection,
             claim_id,
             1,
@@ -706,9 +752,8 @@ class WorldClaimStore:
             reason,
             now,
         )
-        self._link_evidence(
-            connection, subject_id, evidence, claim_id, proposal.confidence, "supports"
-        )
+        self._insert_assessments(connection, subject_id, claim_id, revision_id, assessments, now)
+        self._link_evidence(connection, subject_id, assessments, claim_id, proposal.confidence)
         return self._load_connection(connection, claim_id, subject_id=subject_id)
 
     def revise(
@@ -721,58 +766,89 @@ class WorldClaimStore:
         evidence_observation_ids: tuple[str, ...],
         reason: str,
         expected_revision: int | None = None,
+        evidence_assessments: tuple[ClaimEvidenceAssessment, ...] | None = None,
+    ) -> ClaimRecord:
+        with self.database.transaction() as connection:
+            return self._revise_connection(
+                connection,
+                claim_id,
+                proposal,
+                subject_id=subject_id,
+                status=status,
+                evidence_observation_ids=evidence_observation_ids,
+                reason=reason,
+                expected_revision=expected_revision,
+                evidence_assessments=evidence_assessments,
+            )
+
+    def _revise_connection(
+        self,
+        connection: Any,
+        claim_id: str,
+        proposal: ClaimProposal,
+        *,
+        stamp: str | None = None,
+        subject_id: str,
+        status: str,
+        evidence_observation_ids: tuple[str, ...],
+        reason: str,
+        expected_revision: int | None = None,
+        evidence_assessments: tuple[ClaimEvidenceAssessment, ...] | None = None,
     ) -> ClaimRecord:
         if status not in {"active", "contested", "retracted"}:
             raise ValueError(f"invalid world claim status: {status}")
         if not reason.strip() or len(reason) > 10_000:
             raise ValueError("world claim reason is invalid")
-        with self.database.transaction() as connection:
-            row = self._get_row(connection, claim_id, subject_id=subject_id)
-            revision = int(row["current_revision"])
-            if expected_revision is not None and revision != expected_revision:
-                raise WorldStateConflictError("world claim revision changed before update")
-            evidence = self._validate_evidence(
-                connection, row["subject_id"], evidence_observation_ids
-            )
-            revision += 1
-            now = utc_now()
-            state_hash = self._state_hash(proposal.proposition, proposal.confidence, status)
-            self._insert_revision(
-                connection,
-                claim_id,
-                revision,
+        row = self._get_row(connection, claim_id, subject_id=subject_id)
+        revision = int(row["current_revision"])
+        if expected_revision is not None and revision != expected_revision:
+            raise WorldStateConflictError("world claim revision changed before update")
+        evidence = self._validate_evidence(connection, row["subject_id"], evidence_observation_ids)
+        default_stance = {
+            "active": "supports",
+            "contested": "counters",
+            "retracted": "uncertain",
+        }[status]
+        assessments = self._normalize_assessments(
+            evidence, evidence_assessments, default_stance=default_stance
+        )
+        revision += 1
+        now = stamp or utc_now()
+        state_hash = self._state_hash(proposal.proposition, proposal.confidence, status)
+        revision_id = self._insert_revision(
+            connection,
+            claim_id,
+            revision,
+            proposal.proposition,
+            proposal.confidence,
+            status,
+            evidence,
+            reason,
+            now,
+        )
+        connection.execute(
+            """UPDATE world_claims SET proposition = ?, proposition_hash = ?,
+                confidence = ?, status = ?, state_hash = ?, current_revision = ?,
+                updated_at = ? WHERE claim_id = ? AND subject_id = ?""",
+            (
                 proposal.proposition,
+                content_hash(proposal.proposition),
                 proposal.confidence,
                 status,
-                evidence,
-                reason,
+                state_hash,
+                revision,
                 now,
-            )
-            connection.execute(
-                """UPDATE world_claims SET proposition = ?, proposition_hash = ?,
-                    confidence = ?, status = ?, state_hash = ?, current_revision = ?,
-                    updated_at = ? WHERE claim_id = ? AND subject_id = ?""",
-                (
-                    proposal.proposition,
-                    content_hash(proposal.proposition),
-                    proposal.confidence,
-                    status,
-                    state_hash,
-                    revision,
-                    now,
-                    claim_id,
-                    subject_id,
-                ),
-            )
-            self._link_evidence(
-                connection,
-                row["subject_id"],
-                evidence,
                 claim_id,
-                proposal.confidence,
-                "contests" if status == "contested" else "supports",
-            )
-            return self._load_connection(connection, claim_id, subject_id=subject_id)
+                subject_id,
+            ),
+        )
+        self._insert_assessments(
+            connection, row["subject_id"], claim_id, revision_id, assessments, now
+        )
+        self._link_evidence(
+            connection, row["subject_id"], assessments, claim_id, proposal.confidence
+        )
+        return self._load_connection(connection, claim_id, subject_id=subject_id)
 
     def get(self, claim_id: str, *, subject_id: str) -> ClaimRecord:
         with self.database.connection() as connection:
@@ -795,27 +871,277 @@ class WorldClaimStore:
             raise WorldStateConflictError("claim evidence is missing or belongs to another subject")
         return ids
 
+    @staticmethod
+    def _normalize_assessments(
+        evidence: tuple[str, ...],
+        assessments: tuple[ClaimEvidenceAssessment, ...] | None,
+        *,
+        default_stance: str,
+    ) -> tuple[ClaimEvidenceAssessment, ...]:
+        if assessments is None:
+            return tuple(
+                ClaimEvidenceAssessment(
+                    observation_id=observation_id,
+                    stance=default_stance,  # type: ignore[arg-type]
+                    basis="unknown",
+                    freshness="unknown",
+                    reason=(
+                        "Evidence stance follows the create/revise API contract; "
+                        "directness and freshness were not assessed."
+                    ),
+                )
+                for observation_id in evidence
+            )
+        if not 1 <= len(assessments) <= 64:
+            raise ValueError("claim evidence assessments must contain 1-64 items")
+        ids = tuple(item.observation_id for item in assessments)
+        if len(set(ids)) != len(ids) or set(ids) != set(evidence):
+            raise ValueError("claim evidence assessments must exactly match revision evidence")
+        return assessments
+
+    @staticmethod
+    def _evidence_state_hash(
+        subject_id: str,
+        claim_id: str,
+        revision_id: str,
+        assessment: ClaimEvidenceAssessment,
+    ) -> str:
+        return content_hash(
+            {
+                "subject_id": subject_id,
+                "claim_id": claim_id,
+                "revision_id": revision_id,
+                "observation_id": assessment.observation_id,
+                "stance": assessment.stance,
+                "basis": assessment.basis,
+                "freshness": assessment.freshness,
+                "reason": assessment.reason,
+            }
+        )
+
+    @classmethod
+    def _insert_assessments(
+        cls,
+        connection: Any,
+        subject_id: str,
+        claim_id: str,
+        revision_id: str,
+        assessments: tuple[ClaimEvidenceAssessment, ...],
+        created_at: str,
+    ) -> None:
+        for assessment in assessments:
+            connection.execute(
+                """INSERT INTO world_claim_revision_evidence(
+                    assessment_id,subject_id,claim_id,revision_id,observation_id,
+                    stance,basis,freshness,reason,state_hash,created_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    new_id("ceva"),
+                    subject_id,
+                    claim_id,
+                    revision_id,
+                    assessment.observation_id,
+                    assessment.stance,
+                    assessment.basis,
+                    assessment.freshness,
+                    assessment.reason,
+                    cls._evidence_state_hash(subject_id, claim_id, revision_id, assessment),
+                    created_at,
+                ),
+            )
+
     def _link_evidence(
         self,
         connection: Any,
         subject_id: str,
-        evidence: tuple[str, ...],
+        assessments: tuple[ClaimEvidenceAssessment, ...],
         claim_id: str,
         confidence: float,
-        relation: str,
     ) -> None:
-        for observation_id in evidence:
+        for item in assessments:
+            relation, strength = {
+                "supports": ("supports", confidence),
+                "counters": ("contests", -confidence),
+                "uncertain": ("uncertain", 0.0),
+            }[item.stance]
             self.causal._add_connection(
                 connection,
                 subject_id,
                 "observation",
-                observation_id,
+                item.observation_id,
                 relation,
                 "world_claim",
                 claim_id,
-                strength=confidence,
-                metadata={},
+                strength=strength,
+                metadata={"claim_evidence_stance": item.stance},
             )
+
+    def evidence_history(
+        self, claim_id: str, *, subject_id: str
+    ) -> tuple[ClaimEvidenceRecord, ...]:
+        """Return immutable assessments; legacy revisions remain explicitly unclassified."""
+        with self.database.connection() as connection:
+            self._get_row(connection, claim_id, subject_id=subject_id)
+            revisions = connection.execute(
+                "SELECT revision_id,revision_number,evidence_observation_ids_json,created_at "
+                "FROM world_claim_revisions WHERE claim_id=? ORDER BY revision_number",
+                (claim_id,),
+            ).fetchall()
+            result: list[ClaimEvidenceRecord] = []
+            for revision in revisions:
+                try:
+                    raw_ids = strict_json_loads(revision["evidence_observation_ids_json"])
+                except (TypeError, ValueError) as error:
+                    raise IntegrityError(
+                        f"invalid claim evidence list: {revision['revision_id']}"
+                    ) from error
+                if (
+                    not isinstance(raw_ids, list)
+                    or not raw_ids
+                    or len(raw_ids) > 64
+                    or not all(isinstance(value, str) and value for value in raw_ids)
+                    or len(set(raw_ids)) != len(raw_ids)
+                ):
+                    raise IntegrityError(f"invalid claim evidence list: {revision['revision_id']}")
+                rows = connection.execute(
+                    """SELECT a.subject_id,a.observation_id,a.stance,a.basis,a.freshness,
+                    a.reason,a.state_hash,o.source_id,s.url,o.content_hash,o.status,o.fetched_at
+                    FROM world_claim_revision_evidence a
+                    JOIN observations o ON o.observation_id=a.observation_id
+                    JOIN world_sources s ON s.subject_id=o.subject_id AND s.source_id=o.source_id
+                    WHERE a.claim_id=? AND a.revision_id=?
+                    ORDER BY a.subject_id,a.observation_id""",
+                    (claim_id, revision["revision_id"]),
+                ).fetchall()
+                if rows and (
+                    any(row["subject_id"] != subject_id for row in rows)
+                    or {row["observation_id"] for row in rows} != set(raw_ids)
+                ):
+                    raise IntegrityError(
+                        f"claim evidence assessment set mismatch: {revision['revision_id']}"
+                    )
+                if not rows:
+                    rows = []
+                    for oid in raw_ids:
+                        observation = connection.execute(
+                            """SELECT o.source_id,s.url,o.content_hash,o.status,o.fetched_at
+                            FROM observations o JOIN world_sources s
+                              ON s.subject_id=o.subject_id AND s.source_id=o.source_id
+                            WHERE o.subject_id=? AND o.observation_id=?""",
+                            (subject_id, oid),
+                        ).fetchone()
+                        if observation is None:
+                            raise IntegrityError(
+                                f"legacy claim evidence observation is missing: {oid}"
+                            )
+                        rows.append(
+                            {
+                                "observation_id": oid,
+                                "stance": "unclassified",
+                                "basis": "unknown",
+                                "freshness": "unknown",
+                                "reason": (
+                                    "Legacy revision predates per-observation evidence assessments."
+                                ),
+                                "state_hash": None,
+                                "source_id": observation["source_id"],
+                                "url": observation["url"],
+                                "content_hash": observation["content_hash"],
+                                "status": observation["status"],
+                                "fetched_at": observation["fetched_at"],
+                            }
+                        )
+                for row in rows:
+                    if row["state_hash"] is not None:
+                        assessment = ClaimEvidenceAssessment(
+                            observation_id=row["observation_id"],
+                            stance=row["stance"],
+                            basis=row["basis"],
+                            freshness=row["freshness"],
+                            reason=row["reason"],
+                        )
+                        if (
+                            self._evidence_state_hash(
+                                subject_id, claim_id, revision["revision_id"], assessment
+                            )
+                            != row["state_hash"]
+                        ):
+                            raise IntegrityError(
+                                "claim evidence assessment hash mismatch: "
+                                f"{revision['revision_id']}"
+                            )
+                    result.append(
+                        ClaimEvidenceRecord(
+                            claim_id,
+                            revision["revision_id"],
+                            int(revision["revision_number"]),
+                            row["observation_id"],
+                            row["stance"],
+                            row["basis"],
+                            row["freshness"],
+                            row["reason"],
+                            row["source_id"] or "",
+                            row["url"] or "",
+                            row["content_hash"] or "",
+                            row["status"] or "unknown",
+                            row["fetched_at"],
+                        )
+                    )
+            if not revisions:
+                raise IntegrityError(f"world claim has no revisions: {claim_id}")
+            return tuple(result)
+
+    def evidence_summary(self, claim_id: str, *, subject_id: str) -> ClaimEvidenceSummary:
+        claim = self.get(claim_id, subject_id=subject_id)
+        current = tuple(
+            item
+            for item in self.evidence_history(claim_id, subject_id=subject_id)
+            if item.revision_number == claim.current_revision
+        )
+        parents = list(range(len(current)))
+
+        def root(index: int) -> int:
+            while parents[index] != index:
+                parents[index] = parents[parents[index]]
+                index = parents[index]
+            return index
+
+        hosts = [url_host(item.canonical_url) for item in current]
+        for left in range(len(current)):
+            for right in range(left + 1, len(current)):
+                if (
+                    hosts[left] == hosts[right]
+                    or current[left].content_hash == current[right].content_hash
+                ):
+                    a, b = root(left), root(right)
+                    if a != b:
+                        parents[b] = a
+        groups = {root(index) for index in range(len(current))}
+        by_hash: dict[str, list[str]] = {}
+        for item in current:
+            by_hash.setdefault(item.content_hash, []).append(item.observation_id)
+        duplicates = tuple(
+            tuple(ids) for digest, ids in sorted(by_hash.items()) if digest and len(ids) > 1
+        )
+        return ClaimEvidenceSummary(
+            claim_id=claim_id,
+            current_revision=claim.current_revision,
+            evidence=current,
+            independent_origin_count=len(groups),
+            duplicate_content_groups=duplicates,
+            stale_observation_ids=tuple(
+                item.observation_id
+                for item in current
+                if item.freshness == "stale" or item.observation_status == "rejected"
+            ),
+            incomplete_assessment_observation_ids=tuple(
+                item.observation_id
+                for item in current
+                if item.stance == "unclassified"
+                or item.basis == "unknown"
+                or item.freshness == "unknown"
+            ),
+        )
 
     @staticmethod
     def _state_hash(proposition: str, confidence: float, status: str) -> str:
@@ -839,7 +1165,8 @@ class WorldClaimStore:
         evidence: tuple[str, ...],
         reason: str,
         created_at: str,
-    ) -> None:
+    ) -> str:
+        revision_id = new_id("crev")
         connection.execute(
             """INSERT INTO world_claim_revisions(
                 revision_id, claim_id, revision_number, proposition, proposition_hash,
@@ -847,7 +1174,7 @@ class WorldClaimStore:
                 state_hash, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                new_id("crev"),
+                revision_id,
                 claim_id,
                 revision,
                 proposition,
@@ -860,6 +1187,7 @@ class WorldClaimStore:
                 created_at,
             ),
         )
+        return revision_id
 
     @staticmethod
     def _get_row(connection: Any, claim_id: str, *, subject_id: str) -> Any:

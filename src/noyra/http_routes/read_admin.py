@@ -128,12 +128,77 @@ def runtime_logs_admin_activity_logs(
     return False
 
 
+def admin_cognitive_activity(
+    self: RequestHandler, owner: NoyraHTTPServer, parsed: SplitResult
+) -> bool:
+    if not self._authorized("read"):
+        self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        return True
+    try:
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        if set(params) - {"days"} or any(len(value) != 1 for value in params.values()):
+            raise ValueError("invalid cognitive activity query")
+        days = int(params.get("days", ["30"])[0])
+        if days < 1 or days > 365:
+            raise ValueError("invalid cognitive activity window")
+        result = owner.projection.cognitive_activity_summary(
+            owner.kernel.subject_id, window_days=days
+        )
+    except (ValueError, TypeError, UnicodeError):
+        self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_cognitive_activity_query"})
+        return True
+    self._json(HTTPStatus.OK, result)
+    return False
+
+
 def admin_lifecycle_summary(self: RequestHandler, owner: NoyraHTTPServer) -> bool:
     if not self._authorized("read"):
         self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
         return True
     self._json(HTTPStatus.OK, owner.projection.lifecycle_summary(owner.kernel.subject_id))
     return False
+
+
+def admin_research_history(
+    self: RequestHandler, owner: NoyraHTTPServer, parsed: SplitResult
+) -> bool:
+    from noyra.cognition.research_history import research_history
+    from noyra.core.errors import KernelError
+
+    if not self._authorized("operator"):
+        self._json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        return True
+    try:
+        query = parse_qs(
+            parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1
+        )
+        if query and set(query) != {"ref"}:
+            raise ValueError
+        ref = query["ref"][0] if query else None
+        if ref is not None and (len(ref) != 16 or set(ref) - set("abcdef0123456789")):
+            raise ValueError
+    except ValueError:
+        self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_history_request"})
+        return True
+    try:
+        result = research_history(owner.kernel.database, owner.kernel.subject_id, ref)
+    except NotFoundError:
+        self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_history_request"})
+    except (
+        sqlite3.Error,
+        KernelError,
+        LookupError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        TimeoutError,
+        RecursionError,
+        AttributeError,
+    ):
+        self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "history_unavailable"})
+    else:
+        self._json(HTTPStatus.OK, result)
+    return True
 
 
 def admin_runtime_summary(self: RequestHandler, owner: NoyraHTTPServer) -> bool:

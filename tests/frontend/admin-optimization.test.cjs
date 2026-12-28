@@ -1627,3 +1627,70 @@ test("budgeted maintenance shows memory retry separately from validation progres
   assert.match(summary.innerHTML,/640 条/);
   assert.doesNotMatch(summary.innerHTML,/内存压力延期/);
 });
+
+test("growth separates evidence stages, keeps unknowns and fails closed on inconsistent counts", () => {
+  const {sandbox}=observationContext();
+  const world={calls:8,dispatched_calls:7,succeeded:5,failed:2,invalid_structure:1,unknown:1,committed:3,effect:2,rejected:1,unverified:1};
+  const g={format:"growth/v1",as_of:"2026-12-01T00:00:00Z",
+    pipeline:{status:"ok",limit:100,families:{world,private:{text:"secret"}},other_calls:1},
+    exploration:{status:"ok",queries:[0,1],recent:[],leads:[0,9],fetched:[0,4],analyzed:[0,3],with_claims:[0,2],missing:[0,1]},
+    interests:{status:"ok",sustain:[0,3],release:[0,1],reconsider:[0,0],uncertain:[0,0],with_search:[0,3],with_reading:[0,1],unattributed:[0,1]}};
+  const text=()=>JSON.stringify(sandbox.growthRows(g));
+  for (const v of ["8 / 7 / 5 / 3 / 2","2（1） / 1 / 0 / 1 / 1","4 / 3 / 2","3 / 1 / 1"]) assert.ok(text().includes(v),text());
+  assert.doesNotMatch(text(),/secret/);
+  world.effect=6;g.exploration.with_claims[1]=5;g.interests.with_reading[1]=6;
+  assert.doesNotMatch(text(),/效果凭据|研究正文|非因果/);
+});
+
+test("growth compares retained windows, marks unknown prices and never renders raw notes", () => {
+  const {sandbox} = observationContext();
+  const g = {format:"growth/v1",as_of:"2026-12-01T00:00:00Z",
+    coverage:{status:"ok",days:[12,30]},
+    corrections:{status:"ok",changed:[0,1],contested:[1,7],retracted:[0,0]},
+    topics:{status:"ok",active:1,gathering:0,candidates:0,paused:1,deferred:0,reasons:{idle:1},
+      new:[0,2],links:[0,1],recent:[{ref:"abcde123",state:"active",observations:2,hypotheses:1,question:"private"}]},
+    reading:{status:"ok",reads:[0,4],distinct:[0,3],hosts:[0,2],largest:[0,3],new_hosts:2},
+    exploration:{status:"ok",queries:[0,1],recent:["123456ab"]},
+    efficiency:{status:"ok",calls:[1,3],verified:[0,1],unverified:[1,0],cost:[0,10000],missing:[1,0],estimated:[0,1],outputs:[1,2]},
+    interests:{status:"limited"},results:{status:"ok",comparisons:[1,2],deliveries:[0,1]}};
+  const text = () => JSON.stringify(sandbox.growthRows(g));
+  for (const label of ["新增争议","1 → 7","窗口不足","abcde123","123456ab","暂无新证据","0 → 2","无样本 → 75.0%","费用不全 → 估算 0.005","依据不全 → 估算 0.01","统计上限"]) assert.ok(text().includes(label),text());
+  assert.ok(!text().includes("private"));
+  g.topics.recent[0].ref="<img>";
+  g.exploration.recent=["private"];
+  g.efficiency.outputs=[0,0];g.efficiency.missing=[0,0];
+  g.reading.largest=[0,5];g.results.deliveries=[0,Number.MAX_SAFE_INTEGER+1];
+  assert.ok(text().includes("无产出 → 无产出"));
+  assert.doesNotMatch(text(),/private|<img>|125%|abcde123|NaN|Infinity|独立验收/);
+  assert.match(JSON.stringify(sandbox.growthRows(null)),/暂不可读/);
+});
+
+test("research history is opt-in, escaped, cleared and bound to the newest request", async () => {
+  const pending=[];
+  const {sandbox,nodes}=observationContext({request:path=>new Promise(resolve=>pending.push({path,resolve}))});
+  vm.runInContext(functionsBetween("function summaryRows(","const integerFormatter"),sandbox);
+  const ref="abcd0123456789ef";
+  const catalog={format:"research-history/v1",items:[{ref,state:"active",question:"<private>"}]};
+  const detail={question:"<private>",timeline:[],connections:[],reviews:[],reports:[{state:"reviewed",accepted_at:"t",
+    cost:{known_microusd:{search:0,reading:120,review:0},calls:1,attempts:2,estimated:0,missing:["search"],total_microusd:null}}]};
+  assert.equal(pending.length,0);
+  const first=sandbox.loadResearchHistory();
+  pending[0].resolve(catalog);await first;
+  assert.doesNotMatch(nodes.get("#history-index").innerHTML,/<private>/);
+  assert.match(nodes.get("#history-index").innerHTML,/&lt;private/);
+  const older=sandbox.loadResearchHistory(ref),newer=sandbox.loadResearchHistory(ref);
+  assert.equal(pending[1].path,"/api/admin/research-history?ref="+ref);
+  pending[2].resolve({...catalog,detail});await newer;
+  pending[1].resolve({...catalog,detail:{...detail,question:"outdated"}});await older;
+  const text=nodes.get("#history-detail").innerHTML;
+  assert.match(text,/费用不全：检索/);
+  assert.doesNotMatch(text,/outdated|<private>/);
+  const late=sandbox.loadResearchHistory(ref);
+  sandbox.clearResearchHistory();pending[3].resolve({...catalog,detail});await late;
+  assert.equal(nodes.get("#history-detail").innerHTML,"");
+  assert.equal(nodes.get("#history-index").innerHTML,"");
+  const loggedOut=sandbox.loadResearchHistory(ref);
+  sandbox.adminSessionGeneration++;sandbox.csrfToken="";
+  pending[4].resolve({...catalog,detail});await loggedOut;
+  assert.equal(nodes.get("#history-detail").innerHTML,"");
+});

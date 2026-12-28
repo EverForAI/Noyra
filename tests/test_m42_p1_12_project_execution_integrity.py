@@ -30,8 +30,10 @@ from noyra.cognition import (
 )
 from noyra.cognition.execution import (
     ProjectExecutionValidationError,
+    _delivery_receipt,
     _prediction_calibration_rows,
     _run_prototype_tests,
+    delivery_rules,
 )
 from noyra.core import Database, EventStore, IdentityStore, SubjectKernel
 from noyra.core.errors import IntegrityError
@@ -141,6 +143,11 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
         )
 
     def formation(self: Self, output_type: str, project_type: str) -> dict[str, object]:
+        criteria = ["A non-placeholder durable result exists."]
+        if output_type == "software_prototype":
+            criteria.append("noyra-check/v1:contains:index.html:Measured prototype")
+        elif output_type == "research_note":
+            criteria.append("noyra-check/v1:distinct-content:1")
         return {
             "disposition": "form",
             "summary": "A bounded executable acceptance fixture is warranted.",
@@ -165,7 +172,7 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
                     "title": "Produce output",
                     "objective": "Produce one inspectable result with durable provenance.",
                     "output_type": output_type,
-                    "acceptance_criteria": ["A non-placeholder durable result exists."],
+                    "acceptance_criteria": criteria,
                     "dependency_keys": [],
                 },
                 {
@@ -673,6 +680,30 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(software.status, "blocked")
         self.assertEqual(software.error_code, "output_validation_failed")
 
+    async def test_passing_self_tests_cannot_override_precommitted_check(self: Self) -> None:
+        project, phase = await self.active_project("software_prototype", "software_prototype")
+        manifest = {
+            "version": 1,
+            "tests": [{"name": "title", "path": "index.html", "contains": "Other title"}],
+        }
+        proposal = {
+            "summary": "Measured prototype delivered.",
+            "files": [
+                {"path": "index.html", "content": "<h1>Other title</h1>"},
+                {"path": "prototype-tests.json", "content": json.dumps(manifest)},
+            ],
+            "validation": ["Measured prototype is present."],
+        }
+        executor = ProjectPhaseExecutor(
+            self.kernel.database, self.subject_id, Mock(gateway=self.gateway([proposal]))
+        )
+        result = await executor.run_phase(project, phase)
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(result.error_code, "delivery_criterion_failed_1")
+        self.assertIsNone(result.artifact_path)
+        self.assertNotIn("validator", result.acceptance)
+        self.assertEqual(executor.ledger.verify_integrity(), 1)
+
     async def test_software_requires_and_records_bounded_declarative_tests(self: Self) -> None:
         project, phase = await self.active_project("software_prototype", "software_prototype")
         gateway = self.gateway(
@@ -707,6 +738,9 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
         ).run_phase(project, phase)
         self.assertEqual(software.status, "succeeded")
         validator = software.acceptance["validator"]
+        self.assertEqual(validator["delivery"]["passed_indices"], [1])
+        self.assertEqual(validator["delivery"]["unmeasured_indices"], [0])
+        self.assertEqual(validator["delivery"]["measurements"]["manifest_tests"], 1)
         self.assertIn("prototype_build", validator["checks"])
         self.assertIn("prototype_tests", validator["checks"])
         # A genuine execution is not yet a reviewed delivery. Exercise both
@@ -954,6 +988,30 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
                 executor = ProjectPhaseExecutor(self.kernel.database, self.subject_id, research)
                 result = await executor.run_research_phase(project, phase)
                 self.assertEqual(result.status, "succeeded")
+                self.assertEqual(result.acceptance["contract_version"], "project-execution/v4")
+                delivery = result.acceptance["validator"]["delivery"]
+                self.assertEqual(delivery["measurements"]["distinct_contents"], 1)
+                self.assertEqual(delivery["passed_indices"], [1])
+                self.assertEqual(delivery["unmeasured_indices"], [0])
+                manager = AutonomousProjectManager(
+                    self.kernel.database, self.subject_id, self.gateway([]), self.settings()
+                )
+                review = manager._review_context(project).serialized
+                self.assertIn("noyra-delivery/v1", review)
+                self.assertNotIn("Actual project evidence", review)
+                archive = result.acceptance["evidence"]["reading_archive"]
+                self.assertEqual(archive["format"], "noyra-research-evidence/v1")
+                self.assertEqual(archive["kind"], "verified_reading_archive")
+                self.assertEqual(archive["verified_reading_count"], 1)
+                self.assertEqual(len(archive["entries"]), 1)
+                self.assertEqual(archive["entries"][0]["url"], "https://first.example/page")
+                self.assertIn("Actual project evidence", archive["entries"][0]["excerpt"])
+                self.assertTrue(archive["entries"][0]["accepted_for_research"])
+                self.assertIn("not a synthesized", archive["interpretation"])
+                with Path(result.artifact_path or "").open("rb") as artifact_file:
+                    self.assertEqual(
+                        json.loads(artifact_file.read()), result.acceptance["evidence"]
+                    )
                 self.assertEqual(executor.ledger.verify_integrity(), 1)
                 self.assertEqual(research.verify_integrity(), 1)
                 # One search plus one trial fills the project's two-action
@@ -968,8 +1026,88 @@ class ProjectExecutionIntegrityTestCase(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     [item["status"] for item in attempts], ["read", "project_action_budget"]
                 )
+                # Revalidate legacy payloads on the same durable run without rewriting history.
+                with self.kernel.database.read_transaction() as connection:
+                    for version in ("project-execution/v2", "project-execution/v3"):
+                        legacy = dict(result.acceptance["evidence"])
+                        if version == "project-execution/v2":
+                            legacy.pop("reading_archive")
+                        payload = canonical_json(legacy).encode()
+                        validator = executor.ledger._validate_success_connection(
+                            connection,
+                            result,
+                            {
+                                "contract_version": version,
+                                "evidence": legacy,
+                                "evidence_hash": content_hash(legacy),
+                            },
+                            research_id=result.research_id,
+                            action_id=None,
+                            model_call_id=result.model_call_id,
+                            artifact_path=result.artifact_path,
+                            artifact_hash=hashlib.sha256(payload).hexdigest(),
+                            validated_at=result.updated_at,
+                            artifact_payload=payload,
+                        )
+                        self.assertNotIn("delivery", validator)
+                # Uncommitted observation changes must be visible to the same verifier.
+                with (
+                    self.assertRaisesRegex(IntegrityError, "observation content hash mismatch"),
+                    self.kernel.database.transaction() as connection,
+                ):
+                    connection.execute(
+                        "UPDATE observations SET content=? WHERE observation_id=?",
+                        ("changed", archive["entries"][0]["observation_id"]),
+                    )
+                    execution_row = connection.execute(
+                        "SELECT * FROM autonomous_project_executions WHERE execution_id=?",
+                        (result.execution_id,),
+                    ).fetchone()
+                    executor.ledger._verify_execution_connection(connection, execution_row)
+                self.assertEqual(executor.ledger.verified(result.execution_id), result)
+                Path(result.artifact_path or "").write_bytes(b"{}")
+                with self.assertRaises(IntegrityError):
+                    executor.ledger.verify_integrity()
             finally:
                 await research.aclose()
+
+
+class DeliveryRulesTest(unittest.TestCase):
+    def test_unavailable_unsafe_and_malformed_checks_are_not_prose(self: Self) -> None:
+        for rule in (
+            "contains:../index.html:correct",
+            "contains:prototype-tests.json:correct",
+            "contains:index.html:ab",
+            "distinct-content:1",
+            "unknown",
+        ):
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                delivery_rules("software_prototype", ("noyra-check/v1:" + rule,))
+        for count in ("0", "13", "2.5"):
+            with self.assertRaises(ValueError):
+                delivery_rules("research_note", ("noyra-check/v1:distinct-content:" + count,))
+
+    def test_reposts_flagged_and_unaccepted_do_not_raise_distinct_count(self: Self) -> None:
+        entry = {
+            "usable_for_research": True,
+            "accepted_for_research": True,
+            "content_hash": "same",
+            "excerpt": "real observation",
+        }
+        entries = [
+            entry,
+            dict(entry),
+            {**entry, "content_hash": "b", "usable_for_research": False},
+            {**entry, "content_hash": "c", "accepted_for_research": False},
+        ]
+        evidence = {"reading_archive": {"entries": entries}}
+        criteria = ["noyra-check/v1:distinct-content:2"]
+        with self.assertRaises(ProjectExecutionValidationError):
+            _delivery_receipt("knowledge_collection", criteria, evidence, None)
+        entries.append({**entry, "content_hash": "d"})
+        receipt = _delivery_receipt("knowledge_collection", criteria, evidence, None)
+        self.assertEqual(receipt["measurements"], {"accepted_readings": 3, "distinct_contents": 2})
+        self.assertEqual(receipt["passed_indices"], [0])
 
 
 if __name__ == "__main__":

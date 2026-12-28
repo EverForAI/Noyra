@@ -138,8 +138,10 @@ Ubuntu:
 ## From private questions to research candidates
 
 Discovery is local. It considers the latest reflective or reframing episode of each open
-parent agenda (at most eight seeds from 32 recent episodes). An episode that already created
-a goal or came from a follow-up cannot seed another follow-up. The question must share at
+parent agenda (at most 32 seeds from up to 64 current open parents), plus still-current parked
+origins. It also checks a separately bounded set of current accepted-topic reviews, so a burst
+of unrelated recent episodes cannot bury those roots. An episode that already created a goal
+or came from a follow-up cannot seed another follow-up. The question must share at
 least two terms with **both** of two analyzed observations from different hosts and with
 different content hashes. The window contains up to 64 eligible observations. Matching uses
 short title and local text prefixes; archived bodies are not opened for scoring. Host diversity
@@ -147,8 +149,10 @@ is not publisher independence, and lexical overlap is not an assessment of truth
 
 The highest overlap pair gives one private agenda item per refresh, with at most three open
 or cooling follow-ups. Its revision records the parent thought, two event IDs and content
-hashes, not a copy of the pages. A resolved question can return at most twice while its seed
-is eligible, and only with two newly fetched, previously unused matches. Abandoned questions
+hashes, not a copy of the pages. An unresolved agenda remains limited to three comparisons. After the third, a deferred
+question can receive a fresh agenda identity after a 30-day quiet period, but only when two
+newly fetched matches with previously unused hashes are available. Prior source hashes remain
+excluded across the bounded topic history. Abandoned questions
 stay closed. Withdrawal stops new calls without discarding unsettled responses.
 
 The ordinary thought worker may decline, ask for a falsifying observation or propose a candidate.
@@ -214,6 +218,66 @@ multiple domains, a failed read and later syndication. It uses synthetic pages, 
 model replies and explicit observation marking. Separate tests exercise real governance,
 question formation and comparison recovery. None simulates a month of live provider uptime.
 
+## Fourth stage: autonomous research topics
+
+A private question is not a goal. The topic store records the origin thought, agenda,
+reviewed observations, exact claim revisions, hypothesis slots within a thought, and any
+candidate goal. It does not publish text, request more model calls, authorize tools, or
+write a belief. The existing thought transaction commits the review, links, episode and
+candidate together. The normal motive, capability, duplicate-goal and budget checks remain
+in force. Goal governance, not the topic score, decides activation.
+
+### Identity and scope
+
+* Look up the normalized ordered question within the subject first. For up to 128 recent
+  neighbors, a small set of English and Chinese question frames can also match. For example,
+  `Why do tidal gauges drift?` and `What is the reason that tidal gauges drift?` can share
+  a topic. A new alias is retired with a directed merge edge. Existing reviews, ownership
+  and approvals are never pooled. Negations, measurements and word order remain significant.
+* Otherwise term overlap can create up to three related edges (Jaccard at least 0.5 with
+  two common terms), never a merge. This is a conservative language heuristic, not general
+  semantic inference. A missed paraphrase is preferable to merging opposing claims.
+* Two or three explicit, distinct questions can form an `evolving` parent and separate
+  children. Lists and conjunctions are not split. Each child needs its own matching pair
+  before it gets an agenda. Its idle clock starts at admission. One refresh admits at most
+  one inquiry, and there are at most three open or cooling inquiry agendas.
+
+### Review and scheduling
+
+The initial similarity score discounts nearby topics. On comparison the review uses actual
+claim origins, not a model-supplied count. Shared origins count as one source; repeated
+origins and shared origins prevent fresh credit. Only support and counter classifications
+are informative. Conflict means both support and counter for the same hypothesis. Gain
+weights the informative fraction by 70% and the fraction of changed hypothesis states by
+30%. Relative effort includes metered input and output tokens (reservations if missing)
+and a retry penalty. It is not a currency estimate or a replacement for the budget ledger.
+
+A candidate needs maturity at least 0.58, two independent observations, two or three
+competing hypotheses, testability at least 0.35 and gain at least as large as effort.
+Withdrawing all hypotheses defers a topic. Only a fresh qualifying comparison can create
+a goal proposal. The topic becomes `proposed`; later agenda refreshes mirror activation,
+pause/reconsideration, achievement and abandonment as `active`, `paused`, `completed` and
+`withdrawn`. A terminal topic cannot be silently reactivated.
+
+Idle open inquiries and resolved candidates without a fresh pair are deferred after seven
+days. Do not retire an unsettled model round. Once deferred, wait at least 48 hours and
+require two newer, analyzed, eligible readings with distinct hosts and unused content hashes.
+A timer alone never causes a new call. A new evidence epoch clears old eligibility before
+review; each agenda has at most three epochs. Discovery checks a bounded window of recent
+thoughts, previously linked still-current origins, and the latest 64 eligible observations.
+Superseded or closed parent agendas cannot re-seed an inquiry. A withdrawn source cannot
+qualify through a stale cached review.
+
+### Storage and verification
+
+Schema 132 adds topic rows, append-only revisions and links. Schema 133 adds append-only
+subject-scoped lineage. The developer runtime export is **private** and includes these
+records. Do not publish it. Topic questions do not enter aggregate public metrics. Take an
+encrypted pre-upgrade backup and restore the matching image for rollback. The tests cover
+migration interruption, cross-subject exports, duplicate frames, separate subquestions,
+rollback, a synthetic sixty-day evidence schedule and three rounds of contested hypotheses.
+These simulations do not measure real-world research quality or live provider availability.
+
 ## Verification boundary
 
 The B1 regression suite uses a fixed synthetic web world to exercise no-API search, cross-domain
@@ -222,3 +286,99 @@ sources, private DNS, injection, empty/unchanged content, restart recovery, proj
 runtime exports. It does not register external accounts or claim that live search availability,
 production deployment, or long-running internet exploration has been verified. Search providers
 and ordinary websites can still be unavailable or reject automated requests.
+
+
+## Cross-stage Noyra research integration (2026-12-17)
+
+The four early stages are connected by bounded, subject-scoped, read-only
+projections; none of these summaries independently activates a goal, grants a
+capability, creates a belief, or claims that a model result is true.
+
+* Goal diagnostics count a bounded sample of current self-originated candidate
+  revisions by source shape: validated world appraisal/affect chain, intrinsic
+  thought event, ordinary direct events, and unresolved/invalid history. This is
+  provenance classification, not proof of intrinsic motivation. Only the existing
+  causal governance still decides eligibility.
+* The operator wait diagnostic exposes a last-100-logical-call output window by
+  cognition family. It distinguishes physical attempts, prepared/succeeded/failed/
+  unknown states, invalid structured output, verified downstream effect, commit-only,
+  rejection and unverified outcomes. Token-per-effect is withheld whenever usage is
+  estimated/legacy/unknown, an attempt is unsettled, a call outcome is unknown, or
+  an effect cannot be proved. Effect means a family-specific retained business
+  receipt (for example analyzed observation with claim, accepted run with verified
+  reading receipt, committed thought state/goal, sleep receipt, or completed local
+  expression action); it is not external truth, publication delivery, or cognitive
+  quality. This bounded retrospective baseline does not provide complete counters
+  for unlogged preparation/selection stages and must not be treated as a live
+  provider-quality benchmark.
+* With at least eight analyzed observations and no dominant host, one optional
+  serendipity lens is offered every eighth non-project research run. Wait-only runs
+  do not advance the cadence. It asks for a useful unexpected connection without
+  selecting a field or requiring a search; the ordinary goal, source, budget and
+  reading gates remain authoritative. Concentrated reading retains the existing
+  counterexample/primary/adjacent rotation. The scheduling identity preserves the
+  lens across prepared-call restart recovery.
+* A private topic dossier joins only verified topic/agenda/review/goal links. It
+  reports bounded origin reflections (explicitly marked as model-reflected context,
+  not evidence), current single-claim evidence, competing hypotheses and falsifiers,
+  real plan/read receipts and observation status, known gaps, existing resource
+  ceilings, pause/cooldown rules, and the deliberately modest milestone of a
+  replayable current-evidence comparison. It never presents a reading as a research
+  conclusion. No page body, prompt, provider response or cross-subject data is
+  exported by this projection.
+* A genuinely new follow-on question is eligible only from a current, replayable
+  accepted topic review and two newer eligible readings. One directed lineage edge
+  records parentage; follow-on agendas cannot recursively generate follow-ons.
+  Existing three-comparison limits remain per agenda. After the third comparison,
+  a new agenda identity can be considered only after 30 quiet days and two newer,
+  distinct-host/content readings; prior hashes remain excluded. Abandoned agendas
+  are not revived. A timer alone never schedules research.
+
+These changes are code and synthetic-regression evidence only. Real first-instance
+history, sustained cross-domain exploration, useful discovery frequency, production
+model success rates, and research correctness still require separate, read-only
+production observation and adequate real samples. No deployed instance is upgraded
+by this work.
+
+## Fifth stage: cross-validation, correction and growth
+
+Schema 134 adds an append-only, per-observation evidence assessment attached to the exact
+immutable world-claim revision. Each assessment records whether that observation supports,
+counters or leaves the claim uncertain, whether the path is direct, indirect or unknown, and
+whether freshness is current, stale or unknown, together with a bounded reason. A revision
+may contain mixed evidence; causal links now preserve each item's own stance rather than
+mapping the entire revision to one relation. The claim's overall status and confidence remain
+a separate judgment and are never mechanically inferred from a row count.
+
+Existing revisions are not backfilled with invented epistemic labels. Their original
+observation IDs remain readable and appear as `unclassified` with unknown basis/freshness.
+The older create/revise API remains compatible; it records only the stance implied by its
+existing contract, while leaving basis and freshness explicitly unknown. New callers can
+supply a complete assessment set, and writes reject duplicates, missing observations, extra
+observations or cross-subject evidence. Revision and assessment rows are append-only, bound
+to the same subject and revision, and checked by startup integrity verification.
+
+`WorldClaimStore.evidence_history()` exposes the chronological revision trail and the stated
+reason for each change. `evidence_summary()` reports per-current-revision stale/unclassified
+items, identical-content groups, and a conservative independent-origin count. Evidence from
+the same host or with an identical body is grouped, including transitive overlap. This is a
+heuristic, not proof of common authorship: mirrors on other hosts and subtler publisher
+relationships may remain undetected. No claim is treated as independent merely because it
+has a different URL. Freshness is not inferred from age; it is an explicit assessment, with
+rejected observations also surfaced as unusable.
+
+Private inquiry comparisons now receive each current claim's recorded stance, basis and
+freshness, exclude explicitly stale evidence, and retain the existing requirement for two
+current claim revisions. A bounded, one-hop sample of explicitly related topics can bring
+prior claim revisions into model context. Those revisions are labeled as memory context, not
+current evidence and not a substitute for either cited claim. Shared provenance across a
+related topic sets the same conservative repeated-origin signal used to prevent false
+independence. Their exact revision IDs are pinned in the replay record; if a related topic's
+current claim set changes, the prior review is no longer presented as current.
+
+This stage supplies durable correction and provenance primitives; it does not claim that the
+model has autonomously resolved a real-world dispute, that a directness label is objectively
+true, or that explicit `related` links provide general semantic retrieval. It adds no forced
+counter-search, model call, goal transition, resource increase or belief write. Production
+knowledge quality and live-instance historical outcomes still require separate operational
+evidence.

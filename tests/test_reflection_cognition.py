@@ -201,6 +201,12 @@ class ReflectionCognitionTestCase(unittest.IsolatedAsyncioTestCase):
                 (self.subject_id,),
             ).fetchone()[0]
         self.assertEqual(candidates, 1)
+        from noyra.cognition.output_window import output_window
+
+        with self.kernel.database.read_transaction() as db:
+            sample = output_window(db, self.subject_id)["sleep"]
+            self.assertEqual(sample["effect"], 1)
+            self.assertEqual(sample["tokens_per_effect"], 1500)
 
     async def test_invalid_causal_reference_falls_back_without_partial_state(self: Self) -> None:
         provider = FakeProvider(

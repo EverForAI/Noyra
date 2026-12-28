@@ -72,6 +72,25 @@ class ClaimProposal(BaseModel):
         return value
 
 
+class ClaimEvidenceAssessment(BaseModel):
+    """A subject-bound, revision-specific assessment of one observation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    observation_id: str = Field(min_length=1, max_length=256)
+    stance: Literal["supports", "counters", "uncertain"]
+    basis: Literal["direct", "indirect", "unknown"] = "unknown"
+    freshness: Literal["current", "stale", "unknown"] = "unknown"
+    reason: str = Field(min_length=1, max_length=2_000)
+
+    @field_validator("observation_id", "reason")
+    @classmethod
+    def reject_blank_evidence_fields(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("claim evidence fields cannot be blank")
+        return value
+
+
 @dataclass(frozen=True)
 class ClaimRecord:
     claim_id: str
@@ -84,6 +103,34 @@ class ClaimRecord:
     current_revision: int
     created_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class ClaimEvidenceRecord:
+    claim_id: str
+    revision_id: str
+    revision_number: int
+    observation_id: str
+    stance: str
+    basis: str
+    freshness: str
+    reason: str
+    source_id: str
+    canonical_url: str
+    content_hash: str
+    observation_status: str
+    fetched_at: str
+
+
+@dataclass(frozen=True)
+class ClaimEvidenceSummary:
+    claim_id: str
+    current_revision: int
+    evidence: tuple[ClaimEvidenceRecord, ...]
+    independent_origin_count: int
+    duplicate_content_groups: tuple[tuple[str, ...], ...]
+    stale_observation_ids: tuple[str, ...]
+    incomplete_assessment_observation_ids: tuple[str, ...]
 
 
 class PredictionProposal(BaseModel):

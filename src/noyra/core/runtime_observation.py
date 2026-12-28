@@ -570,6 +570,7 @@ class RuntimeObserver:
             "exploration": {"status": "unavailable"},
             "research_trend": {"status": "unavailable"},
             "inquiry_quality": {"status": "unavailable"},
+            "growth": None,
             "attention": None,
             "sleep": {"available": False},
             "evidence_capacity": {"available": False, "blocked": None, "blocking_tables": []},
@@ -1019,6 +1020,10 @@ class RuntimeObserver:
                 TimeoutError,
             ):
                 pass  # Optional private counts are not service health or research progress.
+            if time.monotonic() < deadline and connection.in_transaction:
+                from noyra.cognition.growth import growth_snapshot
+
+                result["growth"] = growth_snapshot(connection, self.subject_id, now, deadline)
         except (OSError, sqlite3.Error, IntegrityError):
             # Incomplete queries never masquerade as zero usage or healthy state.
             pass

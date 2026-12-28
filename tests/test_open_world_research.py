@@ -5,7 +5,7 @@ import json
 import tempfile
 import unittest
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ from noyra.cognition import (
     GoalGovernance,
     MetacognitiveControl,
 )
+from noyra.cognition.growth import growth_snapshot
 from noyra.cognitive_wait_maintenance import exploration_summary, governance_summary
 from noyra.core import Database, EventStore, RuntimeLogExporter, SubjectKernel
 from noyra.core.actions import ActionLedger
@@ -486,6 +487,7 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
                     summary["world_trigger_candidates"],
                     {"resolved_count": 1, "events": 1, "first_revision": 1},
                 )
+                self.assertEqual(summary["candidate_sources"]["world_appraisal_affect"], 1)
                 self.assertNotIn(fresh.goal_id, json.dumps(summary))
             for i in range(66):
                 EventStore(self.db).append(self.subject, "interest", "self", {"index": i})
@@ -630,6 +632,18 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
                     "SELECT evidence_observation_ids_json FROM world_claim_revisions"
                 ).fetchone()
                 self.assertEqual(json.loads(row[0]), [oid])
+                growth = growth_snapshot(
+                    db, self.subject, datetime.now(UTC) + timedelta(seconds=1), float("inf")
+                )
+                # The manually analyzed seed counts as reading but not model output.
+                self.assertEqual(growth["reading"]["distinct"], [0, 2])
+                self.assertEqual(growth["efficiency"]["outputs"], [0, 1])
+                self.assertEqual(growth["efficiency"]["verified"], [0, 1])
+                self.assertEqual(growth["efficiency"]["unverified"], [0, 0])
+                stages = growth["pipeline"]["families"]["world"]
+                for k in ("calls", "dispatched_calls", "succeeded", "committed", "effect"):
+                    self.assertEqual(stages[k], 1)
+                self.assertNotIn(oid, str(growth))
             WorldIntegrity(self.db).verify(self.subject)
             self.sources.revise(
                 seed.source_id,
@@ -1255,6 +1269,29 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         with self.db.read_transaction() as db:
             db.execute("PRAGMA query_only=ON")
             sample = exploration_trace(db, self.subject, None, float("inf"))
+            growth = growth_snapshot(
+                db, self.subject, datetime.now(UTC) + timedelta(seconds=1), float("inf")
+            )
+            from noyra.cognition.research_history import _cost
+
+            cost = _cost(
+                db,
+                self.subject,
+                dict(
+                    search_history=[dict(run=record.research_id)],
+                    goals=[record.goal_id],
+                    sources={},
+                    history=[],
+                ),
+            )
+            self.assertGreater(cost["calls"], 0)
+            self.assertEqual(growth["exploration"]["queries"], [0, 1])
+            self.assertGreater(growth["exploration"]["leads"][1], 0)
+            self.assertEqual(growth["exploration"]["fetched"], [0, 1])
+            self.assertEqual(growth["exploration"]["analyzed"], [0, 0])
+            self.assertEqual(growth["exploration"]["with_claims"], [0, 0])
+            self.assertNotIn(record.research_id, str(growth))
+            self.assertEqual(growth["reading"]["reads"], [0, 0])
             assert db.total_changes == 0
             assert exploration_trace(db, "other", None, float("inf"))["runs"] == []
             with self.assertRaises(TimeoutError):
@@ -1310,6 +1347,10 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
             after = exploration_trace(db, self.subject, history, float("inf"))["runs"][0]
             assert after["support"] == after["counter"] == after["analyzed"] == 1
             assert after["missing_receipts"] == 1 and after["forecasts"] == 0
+            counts = growth_snapshot(
+                db, self.subject, datetime.now(UTC) + timedelta(seconds=1), float("inf")
+            )["exploration"]
+            assert counts["analyzed"] == [0, 1] and counts["with_claims"] == [0, 0]
             assert after["tokens"] == trace["tokens"]
         with patch.object(
             AutonomousResearch, "verified_readings", side_effect=IntegrityError("fixture")
@@ -1435,11 +1476,19 @@ class OpenWorldTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(searches, list(range(31)))
         self.assertEqual(len(reads), 54)
         self.assertTrue(modes[8][0])
+        self.assertIn(("serendipity", True), modes[10:])
         self.assertEqual(modes[-1], ("", True))
         self.assertEqual(worker.verify_integrity(), 31)
         self.assertEqual(GoalStore(db).get(self.goal.goal_id).progress, 0)
         with db.read_transaction() as conn:
             conn.execute("PRAGMA query_only=ON")
+            from noyra.cognition.topic_evidence import recent_plans
+
+            plans = recent_plans(conn, self.subject, self.goal.goal_id)
+            self.assertEqual(len(plans), 8)
+            self.assertTrue(all(p["readings_verified"] for p in plans))
+            self.assertEqual(sum(len(p["observations"]) for p in plans), 16)
+            self.assertEqual(recent_plans(conn, "other", self.goal.goal_id), [])
             stats = exposure(conn, self.subject)
             self.assertEqual(stats["hosts"], 7)
             self.assertLess(stats["largest_host"] * 2, stats["observations"])

@@ -599,6 +599,8 @@ def test_runtime_observation_reads_evidence_capacity_without_writes(
         cognition_enabled=True, interval_seconds=30
     )
 
+    assert observation["growth"]["coverage"]["days"] == [0, 0]
+    assert observation["growth"]["topics"]["status"] == "ok"
     capacity = observation["evidence_capacity"]
     assert observation["database_observation"] == "ok"
     assert capacity["available"] is True
@@ -851,6 +853,13 @@ def test_summary_authentication_and_no_expensive_or_external_probes(tmp_path: Pa
             urlopen(Request(url, headers=read_headers), timeout=5)
         assert read_denied.value.code == 401
         read_denied.value.close()
+        with pytest.raises(HTTPError) as private_denied:
+            urlopen(
+                Request(url.replace("runtime-summary", "research-history"), headers=read_headers),
+                timeout=5,
+            )
+        assert private_denied.value.code == 401
+        private_denied.value.close()
         headers = {"Authorization": "Bearer observation-operator-token-long-enough"}
         server.autonomy_block_state = {
             "reason_code": "storage_pressure",
@@ -983,6 +992,18 @@ def test_admin_runtime_summary_matches_isolated_persisted_lifecycle_read_only(
                 (subject, now.isoformat(), now.isoformat(), now.isoformat()),
             )
         before = persisted_state()
+        history_url = url.replace("runtime-summary", "research-history")
+        with pytest.raises(HTTPError) as denied:
+            urlopen(history_url, timeout=5)
+        assert denied.value.code == 401
+        denied.value.close()
+        with urlopen(Request(history_url, headers=headers), timeout=5) as response:
+            assert json.load(response)["items"] == []
+        for suffix in ("?ref=bad", "?ref=0000000000000000", "?ref=a&ref=b", "?subject=x"):
+            with pytest.raises(HTTPError) as bad:
+                urlopen(Request(history_url + suffix, headers=headers), timeout=5)
+            assert bad.value.code == 400
+            bad.value.close()
         running = observe()
         assert running["lifecycle"] == "active"
         assert running["autonomy"]["reason_code"] == "running"

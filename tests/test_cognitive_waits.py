@@ -677,6 +677,7 @@ def test_wait_diagnostics_keep_unknown_separate_and_never_grant_repair(env: Envi
             )
             assert report["scanned"] == 1
             assert "plan_hash" not in report and "candidates" not in report
+            assert "recent_output_by_family" in report
             assert "expression_plan" not in json.dumps(report)
             assert any(row["status"] == "active" for row in report["world_sources_subject_totals"])
             counts.update(report["wait_categories"])

@@ -17,6 +17,7 @@ from .poll import SourcePollStore
 from .prediction import PredictionStore
 from .source import SourceRegistry
 from .store import ObservationStore, WorldClaimStore
+from .types import ClaimEvidenceAssessment
 
 _WORLD_ENTITY_SELECTORS = frozenset(
     {
@@ -270,6 +271,45 @@ class WorldIntegrity:
                         )
                     ):
                         raise IntegrityError(f"world claim revision mismatch: {row['claim_id']}")
+                    assessment_rows = connection.execute(
+                        "SELECT * FROM world_claim_revision_evidence "
+                        "WHERE claim_id=? AND revision_id=?",
+                        (row["claim_id"], revision["revision_id"]),
+                    ).fetchall()
+                    if assessment_rows:
+                        assessed_ids = set()
+                        for assessment_row in assessment_rows:
+                            try:
+                                assessment = ClaimEvidenceAssessment(
+                                    observation_id=assessment_row["observation_id"],
+                                    stance=assessment_row["stance"],
+                                    basis=assessment_row["basis"],
+                                    freshness=assessment_row["freshness"],
+                                    reason=assessment_row["reason"],
+                                )
+                            except (TypeError, ValueError) as error:
+                                raise IntegrityError(
+                                    "invalid claim evidence assessment: "
+                                    f"{assessment_row['assessment_id']}"
+                                ) from error
+                            if assessment_row["subject_id"] != subject_id or (
+                                WorldClaimStore._evidence_state_hash(
+                                    subject_id,
+                                    row["claim_id"],
+                                    revision["revision_id"],
+                                    assessment,
+                                )
+                                != assessment_row["state_hash"]
+                            ):
+                                raise IntegrityError(
+                                    "claim evidence assessment mismatch: "
+                                    f"{assessment_row['assessment_id']}"
+                                )
+                            assessed_ids.add(assessment.observation_id)
+                        if assessed_ids != set(evidence):
+                            raise IntegrityError(
+                                f"claim evidence assessment set mismatch: {revision['revision_id']}"
+                            )
                 latest = revisions[-1]
                 if (
                     latest["proposition"] != row["proposition"]

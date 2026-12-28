@@ -5199,6 +5199,30 @@ def test_job_and_receipt_guards_preserve_owner_and_provenance(tmp_path: Path) ->
             connection.execute(statement, (job["job_id"],))
 
 
+@pytest.mark.parametrize(
+    ("table", "introduced"),
+    [("relationship_identity_bindings", 107), ("world_claim_revision_evidence", 134)],
+)
+def test_derivative_store_only_optional_before_introduction(table: str, introduced: int) -> None:
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute("CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT)")
+        available = erasure_module._derivative_store_available
+        for version in (None, "broken", "0", " 87", "087", str(introduced), "138"):
+            if version is not None:
+                connection.execute(
+                    "INSERT OR REPLACE INTO schema_meta VALUES('schema_version', ?)", (version,)
+                )
+            with pytest.raises(IntegrityError, match="storage is unavailable"):
+                available(connection, table)
+        connection.execute("UPDATE schema_meta SET value=?", (str(introduced - 1),))
+        assert not available(connection, table)
+        connection.execute(f'CREATE TABLE "{table}"(subject_id TEXT)')
+        assert available(connection, table)
+    finally:
+        connection.close()
+
+
 def test_schema87_migration_installs_job_guards_without_changing_receipts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

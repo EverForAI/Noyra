@@ -74,6 +74,9 @@ def test_only_actual_reviewed_publication_migration_enables_cross_schema_recover
         (128, 129),
         (129, 130),
         (130, 131),
+        (131, 132),
+        (132, 133),
+        (131, 133),
     }
     pair = next(item for item in recovery._REVIEWED_SCHEMA_PAIRS if item.source_version == 116)
     assert (pair.source_version, pair.target_version) == (116, 117)
@@ -251,6 +254,9 @@ def test_schema115_does_not_inherit_approval_for_the116_pair(
         (128, 129),
         (129, 130),
         (130, 131),
+        (131, 132),
+        (132, 133),
+        (131, 133),
     ],
 )
 def test_exact_guard_or_trust_migration_preserves_pending_workflow_source(

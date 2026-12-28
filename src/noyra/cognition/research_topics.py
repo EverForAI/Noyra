@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from noyra.core.errors import IntegrityError
 from noyra.core.types import canonical_json, content_hash
 
+from . import topic_policy
 from .discovery import host_key, topic_terms
 
 PREFIX = "inquiry-v1:"
@@ -85,6 +86,37 @@ def anchors(db: Any, subject: str, agenda_id: str) -> list[Any]:
     )
 
 
+def _review_questions(db: Any, subject: str) -> dict[str, tuple[str, str, datetime, set[str]]]:
+    """At most one first-generation offshoot from each reviewed parent."""
+    from .topic_evidence import current_review, latest_agenda
+
+    rows = db.execute(
+        """SELECT topic_id FROM research_topics t WHERE subject_id=? AND status='candidate'
+        AND NOT EXISTS (SELECT 1 FROM research_topic_edges b WHERE b.subject_id=t.subject_id
+        AND b.kind='related' AND b.reason='review follow-up' AND
+        (b.source_id=t.topic_id OR b.target_id=t.topic_id))
+        ORDER BY updated_at DESC,topic_id LIMIT 8""",
+        (subject,),
+    )
+    result = {}
+    for (tid,) in rows:
+        agenda = latest_agenda(db, subject, tid)
+        if not agenda or agenda[1] != "open":
+            continue
+        episode = db.execute(
+            """SELECT thought_id,next_question,model_call_id,created_at FROM thought_episodes
+            WHERE subject_id=? AND agenda_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1""",
+            (subject, agenda[0]),
+        ).fetchone()
+        if not episode or not episode[1]:
+            continue
+        review = current_review(db, subject, agenda[0])
+        if review and review["call"] == episode[2] and review["next_question"] == episode[1]:
+            used = {d for r in _receipts(db, agenda[0]) for d in r["hashes"]}
+            result[episode[0]] = (episode[1], tid, datetime.fromisoformat(episode[3]), used)
+    return result
+
+
 def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
     """Select at most one question per refresh, with a three-item backlog cap."""
     if (
@@ -96,20 +128,46 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
         >= 3
     ):
         return None
-    # Latest episode per parent only; an inquiry cannot recursively seed itself.
+    if not topic_policy.available(db):
+        return None
+    # Sample open parents, not all episodes. A burst of unrelated work must
+    # not bury a still-live question before its first evidence arrives.
     seeds = db.execute(
-        """WITH recent AS (SELECT thought_id,next_question,agenda_id,subject_id,
-        disposition,created_goal_id,created_at FROM thought_episodes WHERE subject_id=?
-        ORDER BY created_at DESC,rowid DESC LIMIT 32)
-        SELECT t.thought_id,t.next_question FROM recent t JOIN thought_agenda_items a
+        """WITH parents AS (SELECT agenda_id,subject_id FROM thought_agenda_items
+        WHERE subject_id=? AND status='open' AND source_id NOT GLOB ?
+        ORDER BY updated_at DESC,agenda_id LIMIT 64)
+        SELECT t.thought_id,t.next_question FROM parents a JOIN thought_episodes t
         ON a.agenda_id=t.agenda_id AND a.subject_id=t.subject_id
+        WHERE t.disposition IN ('reflect','reframe') AND t.next_question IS NOT NULL
+        AND t.created_goal_id IS NULL AND t.thought_id=(SELECT x.thought_id FROM thought_episodes x
+        WHERE x.agenda_id=t.agenda_id AND x.subject_id=t.subject_id
+        ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)
+        ORDER BY t.created_at DESC,t.thought_id LIMIT 32""",
+        (subject, PREFIX + "*"),
+    ).fetchall()
+    # The original thought can fall outside the recent window while waiting
+    # for evidence. Revisit only still-current seeds; do not revive a parent
+    # that has been resolved, replaced or converted into a goal.
+    parked = db.execute(
+        """WITH parked AS (
+        SELECT topic_id FROM research_topics WHERE subject_id=?
+        AND status IN ('deferred','candidate','evolving')
+        ORDER BY updated_at DESC,topic_id LIMIT 32)
+        SELECT DISTINCT t.thought_id,t.next_question FROM parked p
+        JOIN research_topic_links l ON l.topic_id=p.topic_id AND l.subject_id=?
+        AND l.link_type='thought' AND l.relation='question_origin'
+        JOIN thought_episodes t ON t.thought_id=l.target_id AND t.subject_id=l.subject_id
+        JOIN thought_agenda_items a ON a.agenda_id=t.agenda_id AND a.subject_id=t.subject_id
         WHERE t.disposition IN ('reflect','reframe') AND t.next_question IS NOT NULL
         AND a.status='open' AND a.source_id NOT GLOB ? AND t.created_goal_id IS NULL
         AND t.thought_id=(SELECT x.thought_id FROM thought_episodes x WHERE x.agenda_id=t.agenda_id
             ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)
         ORDER BY t.created_at DESC,t.thought_id LIMIT 8""",
-        (subject, PREFIX + "*"),
+        (subject, subject, PREFIX + "*"),
     ).fetchall()
+    seeds = list(dict.fromkeys((r[0], r[1]) for r in [*seeds, *parked]))
+    children_by_origin = _review_questions(db, subject)
+    seeds.extend((key, value[0]) for key, value in children_by_origin.items())
     if not seeds:
         return None
     rows = db.execute(
@@ -131,30 +189,104 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
             )
     best = None
     highest = -1.0
-    for thought_id, question in seeds:
+    from .topic_evidence import latest_agenda
+    from .topic_system import RESEARCHABLE, lookup
+
+    nearby = topic_policy.neighbors(db, subject)
+    expanded: list[tuple[str, str, str | None]] = []
+    for thought_id, seed in seeds:
+        children = topic_policy.parts(seed)
+        if children and len({topic_policy.frame(identity(q)) for q in children}) == len(children):
+            parent = lookup(db, subject, seed)
+            if parent is not None and parent["status"] != "evolving":
+                continue
+            expanded.extend((thought_id, child, seed) for child in children)
+        else:
+            expanded.append((thought_id, seed, None))
+    for thought_id, original, compound in expanded:
+        question = original
+        topic = lookup(db, subject, question)
+        if topic is None:
+            key = topic_policy.frame(identity(question))
+            alias = next(
+                (r for r in nearby if topic_policy.frame(r["normalized_question"]) == key), None
+            )
+            if alias is not None:
+                topic = lookup(db, subject, alias["question"])
+        if topic is not None:
+            if topic["status"] not in RESEARCHABLE or topic_policy.cooling(topic, instant):
+                continue
+            question = topic["question"]
+        parent_review = children_by_origin.get(thought_id)
+        if parent_review:
+            if compound:
+                continue
+            # A delivery may register a gathering topic before the independent
+            # evidence pair arrives. Only reuse that exact, unbound child.
+            decision = None
+            if topic_policy.available(db, 138):
+                decision = db.execute(
+                    """SELECT f.status,f.topic_id FROM research_report_followups f
+                    JOIN research_report_versions v ON v.report_id=f.report_id
+                    AND v.subject_id=f.subject_id WHERE f.subject_id=? AND v.topic_id=?
+                    AND f.question_hash=? AND f.question=? ORDER BY v.rowid DESC LIMIT 1""",
+                    (subject, parent_review[1], content_hash(original.strip()), original.strip()),
+                ).fetchone()
+            if decision and decision[0] != "admitted":
+                continue
+            if topic is not None and (
+                not decision
+                or decision[0] != "admitted"
+                or decision[1] != topic["topic_id"]
+                or topic["status"] != "gathering"
+                or latest_agenda(db, subject, topic["topic_id"])
+            ):
+                continue
         terms = topic_terms(question)
         if len(terms) < 2:
             continue
         sid = PREFIX + content_hash([subject, identity(question)])
-        existing = db.execute(
-            "SELECT agenda_id,status,updated_at FROM thought_agenda_items WHERE subject_id=? "
-            "AND source_type='question' AND source_id=?",
-            (subject, sid),
-        ).fetchone()
+        existing = latest_agenda(db, subject, topic["topic_id"]) if topic is not None else None
+        if existing:
+            if existing[1] == "abandoned":
+                continue
+            sid = existing[3]
+        else:
+            existing = db.execute(
+                "SELECT agenda_id,status,updated_at FROM thought_agenda_items WHERE subject_id=? "
+                "AND source_type='question' AND source_id=?",
+                (subject, sid),
+            ).fetchone()
         used: set[str] = set()
         if existing:
             if existing[1] != "resolved" or instant <= datetime.fromisoformat(existing[2]):
                 continue
             history = _receipts(db, existing[0])
             if len(history) >= 3:
-                continue
+                # A new cycle has its own immutable notebook. No timer-only wake:
+                # both readings must arrive after the entire quiet period.
+                cutoff = datetime.fromisoformat(existing[2]) + timedelta(days=30)
+                if topic is None or topic["status"] != "deferred" or instant <= cutoff:
+                    continue
+                sid = PREFIX + content_hash([subject, identity(question), existing[0]])
+            else:
+                cutoff = datetime.fromisoformat(existing[2])
             used.update(digest for item in history for digest in item["hashes"])
+            if topic is not None:
+                for prior in db.execute(
+                    "SELECT target_id FROM research_topic_links WHERE subject_id=? AND topic_id=? "
+                    "AND link_type='agenda' ORDER BY rowid DESC LIMIT 4",
+                    (subject, topic["topic_id"]),
+                ):
+                    used.update(d for r in _receipts(db, prior[0]) for d in r["hashes"])
         matches = []
         for row, words, fetched, host in material:
+            if parent_review and (fetched <= parent_review[2] or row[1] in parent_review[3]):
+                continue
             overlap = terms & words
             if len(overlap) < 2 or row[1] in used:
                 continue
-            if existing and fetched <= datetime.fromisoformat(existing[2]):
+            if existing and fetched <= cutoff:
                 continue
             matches.append((row, overlap, host))
         # Prefer specific overlap; mirrors and multiple pages at one host do not qualify.
@@ -163,6 +295,10 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
                 if first[1] == second[1] or first_host == second_host or len(n & m) < 2:
                     continue
                 score = (len(n) + len(m)) / (2 * len(terms)) - (0.1 if existing else 0.0)
+                if topic is not None:
+                    score += 0.1 * (
+                        topic["novelty"] + topic["information_gain"] - topic["resource_cost"]
+                    )
                 if score <= highest:
                     continue
                 highest = score
@@ -170,8 +306,12 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
                     source_type="question",
                     source_id=sid,
                     topic=question,
+                    compound=compound,
+                    original_question=original,
+                    origin_thought=thought_id,
+                    follow_on_topic=parent_review[1] if parent_review else None,
                     urgency=0.56,
-                    novelty=round(0.55 + 0.35 * score, 4),
+                    novelty=round(min(1.0, 0.55 + 0.35 * score), 4),
                     emotional_weight=0.25,
                     inquiry_receipt=PREFIX
                     + canonical_json(

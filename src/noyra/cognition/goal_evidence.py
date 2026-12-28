@@ -47,3 +47,57 @@ def pin_trigger(events: list[Any], trigger: Any) -> None:
         events[:] = [trigger, *(row for row in events if row["event_id"] != trigger["event_id"])][
             : max(len(events), 1)
         ]
+
+
+def candidate_sources(connection: Any, subject: str) -> dict[str, int]:
+    """Classify retained first revisions, not eligibility or strength of intent."""
+    from collections import Counter
+
+    from noyra.core.types import strict_json_loads
+
+    counts: Counter[str] = Counter()
+    rows = connection.execute(
+        """SELECT g.goal_id,g.created_at,CASE WHEN r.created_at=g.created_at
+        AND r.status='candidate' AND g.origin_evidence='created' AND r.title=g.title
+        AND r.description=g.description AND length(CAST(r.causal_source_ids_json AS BLOB))<=16384
+        THEN r.causal_source_ids_json END FROM goals g LEFT JOIN goal_revisions r
+        ON r.goal_id=g.goal_id AND r.revision_number=1 WHERE g.subject_id=? AND g.origin='self'
+        AND g.status='candidate' ORDER BY g.created_at DESC,g.goal_id LIMIT 101""",
+        (subject,),
+    ).fetchall()
+    for goal, stamp, raw in rows[:100]:
+        if not raw:
+            counts["missing_or_changed_revision"] += 1
+            continue
+        try:
+            ids = strict_json_loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            ids = None
+        if (
+            not isinstance(ids, list)
+            or not 1 <= len(ids) <= 64
+            or not all(isinstance(v, str) and v for v in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            counts["invalid_references"] += 1
+            continue
+        if any(v.startswith(("apr_", "afx_")) for v in ids):
+            counts[
+                "world_appraisal_affect"
+                if world_trigger(connection, subject, goal)
+                else "unresolved_typed_chain"
+            ] += 1
+            continue
+        marks = ",".join("?" for _ in ids)
+        events = connection.execute(
+            f"""SELECT event_type,source FROM events WHERE subject_id=?
+            AND julianday(observed_at)<=julianday(?) AND event_id IN ({marks})""",
+            (subject, stamp, *ids),
+        ).fetchall()
+        if len(events) != len(ids):
+            counts["unresolved_or_late_events"] += 1
+        elif len(events) == 1 and tuple(events[0]) == ("intrinsic_thought_committed", "subject"):
+            counts["thought_event"] += 1
+        else:
+            counts["direct_events"] += 1
+    return dict(counts, sampled=min(100, len(rows)), more=int(len(rows) > 100))

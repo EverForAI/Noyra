@@ -51,6 +51,15 @@ REJECTION_CODES = {
     "value cites unavailable evidence": "value_evidence_unavailable",
     "value requires durable interpreted evidence": "value_interpreted_evidence_missing",
     "mission cites unavailable evidence": "mission_evidence_unavailable",
+    "interest cites unavailable topic": "interest_topic_unavailable",
+    "interest cites unavailable event": "interest_event_unavailable",
+    "interest cites unavailable outcome": "interest_outcome_unavailable",
+    "interest cites unavailable prediction": "interest_prediction_unavailable",
+    "duplicate interest trajectory": "interest_trajectory_duplicate",
+    "interest trajectory does not link the latest same-topic review": (
+        "interest_review_link_invalid"
+    ),
+    "interest assessment has no cited evidence": "interest_assessment_evidence_missing",
 }
 
 
@@ -71,10 +80,11 @@ def rejection_receipt(
     context_version: str,
     snapshot: dict[str, Any],
     proposal: dict[str, Any] | None,
+    validator_version: str | None = None,
 ) -> dict[str, Any]:
     return {
         "format": RECEIPT_FORMAT,
-        "validator_version": validator + "/v1",
+        "validator_version": validator_version or validator + "/v1",
         "model_call_id": call_id,
         "reason_code": getattr(
             error,
@@ -157,7 +167,8 @@ def replay_motivation_validation(receipt: dict[str, Any], proposal: dict[str, An
     from .settings import CognitionSettings
     from .types import MotivationDevelopmentProposal
 
-    if receipt.get("validator_version") != "motivation/v1":
+    validator_version = receipt.get("validator_version")
+    if validator_version not in {"motivation/v1", "motivation/v2", "motivation/v3"}:
         return "validator_version_unavailable"
     snapshot = receipt["validation_context"]
     policy = snapshot["policy"]
@@ -171,7 +182,10 @@ def replay_motivation_validation(receipt: dict[str, Any], proposal: dict[str, An
         "max_value_weight_delta",
     )
     validator.settings = CognitionSettings(**{key: policy[key] for key in setting_keys})
-    if validator._validation_policy() != policy:
+    expected_policy = validator._validation_policy()
+    if validator_version == "motivation/v1":
+        expected_policy.pop("max_interest_trajectories", None)
+    if expected_policy != policy:
         return "validator_version_unavailable"
     context = _MotivationContext(
         "",
@@ -181,6 +195,14 @@ def replay_motivation_validation(receipt: dict[str, Any], proposal: dict[str, An
         frozenset(snapshot["belief_ids"]),
         frozenset(snapshot["goal_ids"]),
         frozenset(snapshot["relationship_ids"]),
+        frozenset(snapshot.get("topic_ids", [])),
+        frozenset(snapshot.get("outcome_ids", [])),
+        frozenset(snapshot.get("prediction_ids", [])),
+        tuple(
+            (str(item[0]), str(item[1]))
+            for item in snapshot.get("prior_interest_reviews", [])
+            if isinstance(item, list) and len(item) == 2
+        ),
         {key: ValueProfileRecord(**value) for key, value in snapshot["values"].items()},
         {key: MissionCandidateRecord(**value) for key, value in snapshot["missions"].items()},
         snapshot["completed_sleep_count"],
@@ -189,6 +211,7 @@ def replay_motivation_validation(receipt: dict[str, Any], proposal: dict[str, An
         memory_provenance=snapshot.get("memory_provenance", {}),
         belief_provenance=snapshot.get("belief_provenance", {}),
         event_provenance=snapshot.get("event_provenance", {}),
+        enforce_interest_lineage=validator_version == "motivation/v3",
     )
     try:
         validator._validate(
@@ -218,10 +241,17 @@ def diagnose_motivation_review(
             "WHERE subject_id=? AND call_id=?",
             (subject_id, review["model_call_id"]),
         ).fetchone()
-        event = connection.execute(
-            "SELECT * FROM events WHERE subject_id=? AND event_id=?",
-            (subject_id, rejection_event_id(subject_id, record.model_call_id, "motivation/v1")),
-        ).fetchone()
+        event = None
+        for validator_version in ("motivation/v3", "motivation/v2", "motivation/v1"):
+            event = connection.execute(
+                "SELECT * FROM events WHERE subject_id=? AND event_id=?",
+                (
+                    subject_id,
+                    rejection_event_id(subject_id, record.model_call_id, validator_version),
+                ),
+            ).fetchone()
+            if event is not None:
+                break
         events = EventStore(database)
         if event is not None and event["payload_archive_key"] is not None:
             from noyra.core.event_archive import EventPayloadArchive
@@ -236,7 +266,11 @@ def diagnose_motivation_review(
             )
             events._archive_subject_id = subject_id
         receipt = None if event is None else events.payload_from_row(event, connection=connection)
-        if receipt is not None and content_hash(receipt) != event["payload_hash"]:
+        if (
+            event is not None
+            and receipt is not None
+            and content_hash(receipt) != event["payload_hash"]
+        ):
             raise IntegrityError("historical rejection receipt hash mismatch")
     call = ModelLedger(database).get_call(record.model_call_id)
     if call.subject_id != subject_id or call.status != "succeeded":
@@ -251,7 +285,20 @@ def diagnose_motivation_review(
         raise IntegrityError("historical decision context is invalid")
     proposal = strict_json_loads(review["proposal_json"])
     response_content = (call.response or {}).get("content")
-    if not isinstance(response_content, str) or strict_json_loads(response_content) != proposal:
+    if not isinstance(response_content, str):
+        raise IntegrityError("motivation historical response disagrees with its review")
+    try:
+        from .types import MotivationDevelopmentProposal
+
+        normalized_response = MotivationDevelopmentProposal.model_validate_json(
+            response_content
+        ).model_dump(mode="json")
+        normalized_proposal = MotivationDevelopmentProposal.model_validate_json(
+            canonical_json(proposal)
+        ).model_dump(mode="json")
+    except ValueError as error:
+        raise IntegrityError("motivation historical response disagrees with its review") from error
+    if normalized_response != normalized_proposal:
         raise IntegrityError("motivation historical response disagrees with its review")
     replay = None
     if receipt is not None:

@@ -70,7 +70,7 @@ async def test_rejection_records_original_policy_and_can_be_reproduced_read_only
     assert result["reason_codes"] == ["value_initial_strength"]
     assert result["offline_validation"] == "value_initial_strength"
     assert result["matches_recorded_reason"] is True
-    assert result["validator_versions"] == ["motivation/v1"]
+    assert result["validator_versions"] == ["motivation/v3"]
     assert development.values() == [] and development.missions() == []
     fixture.events.append(fixture.subject_id, "new_fact", "world", {"later": True})
     fixture.clock_value = (

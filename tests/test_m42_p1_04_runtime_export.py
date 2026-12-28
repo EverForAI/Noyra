@@ -676,6 +676,12 @@ def test_explicit_graph_reconciles_every_table_and_prevents_id_collision_leaks(
         _insert_memory_graph(connection, subject_a, "a")
         _insert_memory_graph(connection, subject_b, "b")
 
+    from noyra.cognition.topic_system import ResearchTopicStore
+
+    for owner in (subject_a, subject_b):
+        ResearchTopicStore(database, owner).split(
+            f"Why does {owner} drift? How does {owner} recover?"
+        )
     exporter = RuntimeLogExporter(database)
     artifact_a = exporter.export(subject_a, actor="test")
     manifest_a, rows_a = _read_artifact(artifact_a)
@@ -722,6 +728,9 @@ def test_explicit_graph_reconciles_every_table_and_prevents_id_collision_leaks(
         == sum(entry["rows"] for entry in manifest_a["tables"])
     )
 
+    for name in ("research_topics", "research_topic_revisions", "research_topic_edges"):
+        assert {row["subject_id"] for row in rows_a[name]} == {subject_a}
+    assert subject_b not in json.dumps(rows_a["research_topics"])
     assert {row["goal_id"] for row in rows_a["goal_revisions"]} == {"goal-a"}
     assert {row["revision_id"] for row in rows_a["self_modification_revisions"]} == {
         "self-revision-a"

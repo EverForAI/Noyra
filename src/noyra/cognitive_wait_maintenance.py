@@ -247,7 +247,7 @@ def _wait_hint(connection: sqlite3.Connection, subject: str, purpose: str) -> st
 
 def governance_summary(connection: sqlite3.Connection, subject_id: str) -> dict[str, Any]:
     """Report aggregate review capacity, not goal text or provider responses."""
-    from noyra.cognition.goal_evidence import WORLD_TRIGGER
+    from noyra.cognition.goal_evidence import WORLD_TRIGGER, candidate_sources
     from noyra.cognition.governance import governance_blocked
 
     runs, latest = connection.execute(
@@ -268,6 +268,7 @@ def governance_summary(connection: sqlite3.Connection, subject_id: str) -> dict[
         (latest, latest, subject_id),
     )
     return {
+        "candidate_sources": candidate_sources(connection, subject_id),
         "world_trigger_candidates": dict(
             connection.execute(
                 f"""WITH resolved AS (
@@ -381,6 +382,8 @@ def diagnose_waits(
     after_task_id: str = "",
 ) -> dict[str, Any]:
     """Summarize one preview page without exposing purposes, URLs or model data."""
+    from noyra.cognition.output_window import output_window
+
     plan = inspect_waits(connection, path, subject_id, limit=limit, after_task_id=after_task_id)
     eligible = {entry["task_id"] for entry in plan["candidates"]}
     categories: Counter[str] = Counter()
@@ -415,6 +418,7 @@ def diagnose_waits(
     )
     return {
         "mode": "diagnose",
+        "recent_output_by_family": output_window(connection, subject_id),
         "recent_world_calls": world_output_summary(connection, subject_id),
         "scanned": plan["scanned"],
         "next_cursor": plan["next_cursor"],
