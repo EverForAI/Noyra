@@ -730,6 +730,7 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         doi: str = "",
         *,
         freshness: Literal["current", "stale", "unknown"] = "unknown",
+        basis: Literal["direct", "unknown"] = "unknown",
     ) -> dict[str, str]:
         from noyra.world import ClaimEvidenceAssessment, ClaimProposal, WorldClaimStore
 
@@ -746,7 +747,7 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                 ClaimEvidenceAssessment(
                     observation_id=observation,
                     stance="supports",
-                    basis="unknown",
+                    basis=basis,
                     freshness=freshness,
                     reason="Test fixture evidence freshness assessment.",
                 ),
@@ -1295,6 +1296,169 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             material = inquiry.materials(db, self.subject_id, agenda.agenda_id)
         self.assertEqual(set(material), {current["event_id"]})
         self.assertNotIn(stale["event_id"], material)
+
+    async def test_equal_topic_matches_prefer_unrelated_origins_but_keep_only_pair(
+        self: Self,
+    ) -> None:
+        from noyra.cognition import research_topics
+
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        gateway, provider = self.gateway([self.proposal(ids, next_question=question)])
+        database = self.kernel.database
+        thought = IntrinsicThought(
+            database, self.subject_id, gateway, self.settings(), clock=lambda: self.clock_value
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+
+        def pair() -> set[str]:
+            with database.read_transaction() as db:
+                selected = research_topics.follow_up(
+                    db, self.subject_id, self.clock_value, database=database
+                )
+            assert selected is not None
+            return set(
+                json.loads(selected["inquiry_receipt"].removeprefix(research_topics.PREFIX))[
+                    "events"
+                ]
+            )
+
+        old = self.record_reading("coast", "tidal gauges drift north\nPublisher: Coastal Lab")
+        first = self.record_reading("lab", "tidal gauges drift east\nPublisher: Ocean Lab")
+        self.assertEqual(pair(), {old, first})
+        newest = self.record_reading("paper", "tidal gauges drift south\nPublisher: Ocean Lab")
+        # The first two encountered are now the same publisher. Prefer the older
+        # equally relevant observation without changing the question or budget.
+        self.assertEqual(pair(), {old, newest})
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_graded_notebook_replay_keeps_receipts_separate_from_live_eligibility(
+        self: Self,
+    ) -> None:
+        from noyra.cognition.topic_system import ResearchTopicStore
+        from noyra.core.database import Database
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        gateway, _ = self.gateway([self.proposal(ids, next_question=question)])
+        db = self.kernel.database
+        store = ResearchTopicStore(db, self.subject_id, clock=lambda: self.clock_value)
+        thought = IntrinsicThought(
+            db, self.subject_id, gateway, self.settings(), clock=lambda: self.clock_value
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        receipts = []
+        for epoch in range(2):
+            self.clock_value = (
+                datetime.fromisoformat(self.clock_value) + timedelta(days=7)
+            ).isoformat()
+            pair = []
+            for index in (2 * epoch, 2 * epoch + 1):
+                suffix = (
+                    f"\nResearch institution: Coastal Group {index}"
+                    f"\nArticle DOI: 10.400{index}/paper"
+                    f"\nDataset DOI: 10.500{index}/instrument\n"
+                    + " ".join(f"gauge{index}sample{n}" for n in range(40))
+                )
+                measured = (
+                    f"{self.clock_value[:10]} Measured thermal drift at site {index} was 2 mm."
+                )
+                pair.append(
+                    self.inquiry_claim(
+                        f"lab{index}",
+                        measured,
+                        f"\nMeasurement: {measured}" + suffix,
+                        freshness="current" if index % 2 else "unknown",
+                        basis="direct" if index % 2 else "unknown",
+                    )
+                )
+            response = self.compare_claims(ids, pair, ("support", "support"))
+            alternatives = response["hypotheses"]
+            assert isinstance(alternatives, list)
+            alternatives[0]["falsifier"] = alternatives[1]["statement"]
+            if epoch:
+                for item in alternatives[1]["evidence"]:
+                    item["relation"] = "counter"
+            model, provider = self.gateway([response])
+            thought = IntrinsicThought(
+                db, self.subject_id, model, self.settings(), clock=lambda: self.clock_value
+            )
+            thought._refresh_agenda()
+            (agenda,) = [a for a in thought.agenda() if a.topic == question]
+            self.assertEqual(
+                await thought.run_due(agenda_id=agenda.agenda_id), "intrinsic_thought_resolve"
+            )
+            (topic,) = store.list()
+            version = store.snapshot_report(topic.topic_id, self.settings())
+            rid = version["report_id"]
+            criteria = (f"noyra-check/v2:evidence-level:L{3 + epoch}:A",)
+            with self.assertRaises(IntegrityError):
+                store.accept_research_delivery(rid, ("noyra-check/v2:evidence-level:L3:B",))
+            if not epoch:
+                with self.assertRaises(IntegrityError):
+                    store.accept_research_delivery(rid, ("noyra-check/v2:evidence-level:L4:A",))
+            receipt = store.accept_research_delivery(rid, criteria)
+            self.assertEqual(store.accept_research_delivery(rid, criteria), receipt)
+            receipts.append(receipt)
+            self.assertEqual(len(provider.requests), 1)
+        # A second contract must not turn the same report into a second outcome.
+        store.accept_research_delivery(rid, ("noyra-check/v1:distinct-content:2",))
+        with db.read_transaction() as connection:
+            growth = growth_snapshot(
+                connection,
+                self.subject_id,
+                datetime.fromisoformat(self.clock_value) + timedelta(seconds=1),
+                float("inf"),
+            )
+            self.assertEqual(growth["results"]["deliveries"], [0, 2])
+            self.assertEqual(growth["delivery_levels"]["L3"], [0, 1])
+            self.assertEqual(growth["delivery_levels"]["L4"], [0, 1])
+            self.assertNotIn("Coastal Group", str(growth))
+        reopened = ResearchTopicStore(Database(db.path, initialize=False), self.subject_id)
+        for index, receipt in enumerate(receipts):
+            accepted = reopened.verify_research_delivery(receipt["delivery_id"])["acceptance"]
+            self.assertEqual(accepted["format"], "noyra-research-delivery/v2")
+            self.assertEqual(accepted["evidence_review"]["level"], 3 + index)
+            self.assertEqual(accepted["evidence_review"]["dated_matches"], 1 + index)
+        idx = research_history(db, self.subject_id)
+        detail = research_history(db, self.subject_id, idx["items"][0]["ref"])["detail"]
+        self.assertEqual(detail["reports"][0]["evidence_review"]["level"], 4)
+        report = store.dossier(topic.topic_id, self.settings())["research_report"]
+        first = next(iter(report["sources"].values()))
+        WorldClaimStore(db).revise(
+            first["claim_id"],
+            ClaimProposal(proposition="Sensor failure", confidence=0.2),
+            subject_id=self.subject_id,
+            status="retracted",
+            evidence_observation_ids=(first["observation_id"],),
+            reason="Calibration no longer valid",
+        )
+        with self.assertRaises(IntegrityError):
+            reopened.accept_research_delivery(rid, criteria)
+        self.assertEqual(
+            reopened.verify_research_delivery(receipts[-1]["delivery_id"])["acceptance"][
+                "evidence_review"
+            ]["level"],
+            4,
+        )
+        self.assertEqual(len(provider.requests), 1)
+
+    async def test_republished_pair_does_not_trigger_delivery_or_claim_contest(self: Self) -> None:
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        _, provider, _ = await self._automatic_comparison(
+            "Heating changes the gauge reading.", "\nPublisher: Shared Research Institute"
+        )
+        store = ResearchTopicStore(self.kernel.database, self.subject_id)
+        (topic,) = store.list()
+        self.assertEqual(topic.source_count, 1)
+        with self.kernel.database.read_transaction() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM research_report_deliveries").fetchone())
+            self.assertFalse(
+                db.execute("SELECT 1 FROM world_claims WHERE current_revision>1").fetchone()
+            )
+        self.assertEqual(len(provider.requests), 2)
 
     async def test_notebook_three_epochs_replay_contest_and_withdraw(self: Self) -> None:
         ids = self.establish_goal_and_affect()

@@ -378,6 +378,17 @@ relationships may remain undetected. No claim is treated as independent merely b
 has a different URL. Freshness is not inferred from age; it is an explicit assessment, with
 rejected observations also surfaced as unusable.
 
+For equal relevance scores the question selector prefers a pair without obvious
+reprint or dependency signals in the existing 600-character reading prefixes.
+It does not turn missing metadata into a new eligibility requirement or discard
+an otherwise eligible sole pair. At comparison time the longer local prefixes
+also check institution attribution, shared original links, canonical hosts,
+shared identifiers and near copies. Detected overlap prevents counting two
+versions as independent support or using them alone to dispute an existing claim.
+Historical comparison decisions replay their recorded signals. This does not
+reclassify the world-claim ledger. See [report grades](m26-project-execution.md#document-screening-and-optional-report-grades)
+for the stricter optional acceptance contract and its limits.
+
 Private inquiry comparisons now receive each current claim's recorded stance, basis and
 freshness, exclude explicitly stale evidence, and retain the existing requirement for two
 current claim revisions. A bounded, one-hop sample of explicitly related topics can bring

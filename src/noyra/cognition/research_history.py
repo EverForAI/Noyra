@@ -14,7 +14,7 @@ from noyra.core.errors import IntegrityError, NotFoundError
 from noyra.core.types import content_hash, strict_json_loads
 from noyra.world.store import WorldClaimStore
 
-from . import inquiry, topic_evidence
+from . import inquiry, research_quality, topic_evidence
 from .discovery import topic_terms
 from .growth import settled_cost
 from .research import topic_interest
@@ -229,6 +229,10 @@ def _reports(
                 ValueError, TypeError, AttributeError, LookupError, IntegrityError, OverflowError
             ):
                 cost = _cost(db, subject, report)
+        # An optional projection must not hide the history or relax receipt checks.
+        quality = None
+        with suppress(IntegrityError):
+            quality = research_quality.assess(report)
         result.append(
             dict(
                 at=row["created_at"],
@@ -236,6 +240,7 @@ def _reports(
                 revision=row["topic_revision"],
                 accepted_at=receipt["created_at"] if receipt else None,
                 cost=cost,
+                evidence_review=quality,
             )
         )
     return result, None

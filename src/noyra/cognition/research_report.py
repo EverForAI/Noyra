@@ -14,7 +14,7 @@ from noyra.core.types import canonical_json, content_hash, new_id, strict_json_l
 from noyra.world.store import ObservationStore, WorldClaimStore
 from noyra.world.types import ClaimEvidenceAssessment, ClaimProposal
 
-from . import inquiry, research_topics, topic_evidence, topic_policy
+from . import inquiry, research_quality, research_topics, topic_evidence, topic_policy
 from .settings import CognitionSettings
 
 # Notebook evidence only; never satisfies a project-specific contract.
@@ -33,6 +33,7 @@ def _citation(
     digest: str,
     *,
     local_only: bool,
+    traces: dict[str, research_quality.Trace] | None = None,
 ) -> dict[str, Any]:
     row = db.execute(
         """SELECT o.*, s.status AS source_status FROM observations o
@@ -98,6 +99,8 @@ def _citation(
         issues.append("stale")
     if obs.status != "analyzed" or row["source_status"] not in ("candidate", "active"):
         issues.append("reading_ineligible")
+    if traces is not None:
+        traces[event] = research_quality.trace(obs.canonical_url, obs.content)
     return dict(
         event_id=event,
         observation_id=obs.observation_id,
@@ -212,6 +215,7 @@ def build_report(
     pairs = research_topics._receipts(db, agenda) if reviews else []
     store = ObservationStore(database)
     sources: dict[str, dict[str, Any]] = {}
+    traces: dict[str, research_quality.Trace] = {}
     timeline: list[dict[str, Any]] = []
     previous: dict[str, str] = {}
     for review in reviews:
@@ -223,7 +227,14 @@ def build_report(
             if event in sources:
                 raise IntegrityError("report reuses a reading across epochs")
             sources[event] = _citation(
-                db, store, subject, event, review["revisions"][event], digest, local_only=local_only
+                db,
+                store,
+                subject,
+                event,
+                review["revisions"][event],
+                digest,
+                local_only=local_only,
+                traces=traces,
             )
         findings = []
         for h in review["hypotheses"]:
@@ -300,6 +311,8 @@ def build_report(
     )
     if dossier.get("search_coverage") is not None:
         body["search_coverage"] = dossier["search_coverage"]
+    if traces:
+        body["origin_screen"] = research_quality.screen(traces)
     body["text"] = _render(body)
     return {**body, "report_hash": content_hash(body)}
 
@@ -482,6 +495,10 @@ class ResearchReportStore:
         if saved["format"] != "noyra-research-report/v1" or live["format"] != saved["format"]:
             return False
         body = cls._body(live)
+        # A pre-screen version retains its original evidence scope. A new
+        # screen can never be retrofitted to, or used to promote, that version.
+        if "origin_screen" not in saved:
+            body.pop("origin_screen", None)
         body["search_history"] = saved["search_history"]
         # Coverage belongs to the frozen search log, not to the judgment.
         body.pop("search_coverage", None)
@@ -941,6 +958,11 @@ class ResearchReportStore:
             )
         ):
             return
+        screen = live.get("origin_screen")
+        # A secondary source is not by itself proof of a *shared* origin.
+        # It can still support ordinary comparison, never higher-grade support.
+        if screen and screen["edges"]:
+            return
         if len({v["content_hash"] for v in live["sources"].values()}) < 2:
             return
         saved = self._save(db, live, stamp)
@@ -1021,14 +1043,6 @@ class ResearchReportStore:
             raise IntegrityError("research delivery has ineligible citations")
         if not criteria:
             raise IntegrityError("missing delivery criteria")
-        rules: list[tuple[int, int]] = []
-        for index, criterion in enumerate(criteria):
-            match = re.fullmatch(
-                r"noyra-check/v1:distinct-content:([1-9]|1[0-2])", criterion.strip()
-            )
-            if match is None:
-                raise IntegrityError("research delivery criterion is unsupported")
-            rules.append((index, int(match[1])))
         if any(
             not isinstance(v.get("content_hash"), str)
             or not re.fullmatch(r"[a-f0-9]{64}", v["content_hash"])
@@ -1036,7 +1050,37 @@ class ResearchReportStore:
         ):
             raise IntegrityError("research delivery has no content hashes")
         distinct = len({v["content_hash"] for v in sources.values()})
-        failures = [index for index, expected in rules if distinct < expected]
+        quality = None
+        failures = []
+        for index, criterion in enumerate(criteria):
+            count = re.fullmatch(
+                r"noyra-check/v1:distinct-content:([1-9]|1[0-2])", criterion.strip()
+            )
+            level = re.fullmatch(
+                r"noyra-check/v2:evidence-level:L([12]|[34]:[ABC])", criterion.strip()
+            )
+            if count:
+                passed = distinct >= int(count[1])
+            elif level and report.get("origin_screen"):
+                if quality is None:
+                    # Only immutable report fields participate, not the
+                    # surrounding delivery envelope or a caller-supplied score.
+                    ResearchReportStore._body({k: v for k, v in report.items() if k != "report_id"})
+                    quality = research_quality.assess(report)
+                requirement = level[1]
+                minimum = int(requirement[0])
+                passed = (
+                    quality["level"] >= minimum
+                    if minimum <= 2
+                    else any(
+                        f["slot"] == requirement[-1] and f["level"] >= minimum
+                        for f in quality["findings"]
+                    )
+                )
+            else:
+                raise IntegrityError("research delivery criterion is unsupported")
+            if not passed:
+                failures.append(index)
         if failures:
             raise IntegrityError(f"research delivery criteria failed: {failures}")
         body = dict(
@@ -1045,7 +1089,7 @@ class ResearchReportStore:
             report_hash=report["report_hash"],
             criteria=list(criteria),
             criteria_hash=content_hash(criteria),
-            passed_indices=[index for index, _ in rules],
+            passed_indices=list(range(len(criteria))),
             measurements={
                 "distinct_contents": distinct,
                 "cited_sources": len(sources),
@@ -1054,6 +1098,12 @@ class ResearchReportStore:
             },
             evidence_scope="cited_observations_and_versioned_judgments_not_model_self_report",
         )
+        if quality is not None:
+            body.update(
+                format="noyra-research-delivery/v2",
+                evidence_review=quality,
+                evidence_scope="documentary_signals_per_hypothesis_not_truth_or_ownership",
+            )
         return {**body, "acceptance_hash": content_hash(body)}
 
     def accept_delivery(

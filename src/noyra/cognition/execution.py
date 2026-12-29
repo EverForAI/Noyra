@@ -354,6 +354,9 @@ def delivery_rules(output: str, criteria: tuple[str, ...]) -> list[tuple[int, st
         if not text.casefold().startswith("noyra-check"):
             continue
         if output in {"research_note", "knowledge_collection"}:
+            if text == "noyra-check/v2:source-separation:2":
+                rules.append((index, "source-separation", "2"))
+                continue
             match = re.fullmatch(r"noyra-check/v1:distinct-content:([1-9]|1[0-2])", text)
             if match:
                 rules.append((index, "distinct-content", match[1]))
@@ -395,6 +398,10 @@ def _delivery_receipt(
             raise ProjectExecutionValidationError("missing substantive accepted reading")
         measurements = {"accepted_readings": len(usable), "distinct_contents": distinct}
         scope = "reading_evidence_not_conclusion"
+        if any(target == "source-separation" for _, target, _ in rules):
+            from .research_quality import separated_pair
+
+            measurements["source-separation"] = 2 if separated_pair(usable) else 0
     else:
         measurements = {
             "output_files": len(tree) - 1,
@@ -403,14 +410,17 @@ def _delivery_receipt(
         scope = "static_files_not_runtime_behavior"
     for index, target, expected in rules:
         if tree is None:
-            passed = measurements["distinct_contents"] >= int(expected)
+            metric = "distinct_contents" if target == "distinct-content" else target
+            passed = measurements[metric] >= int(expected)
         else:
             passed = expected.encode("utf-8") in tree.get(target, b"")
         if not passed:
             raise _CriterionFailure(index)
     checked = [index for index, _, _ in rules]
     return {
-        "format": "noyra-delivery/v1",
+        "format": "noyra-delivery/v2"
+        if "source-separation" in measurements
+        else "noyra-delivery/v1",
         "scope": scope,
         "criteria_hash": content_hash(criteria),
         "passed_indices": checked,
@@ -1211,25 +1221,20 @@ class ProjectExecutionLedger:
             if not isinstance(delivery_id, str) or not delivery_id:
                 raise ProjectExecutionValidationError("research delivery link is invalid")
             delivery = connection.execute(
-                "SELECT d.*,v.report_json FROM research_report_deliveries d "
-                "JOIN research_report_versions v ON v.report_id=d.report_id "
+                "SELECT d.*,v.report_json,v.topic_revision,v.status,v.report_hash "
+                "FROM research_report_deliveries d JOIN research_report_versions v "
+                "ON v.report_id=d.report_id AND v.subject_id=d.subject_id "
+                "AND v.topic_id=d.topic_id "
                 "WHERE d.subject_id=? AND d.delivery_id=?",
                 (execution.subject_id, delivery_id),
             ).fetchone()
             if delivery is None:
                 raise ProjectExecutionValidationError("linked research delivery is missing")
-            report = strict_json_loads(delivery["report_json"])
-            receipt = strict_json_loads(delivery["acceptance_json"])
-            if (
-                not isinstance(report, dict)
-                or not isinstance(receipt, dict)
-                or report.get("report_hash") != receipt.get("report_hash")
-                or receipt.get("acceptance_hash")
-                != content_hash({k: v for k, v in receipt.items() if k != "acceptance_hash"})
-                or delivery["acceptance_hash"] != receipt.get("acceptance_hash")
-                or report.get("topic_id") is None
-                or row["goal_id"] not in report.get("goals", [])
-            ):
+            from .research_report import ResearchReportStore
+
+            report = ResearchReportStore.read_version(delivery, execution.subject_id)
+            ResearchReportStore.checked_receipt(delivery, report)
+            if row["goal_id"] not in report.get("goals", []):
                 raise IntegrityError("research delivery is not bound to this research goal")
             expected_evidence["report_delivery_id"] = delivery_id
             expected_evidence["report_id"] = delivery["report_id"]

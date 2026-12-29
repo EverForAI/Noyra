@@ -12,7 +12,7 @@ from noyra.core.errors import IntegrityError, PayloadLimitError
 from noyra.core.types import canonical_json, content_hash
 from noyra.world.store import ObservationStore
 
-from . import topic_policy
+from . import research_quality, topic_policy
 from .discovery import host_key, topic_terms
 
 PREFIX = "inquiry-v1:"
@@ -269,7 +269,7 @@ def _material(
 ) -> list[tuple[Any, set[str], datetime, str]]:
     query = (
         "SELECT o.rowid,o.event_id,o.content_hash,s.url,substr(o.title,1,200),"
-        "substr(o.content,1,600),o.fetched_at,o.content_archive_key" + _ELIGIBLE
+        "substr(o.content,1,600),o.fetched_at,o.content_archive_key,o.canonical_url" + _ELIGIBLE
     )
     recent = db.execute(query + " ORDER BY o.rowid DESC LIMIT 64", (subject,)).fetchall()
     rows = list(recent)
@@ -316,7 +316,12 @@ def _material(
             if body is None:
                 continue
         material.append(
-            (row, topic_terms((row[3] or "") + " " + body[:600]), fetched, host_key(row[2]))
+            (
+                (*row[:4], body[:600], *row[5:]),
+                topic_terms((row[3] or "") + " " + body[:600]),
+                fetched,
+                host_key(row[2]),
+            )
         )
     return material
 
@@ -356,6 +361,15 @@ def follow_up(
         return None
     best = None
     highest = -1.0
+    best_dependent = True
+    screens: dict[str, research_quality.Trace] = {}
+    dependencies: dict[tuple[str, str], bool] = {}
+
+    def profile(row: Any) -> research_quality.Trace:
+        if row[0] not in screens:
+            screens[row[0]] = research_quality.trace(row[7], row[4], truncated=True)
+        return screens[row[0]]
+
     from .topic_evidence import latest_agenda
     from .topic_system import RESEARCHABLE, lookup
 
@@ -466,8 +480,20 @@ def follow_up(
                     score += 0.1 * (
                         topic["novelty"] + topic["information_gain"] - topic["resource_cost"]
                     )
-                if score <= highest:
+                if score < highest or (score == highest and not best_dependent):
                     continue
+                # Never discard a relevant counterexample just for uncertain
+                # origin. Prefer less dependent readings among equal matches.
+                key_pair = (first[0], second[0])
+                if key_pair not in dependencies:
+                    a, b = profile(first), profile(second)
+                    dependencies[key_pair] = (
+                        a.secondary or b.secondary or bool(research_quality.overlap(a, b))
+                    )
+                dependent = dependencies[key_pair]
+                if score == highest and dependent:
+                    continue
+                best_dependent = dependent
                 highest = score
                 best = dict(
                     source_type="question",

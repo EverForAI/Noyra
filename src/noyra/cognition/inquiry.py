@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from noyra.core.errors import IntegrityError
 from noyra.core.types import canonical_json, content_hash
 
-from . import research_topics, topic_policy
+from . import research_quality, research_topics, topic_policy
 from .discovery import host_key
 from .types import IntrinsicThoughtProposal
 
@@ -133,12 +133,14 @@ def materials(
 ) -> dict[str, dict[str, Any]]:
     """Load exact current claim evidence and exclude explicitly stale observations."""
     result = {}
+    traces = {}
     for anchor in research_topics.anchors(db, subject, agenda):
         event = anchor["event_id"]
         row = db.execute(
             """SELECT r.revision_id,r.proposition,o.content_hash,s.url,
             substr(o.content,1,4096),coalesce(a.stance,'unclassified'),
-            coalesce(a.basis,'unknown'),coalesce(a.freshness,'unknown'),o.content_archive_key
+            coalesce(a.basis,'unknown'),coalesce(a.freshness,'unknown'),o.content_archive_key,
+            o.canonical_url
             FROM observations o JOIN world_sources s ON s.source_id=o.source_id
             JOIN world_claims w ON w.subject_id=o.subject_id
             JOIN world_claim_revisions r ON r.claim_id=w.claim_id
@@ -170,6 +172,9 @@ def materials(
             if len(dois) > 16:
                 return {}
             keys.update(content_hash(["doi", doi]) for doi in dois)
+            traces[event] = research_quality.trace(row[9], body)
+            keys.add(content_hash(["host", host_key(row[9])]))
+            keys.update(traces[event].origin_keys())
             result[event] = dict(
                 revision_id=row[0],
                 proposition=row[1],
@@ -178,6 +183,14 @@ def materials(
                 evidence_basis=row[6],
                 evidence_freshness=row[7],
             )
+    if len(traces) == 2:
+        left, right = traces.values()
+        # A common marker prevents a pair of mirrors from acting as two
+        # independent votes. The actual signals are not model instructions.
+        if research_quality.overlap(left, right):
+            marker = content_hash(["dependent-pair", sorted(traces)])
+            for item in result.values():
+                item["origins"] = sorted([*item["origins"], marker])
     return result
 
 

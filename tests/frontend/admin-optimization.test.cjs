@@ -1750,3 +1750,38 @@ test("growth preserves recent cohorts on portfolio overflow and never treats unk
   g.monthly.families={};
   assert.match(text(),/无匹配调用/);
 });
+
+
+test("research history keeps evidence scoped to one hypothesis, not the receipt", () => {
+  const {sandbox}=observationContext();
+  vm.runInContext(functionsBetween("function summaryRows(","const integerFormatter"),sandbox);
+  const at="2026-12-01T00:00:00Z";
+  const a={slot:"A",level:4,reasons:[]},b={slot:"B",level:2,reasons:["counterevidence"]};
+  const show=(patch={},state="reviewed")=>JSON.stringify(sandbox.historyRows({question:"Example",created_at:at,
+    timeline:[],reviews:[],connections:[],reports:[{at,state,revision:2,accepted_at:at,
+      evidence_review:{level:4,signals:[],findings:[a,b],...patch}}]}));
+  assert.match(show(),/假设 A","L4 .*假设 B","L2 .*存在反对证据/);
+  assert.match(show(),/历史交付（不等于结论成立）/);
+  assert.match(show({level:null,signals:["legacy"],findings:[]}),/旧版本未分级/);
+  assert.match(show({level:2,signals:["same_organization"],findings:[{...a,level:2},b]}),/相同机构署名/);
+  for (const text of [show({signals:["shared_identifier"]}),show({},"withdrawn"),show({findings:[a]}),
+      show({findings:[a,a]}),show({findings:[a,{...a,slot:"B"}]}),show({findings:[a,{...b,slot:"secret"}]}),
+      show({signals:["secret"]}),show({findings:[null,b]})]) {
+    assert.match(text,/形成时的证据等级","不可确认/);
+    assert.doesNotMatch(text,/secret|L4|最高等级/);
+    assert.match(text,/历史交付/);
+  }
+});
+
+test("delivery grades must reconcile separately with each period's version counts", () => {
+  const {sandbox}=observationContext();
+  const g={format:"growth/v1",as_of:"2026-12-01T00:00:00Z",
+    results:{status:"ok",comparisons:[1,3],deliveries:[1,2]},
+    delivery_levels:{L1:[0,0],L2:[0,1],L3:[0,0],L4:[0,1],legacy:[1,0]}};
+  const levels=()=>sandbox.growthRows(g).find(r=>r[0].includes("最高等级"))?.[1];
+  assert.equal(levels(),"0 / 0 / 0 / 0 / 1 → 0 / 1 / 0 / 1 / 0");
+  g.delivery_levels.L4=[1,0];
+  assert.equal(levels(),"暂不可读");
+  g.results.status="limited";
+  assert.equal(levels(),undefined);
+});

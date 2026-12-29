@@ -453,7 +453,8 @@ def test_discovery_revisits_older_questions_and_readings_across_restarts(tmp_pat
         CREATE TABLE research_topic_links(subject_id,topic_id,link_type,relation,target_id);
         CREATE TABLE research_topic_edges(subject_id,source_id,target_id,kind,reason);
         CREATE TABLE observations(subject_id,source_id,event_id,content_hash,title,content,
-                                  fetched_at,content_archive_key,status,injection_signals_json);
+                                  fetched_at,content_archive_key,status,injection_signals_json,
+                                  canonical_url);
         CREATE TABLE world_sources(subject_id,source_id,url,status);
         CREATE TABLE events(subject_id,event_id,event_type,source);
         """
@@ -484,8 +485,15 @@ def test_discovery_revisits_older_questions_and_readings_across_restarts(tmp_pat
                 (i, f"https://host{i}.example"),
             )
             db.execute(
-                "INSERT INTO observations VALUES('s',?,?,?,NULL,?,?,NULL,'analyzed','[]')",
-                (i, str(i), str(i), "AI GPU" if i < 2 else "noise", now),
+                "INSERT INTO observations VALUES('s',?,?,?,NULL,?,?,NULL,'analyzed','[]',?)",
+                (
+                    i,
+                    str(i),
+                    str(i),
+                    "AI GPU" if i < 2 else "noise",
+                    now,
+                    f"https://host{i}.example",
+                ),
             )
         db.commit()
         assert follow_up(db, "s", now) is None

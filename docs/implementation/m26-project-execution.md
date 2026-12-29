@@ -48,6 +48,12 @@ to project-level prose. Examples:
   `knowledge_collection` requires at least two distinct content hashes among
   accepted readings without injection signals (threshold 1-12). Duplicate
   copies count once. Different content is not proof of independent authorship.
+- `noyra-check/v2:source-separation:2` is opt-in for those same reading outputs.
+  At least two accepted usable readings need distinct sources, observations and
+  contents, complete hash-matching archive text (currently at most 1,200 characters),
+  primary-document signals as defined below and no detected dependency between
+  them. The measurement is 2 for a qualifying pair, not a publisher count. This
+  tests reading evidence, never a hypothesis, conclusion or software behavior.
 - `noyra-check/v1:contains:index.html:Measured prototype` for
   `software_prototype` looks for the case-sensitive UTF-8 literal in that
   exact logical output file. Use a normalized relative path and at least
@@ -57,7 +63,8 @@ to project-level prose. Examples:
   covering every output; none of these runs generated code.
 
 New successful deliveries of these three types use `project-execution/v4`.
-The validator stores `noyra-delivery/v1` under `acceptance.validator.delivery`:
+The validator stores `noyra-delivery/v1` (v2 for contracts including source
+separation) under `acceptance.validator.delivery`:
 measurement scope, phase criteria digest, measurements, and zero-based
 `passed_indices` and `unmeasured_indices`. The enclosing receipt binds the
 artifact and evidence hashes. Old v2/v3 successes need no backfill. A failed
@@ -169,7 +176,8 @@ transitions into dispute separately from rewrites and retractions.
 
 Schema 137 adds `research_report_deliveries`. A report can be accepted only when
 it is a current `reviewed` report with non-invalidated cited observations and
-precommitted `noyra-check/v1:distinct-content:N` criteria. The acceptance receipt
+explicit criteria (`noyra-check/v1:distinct-content:N` or the report-level
+v2 rules below). The acceptance receipt
 contains the report hash, criteria hash, measured distinct content count, cited
 source count, and an acceptance hash. It is idempotent for the same report and
 criteria and is append-only.
@@ -181,9 +189,64 @@ self-reports, or prose-only criteria cannot pass.
 
 When a project execution includes `report_delivery_id` in its evidence, the
 project execution validator additionally checks that the delivery is present,
-untampered, hash-consistent, and bound to the research goal. This is an
+bound to the same subject, topic and research goal, and reconstructs the
+acceptance from the hashed report version rather than trusting a reported score. This is an
 optional stronger gate and does not change historical v2/v3 executions.
 
+
+### Document screening and optional report grades
+
+A new cited version freezes `origin-screen/v1` inside the report hash. Screening
+uses the canonical observation URL, at most the first 4,096 characters of each
+already loaded body and up to three comparisons. It records fingerprints and
+pairwise dependency signals, not additional raw labels or URLs. Signals include
+same host, normalized organization names, DOI overlap, original-source links
+and near copies (at least 24 distinct five-token shingles per text, at least 80%
+coverage of the smaller set). Matching ignores case and normalizes Unicode;
+original links ignore query and fragment. Shared citations and site boilerplate
+can cause false positives. Translations, deep rewrites and undisclosed common
+ownership can escape the screen. No external URL or registry is queried.
+
+A primary-document signal requires a complete body within that bound, sufficient
+text, one named research institution, distinct labelled study and dataset DOIs,
+no reprint signal and bounded metadata. Examples of recognized fields include
+`Research institution:`, `Study DOI:`, `Dataset DOI:`, `Publisher:` and `Source:`.
+They are untrusted page declarations, not verified identities or DOI registrations.
+A different hostname or absence of a detected dependency alone is insufficient.
+
+Report contracts can request minimum grades. L1 and L2 apply to the version;
+L3 and L4 must specify an existing hypothesis slot A, B or C. Examples:
+
+- `noyra-check/v2:evidence-level:L1`: reviewed materials with bound citations.
+- `noyra-check/v2:evidence-level:L2`: comparison of different content without
+  detected identical or near-copy bodies. A shared institution can still limit
+  this to L2. Comparison need not imply support.
+- `noyra-check/v2:evidence-level:L3:A`: two current supporting positions on
+  provisional A, no recorded counters or prior dispute for A in this cycle,
+  no competing provisional result, primary-document signals throughout, no
+  detected dependencies and current direct support for the underlying claims.
+  For a supporting claim with **both** basis and freshness unknown, a narrow
+  alternative checks a single complete `Measurement:` or equivalent labelled
+  line in the citation excerpt against the exact proposition, including ISO
+  date and numeric quantity with a recognized unit. Measurement date must be
+  no later than acquisition and within 30 UTC calendar days of the last review.
+  This is a literal match, separately counted, not a change to the claim or an
+  override of an indirect, stale, uncertain or opposing assessment.
+- `noyra-check/v2:evidence-level:L4:A`: additionally, the preceding comparison
+  supported A and specified another hypothesis verbatim as its falsifier. Two
+  new readings fetched after that review support A and both counter that rival,
+  which moves from untested to withdrawn. Repetition or merely intending to
+  search for counterevidence is insufficient. This checks the recorded comparison
+  process, not semantic validity, experimental replication or truth.
+
+V2 receipts bind recomputed per-slot findings and limits. Acceptance rebuilds
+current evidence; historical verification instead replays the frozen version.
+Loss of eligibility blocks new acceptance without erasing a prior receipt.
+Pre-screen versions are ungraded and cannot obtain a retrospective v2 receipt;
+their v1 hashes and comparisons remain usable. A new screen alone does not
+force an old report into reassessment. Automatic notebook delivery still uses
+v1 material coverage, with detected pairwise dependencies now blocking that
+automatic step. It never certifies L3 or L4 on behalf of a project.
 
 ## Follow-up question lifecycle after accepted research
 
@@ -243,7 +306,11 @@ can affect counts. Current topic states and reasons are not window totals.
   Vocabulary drift is not proof of a new discipline.
 * Comparisons are deduplicated by review call across retained reviewed reports;
   reconstructed acceptance receipts count each version once per window. Neither
-  metric certifies truth. Claim edits compare adjacent propositions; transitions
+  metric certifies truth. When results are available, `delivery_levels` splits
+  the same delivered versions by highest formation-time grade (L1 to L4 or
+  legacy) separately in both windows. Multiple contracts cannot multiply one
+  version in a window. These counts are not a count of verified conclusions.
+  Claim edits compare adjacent propositions; transitions
   to retracted are separate, potentially overlapping events. Interest dispositions
   are verified review entries, not an objective measure of motivation.
 * Unit cost uses all non-cancelled attempt costs for world cognition calls created
@@ -344,7 +411,10 @@ Reports are read eight at a time. With `ref`, pass `next_revision` as `revision`
 and `next_report` as `report` to read earlier records independently. Both are
 exclusive positions; absent or null continuation fields mean no earlier page.
 Paging does not change the agenda cycle displayed. The earliest recorded delivery
-receipt per version is reconstructed. Costs are for linked calls only: recorded search plans
+receipt per version is reconstructed. Private `evidence_review` displays the
+formation-time level for each hypothesis, with limitations. Missing or malformed
+grades are not promoted; legacy reports remain ungraded. The highest slot does
+not transfer to competing explanations. Costs are for linked calls only: recorded search plans
 with attributable decisions, world cognition of cited observations up to the
 last comparison, and comparison calls. Repeated call IDs count once within a
 version. Non-cancelled attempts include failed retries. Unknown pricing, missing

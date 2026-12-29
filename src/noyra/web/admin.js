@@ -933,8 +933,36 @@ function historyRows(d) {
   }
   for (const report of d.reports) {
     rows.push([`课题第 ${report.revision} 版报告 · ${formatTimestamp(report.at)}`,historyLabel(report.state)]);
+    const quality=report.evidence_review;
+    if (quality===null) rows.push(["形成时的证据等级","不可确认"]);
+    if (quality) {
+      const levels=["","L1 · 已形成资料","L2 · 已比较不同内容","L3 · 有分立来源支持线索","L4 · 经跨轮反证比较的阶段判断"];
+      const reasons={legacy:"旧版本未记录来源核查",not_current:"无可沿用的比较",same_content:"正文相同",near_copy:"疑似近似转载",
+        shared_identifier:"共享文献或数据标识",same_organization:"相同机构署名",same_host:"同一主机",secondary:"转述或转载",
+        linked_origin:"存在原文引用链",origin_overlap:"来源与已有证据重叠",unconfirmed_origin:"原始出处或机构独立性未确认",
+        weak_claim:"缺少直接、有效且支持原判断的观测",competing_support:"多个竞争解释同时获支持",counterevidence:"存在反对证据或争议",
+        insufficient_support:"缺少一致支持",no_discriminating_test:"尚未完成后续反证比较"};
+      const valid=n=>Number.isInteger(n) && n>=1 && n<=4;
+      const known=a=>Array.isArray(a) && a.every(k=>typeof k==="string" && Object.hasOwn(reasons,k));
+      const items=quality.findings;
+      if (quality.level===null && Array.isArray(items) && !items.length && quality.signals?.length===1 && quality.signals[0]==="legacy") {
+        rows.push(["形成时的证据等级","旧版本未分级，不追溯授予等级"]);
+      } else if (!valid(quality.level) || !known(quality.signals) || !Array.isArray(items) || items.length>3 ||
+          (quality.level>1 && (report.state!=="reviewed" || items.length<2 || quality.signals.some(k=>["legacy","not_current","near_copy","same_content"].includes(k)))) ||
+          items.filter(f=>f?.level>=3).length>1 ||
+          !items.every(f=>["A","B","C"].includes(f?.slot) && valid(f.level) && known(f.reasons) &&
+            (f.level<3 || (!quality.signals.length && (f.level===4 ? !f.reasons.length : f.reasons.every(k=>k==="no_discriminating_test"))))) ||
+          new Set(items.map(f=>f.slot)).size!==items.length || Math.max(1,...items.map(f=>f.level))!==quality.level) {
+        rows.push(["形成时的证据等级","不可确认"]);
+      } else {
+        rows.push(["形成时的最高等级（仅限对应假设）",levels[quality.level]]);
+        if (Number.isSafeInteger(quality.dated_matches) && quality.dated_matches>0) rows.push(["实测原文核对",`${quality.dated_matches} 条与带日期的实测记录逐字一致；不改写原判断的未知属性。`]);
+        if (quality.signals.length) rows.push(["核查限制",quality.signals.map(k=>reasons[k]).join("、")]);
+        for (const f of items) rows.push([`假设 ${f.slot}`,[levels[f.level],...f.reasons.map(k=>reasons[k])].join(" · ")]);
+      }
+    }
     if (!report.accepted_at) continue;
-    rows.push(["历史验收", formatTimestamp(report.accepted_at)]);
+    rows.push(["历史交付（不等于结论成立）", formatTimestamp(report.accepted_at)]);
     const cost=report.cost;
     const money=n => Number.isSafeInteger(n) && n>=0 ? formatMicroUsd(n) : "不可确认";
     const valid=n=>Number.isSafeInteger(n) && n>=0;
@@ -1109,7 +1137,14 @@ function growthRows(g) {
       ["最大单一主机占比",trend(d.reads.map((n,i) => n ? `${(100*d.largest[i]/n).toFixed(1)}%` : "无样本"))]];
   });
   group("results", "研究成果", ["comparisons","deliveries"], d => [
-    ["报告中的阶段比较",trend(d.comparisons)], ["通过独立验收的报告版本",trend(d.deliveries)]]);
+    ["报告中的阶段比较",trend(d.comparisons)], ["通过交付条件的报告版本（非结论认证）",trend(d.deliveries)]]);
+  if (g.delivery_levels && g.results?.status==="ok") {
+    const counts=["L1","L2","L3","L4","legacy"].map(k=>g.delivery_levels[k]);
+    const consistent=counts.every(pair) && pair(g.results.deliveries) &&
+      g.results.deliveries.every((n,i)=>n===counts.reduce((sum,c)=>sum+c[i],0));
+    rows.push(["交付版本形成时最高等级 · L1 / L2 / L3 / L4 / 未分级",consistent ?
+      trend([0,1].map(i=>counts.map(c=>c[i]).join(" / "))) : "暂不可读"]);
+  }
   group("corrections", "知识修订", ["changed","contested","retracted"], d => [
     ["命题改写",trend(d.changed)], ["新增争议",trend(d.contested)], ["判断撤回",trend(d.retracted)]]);
   group("interests", "兴趣轨迹", ["sustain","reconsider","release","uncertain"], d => [
