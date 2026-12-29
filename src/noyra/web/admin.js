@@ -922,7 +922,8 @@ function historyRows(d) {
     rows.push([formatTimestamp(review.at),review.current ? "当前比较 · 不等于已证实" : "历史比较 · 不作为当前结论"]);
     review.evidence.forEach((e,i)=>rows.push([`当时的判断 ${i+1}${e.superseded ? " · 已修订或失效" : ""}`,e.statement]));
     for (const f of review.findings) {
-      rows.push([`${historyLabel(f.before)} → ${historyLabel(f.after)}`,f.statement],
+      const slot=["A","B","C"].includes(f.slot) ? `假设 ${f.slot} · ` : "";
+      rows.push([`${slot}${historyLabel(f.before)} → ${historyLabel(f.after)}`,f.statement],
         ["证据关系",f.evidence.map(historyLabel).join(" / ")],["可能推翻判断的条件",f.falsifier]);
     }
     if (review.next_question) rows.push(["后续疑问",review.next_question]);
@@ -958,7 +959,10 @@ function historyRows(d) {
         rows.push(["形成时的最高等级（仅限对应假设）",levels[quality.level]]);
         if (Number.isSafeInteger(quality.dated_matches) && quality.dated_matches>0) rows.push(["实测原文核对",`${quality.dated_matches} 条与带日期的实测记录逐字一致；不改写原判断的未知属性。`]);
         if (quality.signals.length) rows.push(["核查限制",quality.signals.map(k=>reasons[k]).join("、")]);
-        for (const f of items) rows.push([`假设 ${f.slot}`,[levels[f.level],...f.reasons.map(k=>reasons[k])].join(" · ")]);
+        for (const f of items) {
+          const label=typeof f.statement==="string" && f.statement.trim() && [...f.statement].length<=240 ? `假设 ${f.slot} · ${f.statement}` : `假设 ${f.slot}`;
+          rows.push([label,[levels[f.level],...f.reasons.map(k=>reasons[k])].join(" · ")]);
+        }
       }
     }
     if (!report.accepted_at) continue;
@@ -1138,7 +1142,9 @@ function growthRows(g) {
   });
   group("results", "研究成果", ["comparisons","deliveries"], d => [
     ["报告中的阶段比较",trend(d.comparisons)], ["通过交付条件的报告版本（非结论认证）",trend(d.deliveries)]]);
-  if (g.delivery_levels && g.results?.status==="ok") {
+  if (g.limits?.delivery_levels && g.results?.status==="ok") {
+    rows.push(["交付版本形成时最高等级","分级暂不可读，交付统计仍有效"]);
+  } else if (g.delivery_levels && g.results?.status==="ok") {
     const counts=["L1","L2","L3","L4","legacy"].map(k=>g.delivery_levels[k]);
     const consistent=counts.every(pair) && pair(g.results.deliveries) &&
       g.results.deliveries.every((n,i)=>n===counts.reduce((sum,c)=>sum+c[i],0));

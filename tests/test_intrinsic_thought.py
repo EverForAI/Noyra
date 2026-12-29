@@ -1043,6 +1043,115 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                 db.execute("SELECT max(current_revision) FROM world_claims").fetchone()[0], 1
             )
 
+    async def test_research_restart_dependency_selection_and_parent_withdrawal(self: Self) -> None:
+        from noyra.cognition import research_topics
+        from noyra.cognition.topic_evidence import latest_agenda
+        from noyra.cognition.topic_system import ResearchTopicStore
+        from noyra.core.database import Database
+        from noyra.world import ClaimProposal, WorldClaimStore
+
+        # Interrupted comparison retried from its recorded response; the child
+        # initially has just one eligible reading, so has not spent a queue slot.
+        _, provider, reviewed = await self._automatic_comparison(
+            "Control measurement", interrupt=True
+        )
+        db = Database(self.kernel.database.path, initialize=False)
+        store = ResearchTopicStore(db, self.subject_id, clock=lambda: self.clock_value)
+        (parent,) = store.list()
+        (version,) = store.report_versions(parent.topic_id)
+        report = json.loads(version["report_json"])
+        with db.read_transaction() as conn:
+            delivery = conn.execute(
+                "SELECT delivery_id FROM research_report_deliveries"
+            ).fetchone()[0]
+        self.assertFalse(store.research_followups())
+        newest = [
+            self.record_reading(f"replica{i}", f"ocean salinity changed {i}\nPublisher: Tide Lab")
+            for i in range(2)
+        ]
+        gateway, idle = self.gateway([])
+        for _ in range(2):
+            thought = IntrinsicThought(
+                db, self.subject_id, gateway, self.settings(), clock=lambda: self.clock_value
+            )
+            thought._refresh_agenda()
+        (decision,) = store.research_followups()
+        self.assertEqual(decision["status"], "admitted")
+        self.assertEqual(decision["report_id"], version["report_id"])
+        child_id = decision["topic_id"]
+        with db.read_transaction() as conn:
+            child = latest_agenda(conn, self.subject_id, child_id)
+            assert child is not None
+            chosen = research_topics.anchors(conn, self.subject_id, child[0])
+            self.assertEqual(len(chosen), 2)
+            self.assertEqual(len({r[0] for r in chosen}.intersection(newest)), 1)
+        source = next(iter(report["sources"].values()))
+        WorldClaimStore(db).revise(
+            source["claim_id"],
+            ClaimProposal(proposition="Calibration changed", confidence=0.2),
+            subject_id=self.subject_id,
+            status="retracted",
+            evidence_observation_ids=(source["observation_id"],),
+            reason="New reference",
+        )
+        for _ in range(3):
+            thought._refresh_agenda()
+        with self.assertRaises(IntegrityError):
+            store.accept_research_delivery(
+                version["report_id"], ("noyra-check/v2:evidence-level:L2",)
+            )
+        store.verify_research_delivery(delivery)
+        self.assertEqual(store.research_followups(), [decision])
+        self.assertIn((parent.topic_id, "related", child_id), store.lineage(parent.topic_id))
+        self.assertEqual(store.verify_integrity(), 2)
+        with db.read_transaction() as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM research_report_reassessments").fetchone()[0], 1
+            )
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM research_report_deliveries").fetchone()[0], 1
+            )
+            end = datetime.fromisoformat(reviewed) + timedelta(days=31)
+            data = growth_snapshot(conn, self.subject_id, end, float("inf"))
+            self.assertEqual(data["results"]["deliveries"], [1, 0])
+            self.assertEqual(data["delivery_levels"]["L2"], [1, 0])
+            self.assertNotIn("Heating changes", str(data))
+        index = research_history(db, self.subject_id)
+        ref = next(x["ref"] for x in index["items"] if x["question"] == parent.question)
+        history = research_history(db, self.subject_id, ref)["detail"]
+        self.assertFalse(any(review["current"] for review in history["reviews"]))
+        self.assertEqual(history["reports"][0]["state"], "requires_reassessment")
+        accepted = [r for r in history["reports"] if r["accepted_at"]]
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(accepted[0]["evidence_review"]["level"], 2)
+        self.assertFalse(idle.requests)
+        self.assertEqual(len(provider.requests), 2)
+
+    async def test_optional_grading_failure_preserves_verified_material_delivery(
+        self: Self,
+    ) -> None:
+        _, provider, stamp = await self._automatic_comparison("Control measurement")
+        db = self.kernel.database
+        end = datetime.fromisoformat(stamp) + timedelta(days=1)
+        with (
+            db.read_transaction() as conn,
+            patch(
+                "noyra.cognition.research_quality.assess", side_effect=IntegrityError("bad screen")
+            ),
+        ):
+            data = growth_snapshot(conn, self.subject_id, end, float("inf"))
+            self.assertEqual(
+                data["results"], dict(status="ok", comparisons=[0, 1], deliveries=[0, 1])
+            )
+            self.assertNotIn("delivery_levels", data)
+            self.assertEqual(data["limits"]["delivery_levels"], "unavailable")
+            ref = research_history(db, self.subject_id)["items"][0]["ref"]
+            (report,) = research_history(db, self.subject_id, ref)["detail"]["reports"]
+            self.assertIsNone(report["evidence_review"])
+            self.assertEqual(report["accepted_at"], stamp)
+            self.assertIsNotNone(report["cost"])
+        self.assertEqual(len(provider.requests), 2)
+
     async def test_follow_on_requires_fresh_readings_and_keeps_lineage(self: Self) -> None:
         from noyra.cognition.topic_system import ResearchTopicStore
 
@@ -1380,6 +1489,8 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
             if epoch:
                 for item in alternatives[1]["evidence"]:
                     item["relation"] = "counter"
+                # Slots are stable but the model can reorder the array.
+                alternatives.reverse()
             model, provider = self.gateway([response])
             thought = IntrinsicThought(
                 db, self.subject_id, model, self.settings(), clock=lambda: self.clock_value
@@ -1424,6 +1535,29 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         idx = research_history(db, self.subject_id)
         detail = research_history(db, self.subject_id, idx["items"][0]["ref"])["detail"]
         self.assertEqual(detail["reports"][0]["evidence_review"]["level"], 4)
+        for page, level in zip(detail["reports"], [4, 3], strict=True):
+            findings = {f["slot"]: f for f in page["evidence_review"]["findings"]}
+            self.assertEqual(findings["A"]["statement"], "Heating changes the gauge reading.")
+            self.assertEqual(findings["A"]["level"], level)
+            self.assertEqual(findings["B"]["statement"], "The reference level changed.")
+            self.assertEqual(findings["B"]["level"], 2)
+        self.assertEqual([f["slot"] for f in detail["reviews"][-1]["findings"]], ["B", "A"])
+        self.assertNotIn("statement", accepted["evidence_review"]["findings"][0])
+        # A v2 grade is mandatory for its own receipt even though v1 grades are optional.
+        with patch(
+            "noyra.cognition.research_quality.assess", side_effect=IntegrityError("bad screen")
+        ):
+            with db.read_transaction() as conn:
+                snapshot = growth_snapshot(
+                    conn,
+                    self.subject_id,
+                    datetime.fromisoformat(self.clock_value) + timedelta(seconds=1),
+                    float("inf"),
+                )
+            self.assertEqual(snapshot["results"], {"status": "unavailable"})
+            self.assertNotIn("delivery_levels", snapshot)
+            with self.assertRaises(IntegrityError):
+                reopened.verify_research_delivery(receipts[-1]["delivery_id"])
         report = store.dossier(topic.topic_id, self.settings())["research_report"]
         first = next(iter(report["sources"].values()))
         WorldClaimStore(db).revise(

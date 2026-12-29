@@ -310,6 +310,10 @@ can affect counts. Current topic states and reasons are not window totals.
   the same delivered versions by highest formation-time grade (L1 to L4 or
   legacy) separately in both windows. Multiple contracts cannot multiply one
   version in a window. These counts are not a count of verified conclusions.
+  If a supplemental grade for v1 material cannot be reconstructed, the whole
+  histogram is withheld (`limits.delivery_levels = unavailable`), not counted
+  as legacy or zero. The verified delivery and comparison totals remain visible.
+  A failed v2 receipt reconstruction still invalidates the results group.
   Claim edits compare adjacent propositions; transitions
   to retracted are separate, potentially overlapping events. Interest dispositions
   are verified review entries, not an objective measure of motivation.
@@ -412,7 +416,10 @@ and `next_report` as `report` to read earlier records independently. Both are
 exclusive positions; absent or null continuation fields mean no earlier page.
 Paging does not change the agenda cycle displayed. The earliest recorded delivery
 receipt per version is reconstructed. Private `evidence_review` displays the
-formation-time level for each hypothesis, with limitations. Missing or malformed
+formation-time level and statement for each hypothesis, with limitations. The
+slot is joined within its own report version, not by array position or the
+latest agenda. The statement is not added to receipts or aggregate growth data.
+Missing or malformed
 grades are not promoted; legacy reports remain ungraded. The highest slot does
 not transfer to competing explanations. Costs are for linked calls only: recorded search plans
 with attributable decisions, world cognition of cited observations up to the

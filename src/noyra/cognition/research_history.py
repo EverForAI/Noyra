@@ -222,8 +222,9 @@ def _reports(
             (subject, row["report_id"]),
         ).fetchone()
         cost = None
+        verified = None
         if receipt:
-            ResearchReportStore.checked_receipt(receipt, report)
+            verified = ResearchReportStore.checked_receipt(receipt, report)
             # A missing billing link cannot revoke a validated historical receipt.
             with suppress(
                 ValueError, TypeError, AttributeError, LookupError, IntegrityError, OverflowError
@@ -232,7 +233,21 @@ def _reports(
         # An optional projection must not hide the history or relax receipt checks.
         quality = None
         with suppress(IntegrityError):
-            quality = research_quality.assess(report)
+            grade = (verified or {}).get("evidence_review") or research_quality.assess(report)
+            # Different notebook cycles may reuse slot letters, and a model can
+            # reorder findings. Bind private labels to this version, not to the
+            # current review or its array order. Never edit the verified receipt.
+            statements = (
+                {f["slot"]: f["statement"] for f in report.get("current_findings", [])}
+                if grade["findings"]
+                else {}
+            )
+            quality = {
+                **grade,
+                "findings": [
+                    {**f, "statement": statements[f["slot"]][:240]} for f in grade["findings"]
+                ],
+            }
         result.append(
             dict(
                 at=row["created_at"],
@@ -319,6 +334,7 @@ def _detail(
                 slot = h["slot"]
                 findings.append(
                     dict(
+                        slot=slot,
                         statement=h["statement"][:320],
                         falsifier=h["falsifier"][:320],
                         before=previous.get(slot, "untested"),

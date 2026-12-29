@@ -1762,6 +1762,9 @@ test("research history keeps evidence scoped to one hypothesis, not the receipt"
       evidence_review:{level:4,signals:[],findings:[a,b],...patch}}]}));
   assert.match(show(),/假设 A","L4 .*假设 B","L2 .*存在反对证据/);
   assert.match(show(),/历史交付（不等于结论成立）/);
+  const reordered=show({findings:[{...b,statement:"Higher tide"},{...a,statement:"Thermal drift"}]});
+  assert.match(reordered,/假设 B · Higher tide","L2 .*假设 A · Thermal drift","L4 /);
+  assert.doesNotMatch(show({findings:[{...a,statement:"x".repeat(241)},b]}),/xxx/);
   assert.match(show({level:null,signals:["legacy"],findings:[]}),/旧版本未分级/);
   assert.match(show({level:2,signals:["same_organization"],findings:[{...a,level:2},b]}),/相同机构署名/);
   for (const text of [show({signals:["shared_identifier"]}),show({},"withdrawn"),show({findings:[a]}),
@@ -1780,6 +1783,10 @@ test("delivery grades must reconcile separately with each period's version count
     delivery_levels:{L1:[0,0],L2:[0,1],L3:[0,0],L4:[0,1],legacy:[1,0]}};
   const levels=()=>sandbox.growthRows(g).find(r=>r[0].includes("最高等级"))?.[1];
   assert.equal(levels(),"0 / 0 / 0 / 0 / 1 → 0 / 1 / 0 / 1 / 0");
+  g.limits={delivery_levels:"unavailable"};
+  assert.equal(levels(),"分级暂不可读，交付统计仍有效");
+  assert.match(JSON.stringify(sandbox.growthRows(g)),/通过交付条件.*1 → 2/);
+  delete g.limits;
   g.delivery_levels.L4=[1,0];
   assert.equal(levels(),"暂不可读");
   g.results.status="limited";

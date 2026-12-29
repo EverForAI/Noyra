@@ -515,7 +515,9 @@ class GrowthWindow:
         from .research_quality import assess
         from .research_report import ResearchReportStore
 
-        levels = {k: [0, 0] for k in ("legacy", "L1", "L2", "L3", "L4")}
+        levels: dict[str, list[int]] | None = {
+            k: [0, 0] for k in ("legacy", "L1", "L2", "L3", "L4")
+        }
         reviews: list[set[str]] = [set(), set()]
         deliveries: list[set[str]] = [set(), set()]
         for r in self.rows(
@@ -546,13 +548,21 @@ class GrowthWindow:
             if r["accepted_at"]:
                 if r["delivered_topic"] != r["topic_id"]:
                     raise IntegrityError("delivery topic mismatch")
-                ResearchReportStore.checked_receipt(r, report)
+                verified = ResearchReportStore.checked_receipt(r, report)
                 w = self.cohort(r["accepted_at"])
                 if w is not None and r["report_id"] not in deliveries[w]:
                     # Same immutable version, possibly several accepted contracts.
                     # Count the evidence scope once, not the number of receipts.
-                    level = assess(report)["level"]
-                    levels["legacy" if level is None else f"L{level}"][w] += 1
+                    if levels is not None:
+                        # v2 already required a full reconstruction above. Only a
+                        # supplemental grade on a v1 delivery can fail in isolation.
+                        try:
+                            grade = verified.get("evidence_review") or assess(report)
+                        except IntegrityError:
+                            levels = None  # Do not publish a partial histogram.
+                        else:
+                            level = grade["level"]
+                            levels["legacy" if level is None else f"L{level}"][w] += 1
                     deliveries[w].add(r["report_id"])
         self.delivery_levels = levels
         return dict(comparisons=list(map(len, reviews)), deliveries=list(map(len, deliveries)))
@@ -653,8 +663,11 @@ def growth_snapshot(
         if manage_progress:
             db.set_progress_handler(None, 0)
     result["limits"] = limits
-    if result["results"]["status"] == "ok" and window.delivery_levels is not None:
-        result["delivery_levels"] = window.delivery_levels
+    if result["results"]["status"] == "ok":
+        if window.delivery_levels is None:
+            limits["delivery_levels"] = "unavailable"
+        else:
+            result["delivery_levels"] = window.delivery_levels
     if result["portfolio"]["status"] == result["topics"]["status"] == "ok":
         result["topics"].update(result["portfolio"])  # v1 readers
     return result
