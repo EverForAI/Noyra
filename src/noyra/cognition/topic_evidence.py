@@ -8,6 +8,7 @@ from noyra.core.errors import IntegrityError
 from noyra.core.types import content_hash, strict_json_loads
 
 from . import inquiry, topic_policy
+from .research_topics import LocalReadings
 from .settings import CognitionSettings
 
 
@@ -21,7 +22,9 @@ def latest_agenda(db: Any, subject: str, topic: str) -> Any:
     ).fetchone()
 
 
-def current_review(db: Any, subject: str, agenda: str) -> dict[str, Any] | None:
+def current_review(
+    db: Any, subject: str, agenda: str, cold: LocalReadings | None = None
+) -> dict[str, Any] | None:
     history = inquiry.history(db, subject, agenda)
     if not history:
         return None
@@ -41,11 +44,11 @@ def current_review(db: Any, subject: str, agenda: str) -> dict[str, Any] | None:
                 (subject, event, revision),
             ).fetchone():
                 return None
-    material = inquiry.materials(db, subject, agenda)
+    material = inquiry.materials(db, subject, agenda, cold)
     related_revisions = sorted(
         {
             claim["revision_id"]
-            for topic in inquiry.related_materials(db, subject, agenda)
+            for topic in inquiry.related_materials(db, subject, agenda, cold)
             for claim in topic["claims"]
         }
     )
@@ -53,13 +56,15 @@ def current_review(db: Any, subject: str, agenda: str) -> dict[str, Any] | None:
         history[-1]["revisions"] != {e: v["revision_id"] for e, v in material.items()}
         or history[-1].get("related_revisions", []) != related_revisions
         or history[-1].get("related_context_hash", content_hash([]))
-        != inquiry.related_context_hash(db, subject, agenda)
+        != inquiry.related_context_hash(db, subject, agenda, cold)
     ):
         return None
     return history[-1]
 
 
-def planner_brief(db: Any, subject: str, goal: str) -> dict[str, Any] | None:
+def planner_brief(
+    db: Any, subject: str, goal: str, cold: LocalReadings | None = None
+) -> dict[str, Any] | None:
     """A link alone cannot import a notebook into an unrelated planner."""
     if not topic_policy.available(db):
         return None
@@ -84,7 +89,7 @@ def planner_brief(db: Any, subject: str, goal: str) -> dict[str, Any] | None:
     agenda = latest_agenda(db, subject, row["topic_id"])
     if not agenda or agenda[0] != row["agenda_id"] or row["state_hash"] != _state_hash(dict(row)):
         return None
-    review = current_review(db, subject, agenda[0])
+    review = current_review(db, subject, agenda[0], cold)
     if not review or review["call"] != row["model_call_id"]:
         return None
     return dict(
@@ -140,10 +145,16 @@ def recent_plans(db: Any, subject: str, goal: str) -> list[dict[str, Any]]:
     return result
 
 
-def dossier(db: Any, subject: str, topic: Any, settings: CognitionSettings) -> dict[str, Any]:
+def dossier(
+    db: Any,
+    subject: str,
+    topic: Any,
+    settings: CognitionSettings,
+    cold: LocalReadings | None = None,
+) -> dict[str, Any]:
     tid = topic["topic_id"]
     agenda = latest_agenda(db, subject, tid)
-    review = current_review(db, subject, agenda[0]) if agenda else None
+    review = current_review(db, subject, agenda[0], cold) if agenda else None
     links = db.execute(
         """SELECT link_type,target_id FROM research_topic_links WHERE subject_id=?
         AND topic_id=? AND relation IN ('question_origin','candidate_goal','episode')
@@ -196,7 +207,7 @@ def dossier(db: Any, subject: str, topic: Any, settings: CognitionSettings) -> d
         current_review=review,
         current_claims=[
             dict(event_id=e, revision_id=v["revision_id"], proposition=v["proposition"])
-            for e, v in inquiry.materials(db, subject, agenda[0]).items()
+            for e, v in inquiry.materials(db, subject, agenda[0], cold).items()
         ]
         if agenda
         else [],

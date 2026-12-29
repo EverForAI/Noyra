@@ -19,6 +19,7 @@ from __future__ import annotations
 
 
 _SCHEMA_DDL_FINGERPRINTS: dict[int, str] = {
+    139: "1e64b3afc4c7a0fda49f94c7793bb0fa44234339c243ff16aa5dfa220a1d38bf",
     138: "2021a6acaaaf7b01926ad25bd38d328f764a17528d48f7e3c4591d57424fe7f3",
     137: "203e17bbfb45d1710791b210d3f3ba8e8026a424287eb65325d73985e806131c",
     136: "f3761bdb4af4fdebcd9c6aad8c486cffae51231938be228afe2221195d42d292",
@@ -85,6 +86,7 @@ _SCHEMA_DDL_FINGERPRINTS: dict[int, str] = {
 
 
 _SCHEMA_STRUCTURE_FINGERPRINTS: dict[int, str] = {
+    139: "a5a5bc4cbe8554ddbeb64e8aa3c000f0cfb108f083038751e876c39ad9b9677f",
     138: "95ad4cdfd8e30713ff8fba30f90813f73ba68e4f513c00b51d1069df5316f30e",
     137: "3489669fa143c5ef61b2a35f0024ee0819b584457f788ba38976e1d7dfb404db",
     136: "2eb514767f6731e3cb108ea6816f3ebdc63dd886b9c75acc9ea7bd547c672984",

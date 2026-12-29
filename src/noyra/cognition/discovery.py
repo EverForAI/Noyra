@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -165,46 +167,52 @@ def still_unread(connection: Any, subject: str, source_id: str) -> bool:
     )
 
 
-def topic_terms(text: str) -> set[str]:
-    import re
+# Lexical retrieval only. Never use these lossy features for identity or merging.
+_GRAMMAR = (
+    "a an the and or as at be by for has had have in is it its of on that to was were are "
+    "do did does how who why can may will not but if so vs via per all any our you your "
+    "what when where which would should could these their this with from about "
+    "report public source sources investigate compare evidence research study data "
+    "как что почему где когда или это для при чем без из на по ли "
+    "que como cómo por los las una del con para les des une est dans der die das und"
+)
+_STOP = frozenset(_GRAMMAR.split())
 
-    words = set(re.findall(r"[a-z0-9]{4,}", text.casefold())) - {
-        "what",
-        "when",
-        "where",
-        "which",
-        "would",
-        "should",
-        "does",
-        "could",
-        "these",
-        "their",
-        "this",
-        "that",
-        "with",
-        "from",
-        "about",
-        "report",
-        "public",
-        "source",
-        "sources",
-        "investigate",
-        "compare",
-        "evidence",
-        "research",
-        "study",
-        "data",
-    }
-    for run in re.findall(r"[\u4e00-\u9fff]+", text):
+# Separate rather than delete frames: never invent a bigram across their boundaries.
+_FRAME = re.compile(
+    r"为什么|為什麼|为何|為何|怎么样|怎麼樣|怎样|如何|什么|什麼|哪些|是否|能否|可以|"
+    r"有什么|有何|关于|關於|之间|之間|以及|的|了|吗|呢|なぜ|どうして|ですか|ますか|とは"
+)
+_CJK = r"[\u3400-\u9fff\u3040-\u30ff\U00020000-\U0002fa1f]+"
+_UNSPACED = re.compile(_CJK)
+_TOKEN = re.compile(r"[^\W_]+(?:\.\d+)*")
+
+
+def topic_terms(text: str) -> set[str]:
+    """Extract matching signals, not a language detector or a semantic verdict."""
+    normalized = _FRAME.sub(" ", unicodedata.normalize("NFKC", text).casefold())
+    words: set[str] = set()
+    for run in _UNSPACED.findall(normalized):
         words.update(run[i : i + 2] for i in range(len(run) - 1))
+    for word in _TOKEN.findall(_UNSPACED.sub(" ", normalized)):
+        if len(word) >= 2 and word not in _STOP and not word.isdecimal():
+            words.add(word)
     return words
 
 
 def unread_lead(rows: list[tuple[str, str]], title: str, description: str) -> str | None:
-    """Choose at most one previously discovered page related to the current interest."""
-
-    interest = topic_terms(title + " " + description[:700])
+    """Rank eligible leads; preserve shortlist order on exact ties."""
+    primary = topic_terms(title)
+    interest = primary | topic_terms(description[:700])
+    best = None
+    highest = (0, 0, 0)
     for sid, name in rows:
-        if len(topic_terms(name) & interest) >= 2:
-            return str(sid)
-    return None
+        terms = topic_terms(name)
+        overlap = terms & interest
+        if len(overlap) < 2:
+            continue
+        score = (len(overlap & primary), len(overlap), -len(terms - interest))
+        if score > highest:
+            highest = score
+            best = str(sid)
+    return best

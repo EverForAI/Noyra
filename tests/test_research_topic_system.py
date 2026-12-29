@@ -159,7 +159,7 @@ def test_topic_lineage_is_conservative_and_atomic() -> None:
         temp.cleanup()
 
 
-@pytest.mark.parametrize("version", [131, 132, 135, 137])
+@pytest.mark.parametrize("version", [131, 132, 135, 137, 138])
 def test_topic_migration_rollback_and_retry(tmp_path: Path, version: int) -> None:
     from unittest.mock import patch
 
@@ -382,3 +382,144 @@ def test_history_direction_needs_distinct_origins_and_shared_concepts(
             )
             == []
         )
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "AI 与 GPU\uff1f",
+        "AI vs GPU?",
+        "Как меняется климат?",
+        "あめりかのけいざい",
+        "AI芯片与GPU",
+        "Python 3.12",
+        "\uff24\uff2e\uff21 和 RNA\uff1f",
+    ],
+)
+def test_specific_multilingual_signals(question: str) -> None:
+    from noyra.cognition.discovery import unread_lead
+
+    assert unread_lead([("same", question)], question, "") == "same"
+
+
+def test_grammar_is_not_evidence_and_rank_is_stable() -> None:
+    from noyra.cognition.discovery import topic_terms, unread_lead
+    from noyra.cognition.topic_policy import similarity
+
+    q = "为什么海水是咸的\uff1f"
+    other = "为什么星星会发光\uff1f"
+    assert not topic_terms(q) & topic_terms(other)
+    assert similarity(q, other) == 0
+    assert unread_lead([("wrong", other)], q, "") is None
+    assert unread_lead([("wrong", "Python 3.11")], "Python 3.12", "") is None
+    assert unread_lead([("wrong", "AI vs CPU")], "AI vs GPU", "") is None
+    assert unread_lead([("wrong", "\uff01\uff1f 为什么 如何")], "为什么 如何\uff1f", "") is None
+    assert unread_lead([("right", "海水盐度与蒸发")], "海水蒸发如何影响盐度\uff1f", "") == "right"
+    candidates = [("weak", "AI GPU"), ("right", "AI GPU inference")]
+    for rows in (candidates, candidates[::-1]):
+        assert unread_lead(rows, "AI GPU inference", "") == "right"
+    assert unread_lead([("one", "AI GPU"), ("two", "AI GPU")], "AI GPU", "") == "one"
+    assert fingerprint("s", "AI vs GPU?") != fingerprint("s", "GPU vs AI?")
+    assert fingerprint("s", "Is X true?") != fingerprint("s", "Is X not true?")
+
+
+def test_discovery_revisits_older_questions_and_readings_across_restarts(tmp_path: Path) -> None:
+    """Exercise production selectors against a dense queue, without constructing model calls."""
+    from contextlib import closing
+
+    from noyra.cognition.research_topics import DiscoveryPages, _seeds, follow_up
+    from noyra.core.database import MIGRATIONS
+
+    path = tmp_path / "pages.db"
+    now = "2026-01-01T00:00:00+00:00"
+    question = "AI versus GPU inference?"
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript(
+            """
+        CREATE TABLE schema_meta(key,value);
+        INSERT INTO schema_meta VALUES('schema_version','139');
+        CREATE TABLE subject_identity(subject_id PRIMARY KEY);
+        INSERT INTO subject_identity VALUES('s'),('other');
+        CREATE TABLE thought_agenda_items(subject_id,agenda_id,source_type,source_id,
+                                          status,updated_at);
+        CREATE TABLE thought_episodes(subject_id,agenda_id,thought_id,disposition,next_question,
+                                      created_goal_id,created_at);
+        CREATE TABLE research_topics(subject_id,topic_id,normalized_question,question,status,
+                                     updated_at,fingerprint);
+        CREATE TABLE research_topic_links(subject_id,topic_id,link_type,relation,target_id);
+        CREATE TABLE research_topic_edges(subject_id,source_id,target_id,kind,reason);
+        CREATE TABLE observations(subject_id,source_id,event_id,content_hash,title,content,
+                                  fetched_at,content_archive_key,status,injection_signals_json);
+        CREATE TABLE world_sources(subject_id,source_id,url,status);
+        CREATE TABLE events(subject_id,event_id,event_type,source);
+        """
+            + MIGRATIONS[139]
+        )
+        for i in range(73):
+            db.execute(
+                "INSERT INTO thought_agenda_items VALUES('s',?,'goal',?,'open',?)", (i, i, i)
+            )
+            db.execute(
+                "INSERT INTO thought_episodes VALUES('s',?,?,'reflect',?,NULL,?)",
+                (i, str(i), question if i == 0 else "other", i),
+            )
+            db.execute(
+                "INSERT INTO research_topics VALUES('s',?,'zzz','zzz','deferred',?,?)",
+                (str(i), i, str(i)),
+            )
+            db.execute(
+                "INSERT INTO research_topic_links VALUES('s',?,'thought','question_origin',?)",
+                (str(i), str(i)),
+            )
+        for i in range(66):
+            db.execute(
+                "INSERT INTO events VALUES('s',?,'world_observation','safe_web_reader')", (str(i),)
+            )
+            db.execute(
+                "INSERT INTO world_sources VALUES('s',?,?,'candidate')",
+                (i, f"https://host{i}.example"),
+            )
+            db.execute(
+                "INSERT INTO observations VALUES('s',?,?,?,NULL,?,?,NULL,'analyzed','[]')",
+                (i, str(i), str(i), "AI GPU" if i < 2 else "noise", now),
+            )
+        db.commit()
+        assert follow_up(db, "s", now) is None
+        assert not db.execute("SELECT * FROM research_discovery_cursor").fetchall()
+        db.execute("BEGIN IMMEDIATE")
+        follow_up(db, "s", now, advance=True)
+        assert db.execute("SELECT parents FROM research_discovery_cursor").fetchone()[0] > 0
+        db.rollback()
+        assert not db.execute("SELECT * FROM research_discovery_cursor").fetchall()
+        # Parked topics must rotate independently, not just benefit from the parent scan.
+        pages = DiscoveryPages(db, "s")
+        parked_seen = False
+        for _ in range(20):
+            pages.positions["parents"] = 0
+            if ("0", question) in _seeds(db, "s", pages):
+                parked_seen = True
+                break
+        assert parked_seen
+    for turn in range(11):
+        with closing(sqlite3.connect(path)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute(
+                "INSERT INTO thought_agenda_items VALUES('s',?,'goal',?,'open',?)",
+                (100 + turn, 100 + turn, 100 + turn),
+            )
+            item = follow_up(db, "s", now, advance=True)
+            assert not db.execute(
+                "SELECT * FROM research_discovery_cursor WHERE subject_id='other'"
+            ).fetchall()
+            if item:
+                assert item["topic"] == question and item["origin_thought"] == "0"
+                assert turn >= 8
+                break
+    else:
+        pytest.fail("the original parent never saw the 65th and 66th readings")
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("UPDATE thought_agenda_items SET status='resolved' WHERE agenda_id=0")
+        db.execute("UPDATE research_discovery_cursor SET parents=2,parked=2")
+        assert follow_up(db, "s", now) is None

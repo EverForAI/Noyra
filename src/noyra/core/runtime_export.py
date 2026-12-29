@@ -863,6 +863,10 @@ _OWNERSHIP_GRAPHS[138] = {
     **_OWNERSHIP_GRAPHS[137],
     "research_report_followups": _subject_rule(),
 }
+_OWNERSHIP_GRAPHS[139] = {
+    **_OWNERSHIP_GRAPHS[138],
+    "research_discovery_cursor": _subject_rule(),
+}
 
 
 @dataclass(frozen=True)

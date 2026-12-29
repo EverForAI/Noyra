@@ -342,6 +342,17 @@ CREATE TRIGGER IF NOT EXISTS prevent_research_report_reassessment_delete
 BEFORE DELETE ON research_report_reassessments BEGIN
  SELECT RAISE(ABORT,'research report reassessments are append-only'); END;
 """,
+    139: r"""
+CREATE TABLE IF NOT EXISTS research_discovery_cursor (
+    subject_id TEXT PRIMARY KEY REFERENCES subject_identity(subject_id),
+    parents INTEGER NOT NULL CHECK(parents>=0),
+    parked INTEGER NOT NULL CHECK(parked>=0),
+    reviews INTEGER NOT NULL CHECK(reviews>=0),
+    readings INTEGER NOT NULL CHECK(readings>=0),
+    archived INTEGER NOT NULL CHECK(archived>=0),
+    turn INTEGER NOT NULL CHECK(turn>=0)
+);
+""",
     138: r"""
 CREATE TABLE IF NOT EXISTS research_report_followups (
     followup_id TEXT PRIMARY KEY,

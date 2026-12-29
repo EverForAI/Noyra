@@ -143,8 +143,19 @@ origins. It also checks a separately bounded set of current accepted-topic revie
 of unrelated recent episodes cannot bury those roots. An episode that already created a goal
 or came from a follow-up cannot seed another follow-up. The question must share at
 least two terms with **both** of two analyzed observations from different hosts and with
-different content hashes. The window contains up to 64 eligible observations. Matching uses
-short title and local text prefixes; archived bodies are not opened for scoring. Host diversity
+different content hashes. Retrieval folds width and case, discards common question frames,
+keeps short technical terms and dotted versions, and uses adjacent pairs for Han and kana.
+These features cannot merge questions or change their persistent fingerprints. Unread leads
+are ranked by title overlap, then overall overlap and specificity, with stable ties.
+
+Alongside the recent window (64 readings), a subject-local descending scan revisits up to
+8 parents, 4 parked topics, 2 review candidates and 16 older hot readings per refresh.
+Cursor updates share the agenda transaction; previews never advance it. This gives old
+items another opportunity, not a guarantee that every pair will be compared. At most four
+cold observations are sampled per scoring pass; a separate bounded reader checks local
+archived evidence during review. Archive reads verify the subject, segment and observation
+and never attempt cloud restoration in these matching paths. Only short prefixes live in
+the per-pass cache. Unavailable or invalid bodies do not qualify as clean evidence. Host diversity
 is not publisher independence, and lexical overlap is not an assessment of truth.
 
 The highest overlap pair gives one private agenda item per refresh, with at most three open
@@ -170,7 +181,7 @@ not alter progress or confidence. Suggested but unselected goals do not inherit 
 An inquiry can use its existing thought call to compare two or three rival explanations.
 Each pinned event must have an active single-observation claim (at most 320 characters).
 The latest eligible revision per event is offered as an untrusted interpretation. If either is
-missing, archived or cannot fit with both anchors, ordinary reflection remains available.
+missing, unavailable locally or cannot fit with both anchors, ordinary reflection remains available.
 The model may abstain. A comparison must cite both events, identify their exact claim revisions,
 state a potential falsifier, and classify each claim as support, counter, unrelated or uncertain.
 Changing a statement under an existing slot or using a superseded revision rejects the comparison.
@@ -264,7 +275,7 @@ days. Do not retire an unsettled model round. Once deferred, wait at least 48 ho
 require two newer, analyzed, eligible readings with distinct hosts and unused content hashes.
 A timer alone never causes a new call. A new evidence epoch clears old eligibility before
 review; each agenda has at most three epochs. Discovery checks a bounded window of recent
-thoughts, previously linked still-current origins, and the latest 64 eligible observations.
+thoughts, previously linked still-current origins, recent observations and rotating older material.
 Superseded or closed parent agendas cannot re-seed an inquiry. A withdrawn source cannot
 qualify through a stale cached review.
 

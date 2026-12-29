@@ -474,7 +474,13 @@ class ResearchReportStore:
         ).fetchone()
 
     def _live(self, db: Any, topic: Any, settings: CognitionSettings) -> dict[str, Any]:
-        dossier = topic_evidence.dossier(db, self.subject_id, topic, settings)
+        dossier = topic_evidence.dossier(
+            db,
+            self.subject_id,
+            topic,
+            settings,
+            research_topics.LocalReadings(self.database, self.subject_id),
+        )
         return build_report(self.database, db, self.subject_id, topic, dossier)
 
     def snapshot(

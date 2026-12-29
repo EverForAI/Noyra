@@ -7,8 +7,10 @@ import unicodedata
 from datetime import datetime, timedelta
 from typing import Any
 
-from noyra.core.errors import IntegrityError
+from noyra.core.database import Database
+from noyra.core.errors import IntegrityError, PayloadLimitError
 from noyra.core.types import canonical_json, content_hash
+from noyra.world.store import ObservationStore
 
 from . import topic_policy
 from .discovery import host_key, topic_terms
@@ -71,6 +73,36 @@ _ELIGIBLE = """ FROM observations o
     AND e.source='safe_web_reader' """
 
 
+class LocalReadings:
+    """Short-lived, subject-bound archive prefixes for one read snapshot only."""
+
+    def __init__(self, database: Database, subject: str, limit: int = 8):
+        self.store = ObservationStore(database)
+        self.subject = subject
+        self.limit = limit
+        self.cache: dict[str, str | None] = {}
+
+    def prefix(self, db: Any, event: str) -> str | None:
+        if event in self.cache:
+            return self.cache[event]
+        if len(self.cache) >= self.limit:
+            return None
+        self.cache[event] = None
+        row = db.execute(
+            "SELECT o.*" + _ELIGIBLE + " AND o.event_id=? AND o.content_archive_key IS NOT NULL",
+            (self.subject, event),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            loaded = self.store._materialize_row(row, connection=db, local_only=True)
+            self.cache[event] = self.store._from_row(loaded).content[:4096]
+        except (IntegrityError, PayloadLimitError, OSError, ValueError):
+            # An unavailable or unverifiable prefix is never an empty, DOI-free source.
+            return None
+        return self.cache[event]
+
+
 def anchors(db: Any, subject: str, agenda_id: str) -> list[Any]:
     receipts = _receipts(db, agenda_id)
     ids = receipts[0]["events"]
@@ -86,20 +118,82 @@ def anchors(db: Any, subject: str, agenda_id: str) -> list[Any]:
     )
 
 
-def _review_questions(db: Any, subject: str) -> dict[str, tuple[str, str, datetime, set[str]]]:
+class DiscoveryPages:
+    """Subject-local scan hints only; every page rechecks business eligibility."""
+
+    def __init__(self, db: Any, subject: str):
+        self.db = db
+        self.enabled = topic_policy.available(db, 139)
+        row = (
+            db.execute(
+                "SELECT * FROM research_discovery_cursor WHERE subject_id=?", (subject,)
+            ).fetchone()
+            if self.enabled
+            else None
+        )
+        self.positions = (
+            dict(row)
+            if row
+            else dict.fromkeys(("parents", "parked", "reviews", "readings", "archived", "turn"), 0)
+        )
+        self.positions["subject_id"] = subject
+        self.before = self.positions.copy()
+
+    def scan(
+        self,
+        name: str,
+        query: str,
+        params: tuple[Any, ...],
+        key: str,
+        size: int,
+        *,
+        overlap: int = 0,
+    ) -> list[Any]:
+        # Descending seek prevents new arrivals from shifting an old page away.
+        # Include one lookahead to reset without an empty round at end of scan.
+        position = self.positions[name]
+        after = f" AND {key} < ?" if position else ""
+        args = (*params, position) if position else params
+        rows = self.db.execute(
+            query + after + f" ORDER BY {key} DESC LIMIT ?", (*args, size + 1)
+        ).fetchall()
+        self.positions[name] = rows[size - overlap - 1][0] if len(rows) > size else 0
+        return list(rows[:size])
+
+    def save(self) -> None:
+        if not self.enabled:
+            return
+        if any(self.positions[k] or self.before[k] for k in ("parents", "parked", "reviews")):
+            self.positions["turn"] = (self.positions["turn"] + 1) % 4
+        if self.before == self.positions:
+            return
+        self.db.execute(
+            """INSERT INTO research_discovery_cursor
+            (subject_id, parents, parked, reviews, readings, archived, turn)
+            VALUES(:subject_id,:parents,:parked,:reviews,:readings,:archived,:turn)
+            ON CONFLICT(subject_id) DO UPDATE SET parents=:parents, parked=:parked,
+            reviews=:reviews, readings=:readings, archived=:archived, turn=:turn""",
+            self.positions,
+        )
+
+
+def _review_questions(
+    db: Any, subject: str, pages: DiscoveryPages, cold: LocalReadings | None
+) -> dict[str, tuple[str, str, datetime, set[str]]]:
     """At most one first-generation offshoot from each reviewed parent."""
     from .topic_evidence import current_review, latest_agenda
 
-    rows = db.execute(
-        """SELECT topic_id FROM research_topics t WHERE subject_id=? AND status='candidate'
+    query = """SELECT t.rowid,topic_id FROM research_topics t WHERE subject_id=?
+        AND status='candidate'
         AND NOT EXISTS (SELECT 1 FROM research_topic_edges b WHERE b.subject_id=t.subject_id
         AND b.kind='related' AND b.reason='review follow-up' AND
-        (b.source_id=t.topic_id OR b.target_id=t.topic_id))
-        ORDER BY updated_at DESC,topic_id LIMIT 8""",
-        (subject,),
-    )
+        (b.source_id=t.topic_id OR b.target_id=t.topic_id))"""
+    recent = db.execute(query + " ORDER BY updated_at DESC,topic_id LIMIT 8", (subject,)).fetchall()
+    revisit = pages.scan("reviews", query, (subject,), "t.rowid", 2)
+    ordered = revisit + recent if pages.positions["turn"] == 3 else recent + revisit
+    rows = dict.fromkeys(row[1] for row in ordered)
     result = {}
-    for (tid,) in rows:
+    for tid in rows:
         agenda = latest_agenda(db, subject, tid)
         if not agenda or agenda[1] != "open":
             continue
@@ -110,14 +204,123 @@ def _review_questions(db: Any, subject: str) -> dict[str, tuple[str, str, dateti
         ).fetchone()
         if not episode or not episode[1]:
             continue
-        review = current_review(db, subject, agenda[0])
+        review = current_review(db, subject, agenda[0], cold)
         if review and review["call"] == episode[2] and review["next_question"] == episode[1]:
             used = {d for r in _receipts(db, agenda[0]) for d in r["hashes"]}
             result[episode[0]] = (episode[1], tid, datetime.fromisoformat(episode[3]), used)
     return result
 
 
-def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
+def _seeds(db: Any, subject: str, pages: DiscoveryPages) -> list[tuple[str, str]]:
+    # Preserve the recent window, and revisit a bounded slice of the original
+    # parents and parked topics regardless of timestamp ties or unrelated bursts.
+    parents = """SELECT rowid,agenda_id FROM thought_agenda_items
+        WHERE subject_id=? AND status='open' AND source_id NOT GLOB ?"""
+    parked = """SELECT rowid,topic_id FROM research_topics WHERE subject_id=?
+        AND status IN ('deferred','candidate','evolving')"""
+    args = (subject, PREFIX + "*")
+    latest = """ AND t.disposition IN ('reflect','reframe') AND t.next_question IS NOT NULL
+        AND t.created_goal_id IS NULL AND t.thought_id=(SELECT x.thought_id FROM thought_episodes x
+        WHERE x.agenda_id=t.agenda_id AND x.subject_id=t.subject_id
+        ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)
+        ORDER BY t.created_at DESC,t.thought_id LIMIT ?"""
+
+    def expand(rows: list[Any], *, dormant: bool, limit: int) -> list[tuple[str, str]]:
+        if not rows:
+            return []
+        ids = [row[1] for row in rows]
+        marks = ",".join("?" for _ in ids)
+        params: tuple[str, ...]
+        if dormant:
+            query = f"""SELECT DISTINCT t.thought_id,t.next_question FROM research_topic_links l
+                JOIN thought_episodes t ON t.thought_id=l.target_id AND t.subject_id=l.subject_id
+                JOIN thought_agenda_items a ON a.agenda_id=t.agenda_id AND a.subject_id=t.subject_id
+                WHERE l.subject_id=? AND a.source_id NOT GLOB ? AND a.status='open'
+                AND l.link_type='thought' AND l.relation='question_origin'
+                AND l.topic_id IN ({marks})"""
+            params = args
+        else:
+            query = f"""SELECT t.thought_id,t.next_question FROM thought_episodes t
+                WHERE t.subject_id=? AND t.agenda_id IN ({marks})"""
+            params = (subject,)
+        return [(r[0], r[1]) for r in db.execute(query + latest, (*params, *ids, limit))]
+
+    recent = expand(
+        db.execute(parents + " ORDER BY updated_at DESC,agenda_id LIMIT 64", args).fetchall(),
+        dormant=False,
+        limit=32,
+    )
+    recent += expand(
+        db.execute(parked + " ORDER BY updated_at DESC,topic_id LIMIT 32", (subject,)).fetchall(),
+        dormant=True,
+        limit=8,
+    )
+    revisit = expand(pages.scan("parents", parents, args, "rowid", 8), dormant=False, limit=8)
+    revisit += expand(pages.scan("parked", parked, (subject,), "rowid", 4), dormant=True, limit=8)
+    ordered = revisit + recent if pages.positions["turn"] == 3 else recent + revisit
+    return list(dict.fromkeys(ordered))
+
+
+def _material(
+    db: Any, subject: str, instant: datetime, pages: DiscoveryPages, cold: LocalReadings | None
+) -> list[tuple[Any, set[str], datetime, str]]:
+    query = (
+        "SELECT o.rowid,o.event_id,o.content_hash,s.url,substr(o.title,1,200),"
+        "substr(o.content,1,600),o.fetched_at,o.content_archive_key" + _ELIGIBLE
+    )
+    recent = db.execute(query + " ORDER BY o.rowid DESC LIMIT 64", (subject,)).fetchall()
+    rows = list(recent)
+    if len(recent) == 64:
+        rows.extend(
+            pages.scan(
+                "readings",
+                query + " AND o.rowid<? AND o.content_archive_key IS NULL",
+                (subject, recent[-1][0]),
+                "o.rowid",
+                16,
+                overlap=1,
+            )
+        )
+    rows = [r for r in rows if r[7] is None]
+    if (
+        cold
+        and db.execute(
+            "SELECT 1 FROM observation_content_segments WHERE subject_id=? LIMIT 1", (subject,)
+        ).fetchone()
+    ):
+        rows.extend(
+            pages.scan(
+                "archived",
+                query + " AND o.content_archive_key IS NOT NULL",
+                (subject,),
+                "o.rowid",
+                4,
+                overlap=2,
+            )
+        )
+    material = []
+    for record in rows:
+        row = record[1:]
+        try:
+            fetched = datetime.fromisoformat(row[5])
+        except ValueError:
+            continue
+        if fetched.tzinfo is None or fetched > instant:
+            continue
+        body = row[4]
+        if row[6] is not None:
+            body = cold.prefix(db, row[0]) if cold else None
+            if body is None:
+                continue
+        material.append(
+            (row, topic_terms((row[3] or "") + " " + body[:600]), fetched, host_key(row[2]))
+        )
+    return material
+
+
+def follow_up(
+    db: Any, subject: str, now: str, *, database: Database | None = None, advance: bool = False
+) -> dict[str, Any] | None:
     """Select at most one question per refresh, with a three-item backlog cap."""
     if (
         db.execute(
@@ -130,63 +333,24 @@ def follow_up(db: Any, subject: str, now: str) -> dict[str, Any] | None:
         return None
     if not topic_policy.available(db):
         return None
-    # Sample open parents, not all episodes. A burst of unrelated work must
-    # not bury a still-live question before its first evidence arrives.
-    seeds = db.execute(
-        """WITH parents AS (SELECT agenda_id,subject_id FROM thought_agenda_items
-        WHERE subject_id=? AND status='open' AND source_id NOT GLOB ?
-        ORDER BY updated_at DESC,agenda_id LIMIT 64)
-        SELECT t.thought_id,t.next_question FROM parents a JOIN thought_episodes t
-        ON a.agenda_id=t.agenda_id AND a.subject_id=t.subject_id
-        WHERE t.disposition IN ('reflect','reframe') AND t.next_question IS NOT NULL
-        AND t.created_goal_id IS NULL AND t.thought_id=(SELECT x.thought_id FROM thought_episodes x
-        WHERE x.agenda_id=t.agenda_id AND x.subject_id=t.subject_id
-        ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)
-        ORDER BY t.created_at DESC,t.thought_id LIMIT 32""",
-        (subject, PREFIX + "*"),
-    ).fetchall()
-    # The original thought can fall outside the recent window while waiting
-    # for evidence. Revisit only still-current seeds; do not revive a parent
-    # that has been resolved, replaced or converted into a goal.
-    parked = db.execute(
-        """WITH parked AS (
-        SELECT topic_id FROM research_topics WHERE subject_id=?
-        AND status IN ('deferred','candidate','evolving')
-        ORDER BY updated_at DESC,topic_id LIMIT 32)
-        SELECT DISTINCT t.thought_id,t.next_question FROM parked p
-        JOIN research_topic_links l ON l.topic_id=p.topic_id AND l.subject_id=?
-        AND l.link_type='thought' AND l.relation='question_origin'
-        JOIN thought_episodes t ON t.thought_id=l.target_id AND t.subject_id=l.subject_id
-        JOIN thought_agenda_items a ON a.agenda_id=t.agenda_id AND a.subject_id=t.subject_id
-        WHERE t.disposition IN ('reflect','reframe') AND t.next_question IS NOT NULL
-        AND a.status='open' AND a.source_id NOT GLOB ? AND t.created_goal_id IS NULL
-        AND t.thought_id=(SELECT x.thought_id FROM thought_episodes x WHERE x.agenda_id=t.agenda_id
-            ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1)
-        ORDER BY t.created_at DESC,t.thought_id LIMIT 8""",
-        (subject, subject, PREFIX + "*"),
-    ).fetchall()
-    seeds = list(dict.fromkeys((r[0], r[1]) for r in [*seeds, *parked]))
-    children_by_origin = _review_questions(db, subject)
+    pages = DiscoveryPages(db, subject)
+    seeds = _seeds(db, subject, pages)
+    children_by_origin = _review_questions(
+        db, subject, pages, LocalReadings(database, subject) if database else None
+    )
     seeds.extend((key, value[0]) for key, value in children_by_origin.items())
-    if not seeds:
-        return None
-    rows = db.execute(
-        "SELECT o.event_id,o.content_hash,s.url,substr(o.title,1,200),"
-        "CASE WHEN o.content_archive_key IS NULL THEN substr(o.content,1,600) ELSE '' END,"
-        "o.fetched_at" + _ELIGIBLE + " ORDER BY o.rowid DESC LIMIT 64",
-        (subject,),
-    ).fetchall()
-    material = []
     instant = datetime.fromisoformat(now)
-    for row in rows:
-        try:
-            fetched = datetime.fromisoformat(row[5])
-        except ValueError:
-            continue
-        if fetched.tzinfo is not None and fetched <= instant:
-            material.append(
-                (row, topic_terms((row[3] or "") + " " + row[4]), fetched, host_key(row[2]))
-            )
+    material = (
+        _material(
+            db, subject, instant, pages, LocalReadings(database, subject, 4) if database else None
+        )
+        if seeds
+        else []
+    )
+    if advance and db.in_transaction and not db.execute("PRAGMA query_only").fetchone()[0]:
+        pages.save()
+    if not material:
+        return None
     best = None
     highest = -1.0
     from .topic_evidence import latest_agenda

@@ -17,6 +17,7 @@ from .discovery import topic_terms
 from .growth import settled_cost
 from .research import topic_interest
 from .research_report import ResearchReportStore
+from .research_topics import LocalReadings
 from .topic_system import _state_hash
 from .work_usage import CognitiveWorkUsageProjection
 
@@ -104,16 +105,21 @@ def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[
 
 
 def _connections(
-    db: sqlite3.Connection, subject: str, agenda: str, question: str, current: dict[str, Any] | None
+    db: sqlite3.Connection,
+    subject: str,
+    agenda: str,
+    question: str,
+    current: dict[str, Any] | None,
+    cold: LocalReadings | None = None,
 ) -> list[dict[str, Any]]:
     if not current:
         return []
-    evidence = inquiry.materials(db, subject, agenda)
+    evidence = inquiry.materials(db, subject, agenda, cold)
     origins = {k for item in evidence.values() for k in item["origins"]}
     terms = topic_terms(question)
     concepts = {term for item in evidence.values() for term in topic_terms(item["proposition"])}
     result = []
-    for related in inquiry.related_materials(db, subject, agenda):
+    for related in inquiry.related_materials(db, subject, agenda, cold):
         claims = related["claims"]
         if not all(c["revision_id"] in current.get("related_revisions", []) for c in claims):
             continue
@@ -205,7 +211,9 @@ def _evidence(db: sqlite3.Connection, subject: str, review: dict[str, Any]) -> l
     return result
 
 
-def _detail(db: sqlite3.Connection, subject: str, topic: sqlite3.Row) -> dict[str, Any]:
+def _detail(
+    db: sqlite3.Connection, subject: str, topic: sqlite3.Row, cold: LocalReadings
+) -> dict[str, Any]:
     tid = topic["topic_id"]
     timeline: list[dict[str, Any]] = []
     expected = topic["current_revision"]
@@ -231,8 +239,8 @@ def _detail(db: sqlite3.Connection, subject: str, topic: sqlite3.Row) -> dict[st
     reviews = []
     connections = []
     if agenda:
-        current = topic_evidence.current_review(db, subject, agenda[0])
-        connections = _connections(db, subject, agenda[0], topic["question"], current)
+        current = topic_evidence.current_review(db, subject, agenda[0], cold)
+        connections = _connections(db, subject, agenda[0], topic["question"], current, cold)
         previous: dict[str, str] = {}
         for review in inquiry.history(db, subject, agenda[0]):
             findings = []
@@ -313,7 +321,11 @@ def research_history(database: Database, subject: str, ref: str | None = None) -
             items.append(dict(ref=key, question=row["question"][:160], state=row["status"]))
         if ref is not None and len(selected) != 1:
             raise NotFoundError("topic not in current selection")
-        detail = _detail(db, subject, selected[0]) if selected else None
+        detail = (
+            _detail(db, subject, selected[0], LocalReadings(database, subject))
+            if selected
+            else None
+        )
         if time.monotonic() >= deadline:
             raise TimeoutError
         return dict(

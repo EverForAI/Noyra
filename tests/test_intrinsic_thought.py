@@ -1096,6 +1096,106 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(compared["related_origin_signal"])
         self.assertFalse(compared["repeated_origin_signal"])
 
+    async def test_local_archive_preserves_matching_and_doi_without_cloud(self: Self) -> None:
+        import base64
+        import os
+
+        from noyra.cognition import inquiry, research_topics
+        from noyra.world.observation_archive import ObservationContentArchive
+
+        ids = self.establish_goal_and_affect()
+        question = "How do tidal gauges drift?"
+        one = self.inquiry_claim("north", "First reading", " doi:10.1234/shared")
+        two = self.inquiry_claim("south", "Second reading", " doi:10.1234/shared")
+        review = self.compare_claims(ids, [one, two], ("support", "counter"))
+        review.update(disposition="reflect", next_question="Why does ocean salinity change?")
+        gateway, provider = self.gateway([self.proposal(ids, next_question=question), review])
+        database = self.kernel.database
+        thought = IntrinsicThought(
+            database, self.subject_id, gateway, self.settings(), clock=lambda: self.clock_value
+        )
+        self.assertEqual(await thought.run_due(), "intrinsic_thought_reflect")
+        with database.connection() as db:
+            before = research_topics.follow_up(
+                db, self.subject_id, self.clock_value, database=database
+            )
+        assert before is not None
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "NOYRA_ARCHIVE_KEYRING_PATH": "",
+                    "NOYRA_ARCHIVE_ENCRYPTION_KEY": base64.urlsafe_b64encode(
+                        bytes(range(32))
+                    ).decode(),
+                    "NOYRA_ARCHIVE_ENCRYPTION_KEY_ID": "discovery-test",
+                },
+            ),
+            patch(
+                "noyra.world.observation_archive.ArchiveReplicaResolver.restore_local",
+                side_effect=AssertionError("unexpected cloud restore"),
+            ),
+        ):
+            archive = ObservationContentArchive(
+                database, database.path.parent / "subject/cold", subject_id=self.subject_id
+            )
+            with patch("noyra.world.observation_archive.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime.fromisoformat(self.clock_value) + timedelta(
+                    days=100
+                )
+                self.assertEqual(archive.archive_cold(self.subject_id), 2)
+            with database.connection() as db:
+                self.assertEqual(
+                    before,
+                    research_topics.follow_up(
+                        db, self.subject_id, self.clock_value, database=database
+                    ),
+                )
+                with patch(
+                    "noyra.world.observation_archive.LocalArchiveProvider.get",
+                    side_effect=FileNotFoundError,
+                ):
+                    self.assertIsNone(
+                        research_topics.follow_up(
+                            db, self.subject_id, self.clock_value, database=database
+                        )
+                    )
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM research_discovery_cursor").fetchone()[0], 0
+                )
+            thought._refresh_agenda()
+            (agenda,) = [a for a in thought.agenda() if a.topic == question]
+            with database.connection() as db:
+                cold = research_topics.LocalReadings(database, self.subject_id)
+                evidence = inquiry.materials(db, self.subject_id, agenda.agenda_id, cold)
+                self.assertEqual(set(evidence), {one["event_id"], two["event_id"]})
+                comparison = inquiry.comparison(db, self.subject_id, agenda.agenda_id, cold)
+                assert comparison is not None
+                self.assertTrue(comparison["shared_origin_signal"])
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM observations WHERE content!=''").fetchone()[0],
+                    0,
+                )
+                self.assertEqual(db.execute("SELECT count(*) FROM model_calls").fetchone()[0], 1)
+
+            self.clock_value = (
+                datetime.fromisoformat(self.clock_value) + timedelta(days=1)
+            ).isoformat()
+            self.assertEqual(
+                await thought.run_due(agenda_id=agenda.agenda_id), "intrinsic_thought_reflect"
+            )
+            self.assertEqual(len(provider.requests), 2)
+            with database.connection() as db:
+                self.assertFalse(db.execute("SELECT 1 FROM research_report_deliveries").fetchone())
+                self.assertEqual(
+                    db.execute("SELECT max(current_revision) FROM world_claims").fetchone()[0], 1
+                )
+                self.assertTrue(
+                    inquiry.history(db, self.subject_id, agenda.agenda_id)[-1][
+                        "shared_origin_signal"
+                    ]
+                )
+
     async def test_inquiry_excludes_explicitly_stale_claim_evidence(self: Self) -> None:
         from noyra.cognition import inquiry
         from noyra.cognition.research_topics import anchors

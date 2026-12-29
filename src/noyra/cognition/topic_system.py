@@ -397,7 +397,13 @@ class ResearchTopicStore:
                 return False
             agenda = topic_evidence.latest_agenda(connection, self.subject_id, topic_id)
             return bool(
-                agenda and topic_evidence.current_review(connection, self.subject_id, agenda[0])
+                agenda
+                and topic_evidence.current_review(
+                    connection,
+                    self.subject_id,
+                    agenda[0],
+                    research_topics.LocalReadings(self.database, self.subject_id),
+                )
             )
 
     def dossier(self, topic_id: str, settings: CognitionSettings) -> dict[str, Any]:
@@ -406,7 +412,13 @@ class ResearchTopicStore:
             from .research_report import build_report
 
             topic = self._get(db, topic_id)
-            dossier = topic_evidence.dossier(db, self.subject_id, topic, settings)
+            dossier = topic_evidence.dossier(
+                db,
+                self.subject_id,
+                topic,
+                settings,
+                research_topics.LocalReadings(self.database, self.subject_id),
+            )
             dossier["research_report"] = build_report(
                 self.database, db, self.subject_id, topic, dossier
             )

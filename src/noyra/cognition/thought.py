@@ -932,6 +932,8 @@ class IntrinsicThought:
         return "open", None
 
     def _agenda_candidates(self, *, connection: Any | None = None) -> list[dict[str, Any]]:
+        # Only _refresh_agenda supplies a transaction. Standalone previews never write.
+        advance = connection is not None and connection.in_transaction
         read_context = (
             nullcontext(connection) if connection is not None else self.database.connection()
         )
@@ -977,7 +979,9 @@ class IntrinsicThought:
             }
             coverage = exposure(connection, self.subject_id)
             gaps = evidence_gaps(connection, self.subject_id)
-            inquiry = research_topics.follow_up(connection, self.subject_id, self.clock())
+            inquiry = research_topics.follow_up(
+                connection, self.subject_id, self.clock(), database=self.database, advance=advance
+            )
             if inquiry is not None:
                 gaps.append(inquiry)
             # This is a private question, not a goal, permission or outbound query.
@@ -1163,7 +1167,12 @@ class IntrinsicThought:
             if agenda.source_id.startswith(research_topics.PREFIX):
                 anchors = research_topics.anchors(connection, self.subject_id, agenda.agenda_id)
                 pinned = {row["event_id"] for row in anchors}
-                comparison = inquiry.comparison(connection, self.subject_id, agenda.agenda_id)
+                comparison = inquiry.comparison(
+                    connection,
+                    self.subject_id,
+                    agenda.agenda_id,
+                    research_topics.LocalReadings(self.database, self.subject_id),
+                )
                 event_rows = [
                     *anchors,
                     *(row for row in event_rows if row["event_id"] not in pinned),
@@ -1463,6 +1472,7 @@ class IntrinsicThought:
                         call_id,
                         proposal,
                         comparison,
+                        research_topics.LocalReadings(self.database, self.subject_id),
                     )
                     if topic_id is not None:
                         qualified = topics._review(
