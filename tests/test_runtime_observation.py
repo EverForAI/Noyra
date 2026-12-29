@@ -999,7 +999,21 @@ def test_admin_runtime_summary_matches_isolated_persisted_lifecycle_read_only(
         denied.value.close()
         with urlopen(Request(history_url, headers=headers), timeout=5) as response:
             assert json.load(response)["items"] == []
-        for suffix in ("?ref=bad", "?ref=0000000000000000", "?ref=a&ref=b", "?subject=x"):
+        for suffix in (
+            "?ref=bad",
+            "?ref=0000000000000000",
+            "?ref=a&ref=b",
+            "?subject=x",
+            "?cursor=",
+            "?cursor=zz",
+            "?cursor=ff.0000000000000000",
+            "?revision=2",
+            "?ref=0000000000000000&revision=-1",
+            "?report=0000000000000000",
+            "?cursor=ab&cursor=ab",
+            "?ref=0000000000000000&revision=2&revision=3",
+            "?ref=0000000000000000&report=bad",
+        ):
             with pytest.raises(HTTPError) as bad:
                 urlopen(Request(history_url + suffix, headers=headers), timeout=5)
             assert bad.value.code == 400
@@ -1439,3 +1453,49 @@ def test_schema_119_adds_wait_sample_index_without_rewriting_wait_evidence(
             ).fetchone()
             is not None
         )
+
+
+def test_operator_history_pages_resolve_an_older_reference_outside_the_catalog(
+    tmp_path: Path,
+) -> None:
+    from noyra.cognition.topic_system import ensure_topic_connection
+
+    subject = "history-pagination"
+    kernel = SubjectKernel(tmp_path / "history.sqlite3", subject, content_hash(subject))
+    settings = ServiceSettings(
+        data_dir=tmp_path,
+        subject_id=subject,
+        genesis_hash=content_hash(subject),
+        host="127.0.0.1",
+        port=0,
+        operator_token=SecretStr("history-test-operator-long-enough"),
+    )
+    kernel.boot()
+    kernel.orient()
+    kernel.activate()
+    server = NoyraHTTPServer(kernel, settings)
+    url = f"http://127.0.0.1:{server.address[1]}/api/v1/admin/research-history"
+    headers = {"Authorization": "Bearer history-test-operator-long-enough"}
+
+    def get(suffix: str) -> dict[str, Any]:
+        with urlopen(Request(url + suffix, headers=headers), timeout=5) as response:
+            result = json.load(response)
+            assert response.status == 200 and isinstance(result, dict)
+            return result
+
+    try:
+        with kernel.database.transaction() as db:
+            for i in range(25):
+                ensure_topic_connection(db, subject, f"Question {i}", now="2026-11-05T00:00:00Z")
+        server.start()
+        first = get("")
+        assert len(first["items"]) == 24 and first["next_cursor"]
+        second = get("?cursor=" + first["next_cursor"])
+        assert len(second["items"]) == 1 and second["next_cursor"] is None
+        last = second["items"][0]
+        assert last not in first["items"]
+        assert get("?ref=" + last["ref"])["detail"]["question"] == last["question"]
+        assert get("?ref=" + last["ref"] + "&cursor=" + first["next_cursor"])["items"] == [last]
+    finally:
+        server.close()
+        kernel.close()

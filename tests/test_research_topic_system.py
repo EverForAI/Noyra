@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import tempfile
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -327,9 +329,13 @@ def test_growth_cost_is_scoped_counts_retries_and_degrades_independently() -> No
         assert usage["known_microusd"] == dict(search=0, reading=15, review=3)
         assert usage["total_microusd"] == 18 and usage["estimated"] == 1
         assert usage["calls"] == 3 and usage["attempts"] == 4
-        db.executemany(
-            "INSERT INTO model_attempts VALUES ('a','s','failed','provider',NULL,0)", [()] * 2049
-        )
+        # The call exactly at end must not consume one of the 2048 slots.
+        extra = "INSERT INTO model_attempts VALUES ('a','s','failed','provider',NULL,0)"
+        db.executemany(extra, [()] * 2044)
+        at_cap = growth_snapshot(db, "s", end, float("inf"))["efficiency"]
+        assert at_cap["calls"] == [1, 2] and at_cap["outputs"] == [0, 1]
+        assert at_cap["missing"] == [1, 2044]
+        db.execute(extra)
         assert growth_snapshot(db, "s", end, float("inf"))["efficiency"] == {"status": "limited"}
     finally:
         db.close()
@@ -666,6 +672,11 @@ def test_database_report_restoration_is_new_but_context_edits_are_not() -> None:
                 "text",
             ):
                 assert not reports._matches(original, _changed(original, **{field: "changed"}))
+            covered = _changed(original, search_coverage={"older": False, "omitted": 0})
+            assert reports._matches(original, covered) and reports._matches(covered, original)
+            assert reports._save(db, covered, stamp)["report_id"] == first["report_id"]
+            with pytest.raises(IntegrityError, match="hash mismatch"):
+                reports._body({**covered, "search_coverage": {"older": True, "omitted": 1}})
             changed = reports._save(db, _changed(original, invalidated_events=["different"]), stamp)
             restored = reports._save(db, original, stamp)
             assert restored["report_id"] != first["report_id"]
@@ -780,3 +791,374 @@ def test_report_hold_is_topic_local_and_pending_work_recovers() -> None:
     finally:
         kernel.close()
         temp.cleanup()
+
+
+def test_history_keyset_survives_ties_moved_anchor_and_independent_detail_pages() -> None:
+    from noyra.cognition.research_history import _ref
+    from noyra.cognition.topic_system import ensure_topic_connection
+
+    temp, kernel = case()
+    try:
+        database = kernel.database
+        subject = "topic-test"
+        now = "2026-10-01T00:00:00+00:00"
+        with database.transaction() as db:
+            ids = sorted(
+                ensure_topic_connection(db, subject, f"Question {n}?", now=now).topic_id
+                for n in range(50)
+            )
+        first = research_history(database, subject)
+        assert len(first["items"]) == 24 and first["truncated"]
+        assert not any(tid in str(first) for tid in ids)
+        topics = ResearchTopicStore(database, subject, clock=lambda: "2026-11-01T00:00:00+00:00")
+        topics.withdraw(ids[23], "updated after reading")
+        second = research_history(database, subject, cursor=first["next_cursor"])
+        third = research_history(database, subject, cursor=second["next_cursor"])
+        assert third["next_cursor"] is None and len(third["items"]) == 2
+        assert [i["ref"] for page in (first, second, third) for i in page["items"]] == [
+            _ref(subject, k) for k in ids
+        ]
+        assert (
+            research_history(database, subject, _ref(subject, ids[23]))["detail"]["timeline"][0][
+                "state"
+            ]
+            == "withdrawn"
+        )
+        with pytest.raises(NotFoundError):
+            research_history(database, "other", cursor=first["next_cursor"])
+        with (
+            patch("noyra.cognition.research_history._ref", return_value="a" * 16),
+            pytest.raises(NotFoundError),
+        ):
+            research_history(database, subject, "a" * 16)
+        tid = ids[-1]
+        ref = _ref(subject, tid)
+        assert (
+            research_history(database, subject, ref)["detail"]["question"]
+            == third["items"][-1]["question"]
+        )
+        reports = ResearchReportStore(database, subject)
+        with database.transaction() as db:
+            for i in range(34):
+                topics._save(db, dict(topics._get(db, tid)), f"revision {i}")
+                if i >= 24:
+                    reports._save(
+                        db, reports._live(db, topics._get(db, tid), CognitionSettings()), now
+                    )
+        detail = research_history(database, subject, ref)["detail"]
+        assert len(detail["timeline"]) == 32 and len(detail["reports"]) == 8
+        older = research_history(
+            database,
+            subject,
+            ref,
+            before_revision=detail["next_revision"],
+            before_report=detail["next_report"],
+        )["detail"]
+        assert [v["revision"] for v in older["timeline"]] == [3, 2, 1]
+        assert [v["revision"] for v in older["reports"]] == [27, 26]
+        assert older["next_revision"] is older["next_report"] is None
+        with pytest.raises(NotFoundError):
+            research_history(
+                database, subject, _ref(subject, ids[0]), before_report=detail["next_report"]
+            )
+        with pytest.raises(NotFoundError):
+            research_history(database, subject, ref, before_revision=36)
+    finally:
+        kernel.close()
+        temp.cleanup()
+
+
+def test_old_topic_inventory_never_consumes_creation_window_or_invents_zero() -> None:
+    from noyra.cognition.topic_system import ensure_topic_connection
+
+    temp, kernel = case()
+    try:
+        now = datetime(2026, 12, 1, tzinfo=UTC)
+        with kernel.database.transaction() as db:
+            for i in range(512):
+                ensure_topic_connection(db, "topic-test", f"Old {i}", now="2025-11-01T00:00:00Z")
+            before = growth_snapshot(db, "topic-test", now, float("inf"))
+            assert before["portfolio"]["gathering"] == 512
+            ensure_topic_connection(db, "topic-test", "Old 513", now="2025-11-01T00:00:00Z")
+            old = growth_snapshot(db, "topic-test", now, float("inf"))
+            assert old["topics"]["new"] == [0, 0] and old["inventory"]["retained"] == 513
+            assert old["portfolio"] == {"status": "limited"}
+            ensure_topic_connection(db, "topic-test", "Fresh", now="2026-11-01T00:00:00Z")
+            data = growth_snapshot(db, "topic-test", now, float("inf"))
+            assert data["topics"]["new"] == [0, 1] and len(data["topics"]["recent"]) == 5
+            assert data["inventory"]["recorded_states"]["gathering"] == 514
+            assert "Old" not in str(data) and "Fresh" not in str(data)
+    finally:
+        kernel.close()
+        temp.cleanup()
+
+
+def test_monthly_strata_keep_rare_calls_and_distinguish_unknown_and_retries() -> None:
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE model_calls(call_id,subject_id,purpose,status,error_code,created_at);
+            CREATE TABLE model_attempts(call_id,subject_id,attempt_number,reserved_input_tokens,
+                status,input_tokens,output_tokens,cost_microusd,usage_source,reserved_output_tokens,
+                reserved_cost_microusd);
+            CREATE TABLE events(subject_id,payload_json,payload_hash,event_type,source,
+                payload_archive_key);
+            INSERT INTO model_calls VALUES
+            ('sleep','s','sleep_reflection:private','unknown',NULL,'2026-11-01T00:00:00Z'),
+            ('early','s','sleep_reflection:a','succeeded',NULL,'2026-10-31T23:59:59Z'),
+            ('late','s','sleep_reflection:b','succeeded',NULL,'2026-12-01T00:00:00Z'),
+            ('bad','other','sleep_reflection:c','succeeded',NULL,'2026-11-01T00:00:00Z'),
+            ('pending','s','expression_plan:secret','prepared',NULL,'2026-11-01T00:00:00Z');
+            INSERT INTO model_attempts VALUES
+            ('sleep','s',1,4097,'unknown',0,0,0,'provider',0,0),
+            ('sleep','s',2,20,'unknown',0,0,0,'provider',0,0),
+            ('pending','s',1,4096,'authorized',0,0,0,'provider',0,0);
+        """)
+        db.executemany(
+            "INSERT INTO model_calls VALUES (?,'s','world_cognition:private','failed',"
+            "'structured_output_invalid','2026-11-02T00:00:00Z')",
+            [(i,) for i in range(100)],
+        )
+        db.execute("PRAGMA query_only=ON")
+        end = datetime(2026, 12, 1, tzinfo=UTC)
+        data = growth_snapshot(db, "s", end + timedelta(microseconds=800), float("inf"))
+        assert data["as_of"] == data["monthly"]["end"] == end.isoformat()
+        assert set(data["pipeline"]["families"]) == {"world"}
+        families = data["monthly"]["families"]
+        assert set(families["sleep"]) == {"large"}
+        sleep = families["sleep"]["large"]
+        assert (
+            sleep["calls"] == sleep["unknown"] == 1
+            and sleep["known"] == 0
+            and sleep["small_sample"]
+        )
+        assert families["expression"]["standard"]["pending"] == 1
+        world = families["world"]["unspecified"]
+        assert world["known"] == world["invalid_structure"] == 100 and not world["small_sample"]
+        assert "private" not in str(data) and "secret" not in str(data)
+
+
+def test_growth_expensive_sql_has_an_independent_deadline() -> None:
+    from noyra.cognition.growth import GrowthWindow
+
+    temp, kernel = case()
+    try:
+
+        def expensive(window: GrowthWindow) -> dict[str, Any]:
+            window.db.execute("""WITH RECURSIVE cnt(i) AS (VALUES(1) UNION ALL
+                SELECT i+1 FROM cnt WHERE i<100000000) SELECT sum(i) FROM cnt""").fetchone()
+            raise AssertionError("SQL was not interrupted")
+
+        expensive.__name__ = "topics"
+        with (
+            kernel.database.read_transaction() as db,
+            patch.object(GrowthWindow, "topics", expensive),
+        ):
+            db.execute("PRAGMA query_only=ON")
+            start = time.monotonic()
+            data = growth_snapshot(
+                db, "topic-test", datetime.now(UTC), start + 1, manage_progress=True
+            )
+            assert data["limits"]["topics"] == "timeout"
+            assert data["topics"] == {"status": "unavailable"}
+            assert data["efficiency"]["status"] == data["pipeline"]["status"] == "ok"
+            assert db.total_changes == 0 and db.in_transaction
+            # An expired growth slice must not interrupt a later consumer.
+            growth_snapshot(db, "topic-test", datetime.now(UTC), 0, manage_progress=True)
+            assert (
+                db.execute("""WITH RECURSIVE cnt(i) AS (VALUES(1) UNION ALL
+                SELECT i+1 FROM cnt WHERE i<1000) SELECT max(i) FROM cnt""").fetchone()[0]
+                == 1000
+            )
+    finally:
+        kernel.close()
+        temp.cleanup()
+
+
+@pytest.mark.parametrize(
+    "count,oversized", [(7, False), (8, False), (9, False), (8, True), (9, True)]
+)
+def test_plan_coverage_precedes_byte_limits_and_never_backfills(
+    count: int, oversized: bool
+) -> None:
+    from contextlib import closing
+
+    from noyra.cognition.research import AutonomousResearch
+    from noyra.cognition.topic_evidence import _plan_window
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE research_search_runs(subject_id,goal_id,project_id,phase_id,
+            rounds_json,plan_json,accepted_source_ids_json,query_hash,status,research_id);
+            CREATE TABLE metacognitive_outcomes(subject_id,strategy,source_type,
+                source_id,decision_id);""")
+        for i in range(count):
+            db.execute(
+                "INSERT INTO research_search_runs VALUES "
+                "('s','g',NULL,NULL,?,?, '[]',?,'accepted',?)",
+                (
+                    "x" * 262145 if oversized and i == count - 1 else "[]",
+                    json.dumps({"goal_id": "g", "query": "q"}),
+                    content_hash("q"),
+                    str(i),
+                ),
+            )
+        with patch.object(AutonomousResearch, "verified_readings", return_value=[]) as verify:
+            plans, coverage = _plan_window(db, "s", "g")
+        assert coverage == dict(older=count > 8, omitted=int(oversized))
+        assert len(plans) == verify.call_count == min(8, count) - int(oversized)
+        if count > 8:
+            assert "0" not in [p["run"] for p in plans]
+        report = dict(search_history=plans, goals=["g"], sources={}, history=[])
+        usage = _cost(db, "s", dict(report, search_coverage=coverage))
+        assert ("older_plans" in usage["issues"]) == (count > 8)
+        assert ("oversize" in usage["issues"]) == oversized
+        assert "unmapped" in usage["issues"] and usage["total_microusd"] is None
+        assert "legacy_window" in _cost(db, "s", report)["issues"]
+
+
+def test_complete_eight_plan_window_is_not_a_lifetime_bill() -> None:
+    from contextlib import closing
+
+    from noyra.cognition.work_usage import CognitiveWorkUsageProjection
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE metacognitive_outcomes(subject_id,strategy,source_type,
+                source_id,decision_id);
+            CREATE TABLE model_calls(call_id,subject_id,status,usage_estimated);
+            CREATE TABLE model_attempts(call_id,subject_id,status,usage_source,
+                pricing_snapshot_json,cost_microusd);
+            INSERT INTO model_calls VALUES ('shared','s','succeeded',0);
+            INSERT INTO model_attempts VALUES ('shared','s','succeeded','provider',
+                '{"status":"priced"}',9);
+        """)
+        db.executemany(
+            "INSERT INTO metacognitive_outcomes VALUES ('s','research','research_run',?,?)",
+            [(i, i) for i in range(8)],
+        )
+        report = dict(
+            search_history=[dict(run=i) for i in range(8)],
+            goals=["g"],
+            sources={},
+            history=[],
+            search_coverage=dict(older=False, omitted=0),
+        )
+
+        def linked(i: int) -> dict[str, Any]:
+            return dict(
+                research_id=i,
+                actual_goal_id="g",
+                cost_complete=True,
+                calls=[dict(call_id="shared")],
+            )
+
+        with patch.object(CognitiveWorkUsageProjection, "for_decision", side_effect=linked):
+            full = _cost(db, "s", report)
+            assert full["total_microusd"] == 9 and full["calls"] == 1 and not full["issues"]
+            assert full["lifetime_microusd"] is None and full["scope"] == "version_shared_inputs"
+            for state, issue in (("unknown", "unsettled"), ("succeeded", "unpriced")):
+                db.execute(
+                    "UPDATE model_attempts SET status=?, pricing_snapshot_json=NULL", (state,)
+                )
+                partial = _cost(db, "s", report)
+                assert partial["issues"] == [issue] and partial["total_microusd"] is None
+            with pytest.raises(IntegrityError, match="coverage"):
+                _cost(db, "s", dict(report, search_coverage=dict(older=False, omitted=1)))
+
+
+def test_report_verification_cap_keeps_raw_volume_separate_from_results() -> None:
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE research_report_versions(subject_id,topic_id,report_id,report_hash,
+                topic_revision,status,report_json,created_at);
+            CREATE TABLE research_report_deliveries(subject_id,topic_id,report_id,acceptance_json,
+                acceptance_hash,criteria_hash,created_at);
+            CREATE TABLE model_calls(subject_id,call_id,purpose,created_at);
+            CREATE TABLE model_attempts(subject_id,call_id);
+            INSERT INTO model_calls VALUES ('s','call','world_cognition:q','2026-11-05');
+            INSERT INTO model_attempts VALUES ('s','call'), ('s','call');
+        """)
+        end = datetime(2026, 12, 1, tzinfo=UTC)
+        stamp = "2026-11-05T01:02:03Z"
+        for i in range(66):
+            report = dict(
+                format="noyra-research-report/v1",
+                topic_id="t",
+                topic_revision=i,
+                status="reviewed",
+                history=[dict(call_id="shared", reviewed_at=stamp)],
+            )
+            report["report_hash"] = content_hash(report)
+            db.execute(
+                "INSERT INTO research_report_versions VALUES ('s','t',?,?,?,'reviewed',?,?)",
+                (
+                    i,
+                    report["report_hash"],
+                    i,
+                    json.dumps(report),
+                    end.isoformat() if i == 0 else stamp,
+                ),
+            )
+            if i < 64:
+                continue
+            data = growth_snapshot(db, "s", end, float("inf"))
+            assert data["volume"] == dict(
+                status="ok", world_calls=1, attempts=2, versions=i, report_rows=i
+            )
+            if i == 64:
+                assert data["results"] == dict(status="ok", comparisons=[0, 1], deliveries=[0, 0])
+            else:
+                assert data["results"] == {"status": "limited"}
+                assert data["limits"]["results"] == "row_or_payload_cap"
+
+
+def test_reading_cap_never_exposes_a_truncated_host_distribution() -> None:
+    from contextlib import closing
+
+    from noyra.world.store import ObservationStore
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            CREATE TABLE observations(subject_id,source_id,event_id,canonical_url,title,
+                content_hash,media_type,http_etag,http_last_modified,fetched_at,record_hash,status,
+                injection_signals_json);
+            CREATE TABLE events(subject_id,event_id,source,event_type);
+        """)
+        end = datetime(2026, 12, 1, tzinfo=UTC)
+        for i in range(2050):
+            row = dict(
+                source_id="source",
+                event_id=str(i),
+                canonical_url="https://example.org/test",
+                title="private title",
+                content_hash="same",
+                media_type="text/html",
+                http_etag=None,
+                http_last_modified=None,
+                fetched_at=end.isoformat() if i == 0 else "2026-11-10T00:00:00Z",
+            )
+            db.execute(
+                "INSERT INTO events VALUES ('s',?,'safe_web_reader','world_observation')", (str(i),)
+            )
+            db.execute(
+                "INSERT INTO observations VALUES ('s',?,?,?,?,?,?,?,?,?,?,'analyzed','[]')",
+                (*row.values(), ObservationStore._row_hash(row, ())),
+            )
+            if i < 2048:
+                continue
+            data = growth_snapshot(db, "s", end, float("inf"))
+            if i == 2048:
+                assert data["reading"]["reads"] == data["reading"]["largest"] == [0, 2048]
+                assert data["reading"]["distinct"] == [0, 1]
+                assert "private title" not in str(data)
+            else:
+                assert data["reading"] == {"status": "limited"}

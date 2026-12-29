@@ -899,6 +899,8 @@ function historyLabel(value) {
     active:"在研",paused:"暂停",deferred:"延后",evolving:"演化",completed:"结束",withdrawn:"撤回",
     untested:"未验证",weakened:"削弱",contested:"有争议",provisional:"暂时支持",support:"支持",
     counter:"反对",unrelated:"无关",uncertain:"未定",reviewed:"完成比较",awaiting_comparison:"等待比较",
+    legacy_window:"旧快照未记录检索覆盖",older_plans:"还有更早的检索计划",oversize:"超出读取上限",unmapped:"调用关联不全",
+    unsettled:"尚未结算",unpriced:"价格不可确认",external:"外部检索费用未入模型账本",
     requires_reassessment:"需要复核",search:"检索",reading:"阅读",review:"研究复核",
     "topic discovered":"发现疑问", "hypothesis comparison completed":"完成假设比较",
     "no fresh evidence after review":"复核后暂无新证据", "agenda retired: stale or withdrawn evidence":"证据过期或撤回",
@@ -935,32 +937,59 @@ function historyRows(d) {
     rows.push(["历史验收", formatTimestamp(report.accepted_at)]);
     const cost=report.cost;
     const money=n => Number.isSafeInteger(n) && n>=0 ? formatMicroUsd(n) : "不可确认";
-    if (!cost) { rows.push(["关联费用","不可确认"]); continue; }
+    const valid=n=>Number.isSafeInteger(n) && n>=0;
+    const amounts=["search","reading","review"].map(k=>cost?.known_microusd?.[k]);
+    if (!cost || ![cost.calls,cost.attempts,cost.estimated,...amounts].every(valid) || cost.estimated>cost.attempts ||
+        !Array.isArray(cost.missing) || (cost.issues!=null && !Array.isArray(cost.issues)) ||
+        (cost.missing.length ? cost.total_microusd!==null : cost.issues?.length || !valid(cost.total_microusd) ||
+          amounts.reduce((sum,n)=>sum+n,0)!==cost.total_microusd)) {
+      rows.push(["关联费用","不可确认"]); continue;
+    }
+    if (Array.isArray(cost.issues) && cost.issues.length) rows.push(["费用缺口",cost.issues.map(historyLabel).join("、")]);
     rows.push(["关联调用 / 尝试",`${cost.calls} / ${cost.attempts}`],
-      ["已知小计 · 检索 / 阅读 / 复核（USD）",["search","reading","review"].map(k=>money(cost.known_microusd[k])).join(" / ")],
+      ["已知小计 · 检索 / 阅读 / 复核（USD）",amounts.map(money).join(" / ")],
       [cost.estimated ? "关联模型费用（含估算）" : "关联模型费用（USD）",cost.missing.length ? `费用不全：${cost.missing.map(historyLabel).join("、")}` : money(cost.total_microusd)]);
   }
-  if (d.reports.length) rows.push(["统计边界","版本内去重；不同版本可能共用资料与调用，不可相加。不是完整账单。"]);
+  if (d.reports.length) rows.push(["统计边界","仅统计该版本的关联费用，版本内去重；不同版本可能共用调用，不可相加。课题全生命周期费用未核算。"]);
   return rows;
 }
 function clearResearchHistory() {
   beginAdminRead("history");
   for (const id of ["#history-detail","#history-index","#history-status"]) $(id).replaceChildren();
 }
-async function loadResearchHistory(ref="") {
+async function loadResearchHistory(ref="",cursor="",revision="",report="") {
   const current=beginAdminRead("history");
   $("#history-detail").replaceChildren();
   if (!ref) $("#history-index").replaceChildren();
   $("#history-status").textContent="正在核对研究记录…";
   try {
-    const data=await adminRead(current,"/api/admin/research-history"+(ref ? `?ref=${encodeURIComponent(ref)}` : ""));
+    const validRef=v=>typeof v==="string" && /^[a-f0-9]{16}$/.test(v);
+    const validCursor=v=>typeof v==="string" && /^(?:[a-f0-9]{2}){1,48}\.[a-f0-9]{16}$/.test(v);
+    const validRevision=v=>(typeof v==="string" || Number.isSafeInteger(v)) && /^[1-9][0-9]{0,9}$/.test(String(v)) && Number(v)>1;
+    if ((ref!=="" && !validRef(ref)) || (cursor!=="" && !validCursor(cursor)) ||
+        (revision!=="" && !validRevision(revision)) || (report!=="" && !validRef(report)) ||
+        (!ref && (revision || report))) throw new Error();
+    const params=Object.entries({ref,cursor,revision,report}).filter(([,v])=>v).map(([k,v])=>`${k}=${encodeURIComponent(v)}`).join("&");
+    const data=await adminRead(current,"/api/admin/research-history"+(params ? "?"+params : ""));
     if (!current()) return;
     if (data?.format!=="research-history/v1" || !Array.isArray(data.items) || data.items.length>24 ||
-        !data.items.every(item=>typeof item.ref==="string" && /^[a-f0-9]{16}$/.test(item.ref))) throw new Error();
-    const html=data.items.map(item=>`<button type="button" data-history="${item.ref}" aria-pressed="${item.ref===ref}">#${item.ref.slice(0,8)} · ${historyLabel(item.state)} · ${esc(item.question)}</button>`).join("");
+        !data.items.every(item=>validRef(item.ref)) || (data.next_cursor!=null && !validCursor(data.next_cursor))) throw new Error();
+    let html=data.items.map(item=>`<button type="button" data-history="${item.ref}" data-cursor="${cursor}" aria-pressed="${item.ref===ref}">#${item.ref.slice(0,8)} · ${historyLabel(item.state)} · ${esc(item.question)}</button>`).join("");
+    if (cursor) html+='<button type="button" data-history="">返回最新课题</button>';
+    if (data.next_cursor) html+=`<button type="button" data-history="" data-cursor="${data.next_cursor}">下一页课题 →</button>`;
+    let detail="";
+    if (ref) {
+      const d=data.detail;
+      if ((d.next_revision!=null && !validRevision(d.next_revision)) || (d.next_report!=null && !validRef(d.next_report))) throw new Error();
+      const page=(title,r,v)=>`<button type="button" data-history="${ref}" data-cursor="${cursor}" data-revision="${r}" data-report="${v}">${title}</button>`;
+      detail=summaryRows(historyRows(d));
+      if (d.next_revision) detail+=page("更早的状态变化",d.next_revision,report);
+      if (d.next_report) detail+=page("更早的报告",revision,d.next_report);
+      if (revision || report) detail+=page("返回最新记录","","");
+    }
     $("#history-index").innerHTML=html;
-    $("#history-detail").innerHTML=ref ? summaryRows(historyRows(data.detail)) : "";
-    $("#history-status").textContent=!data.items.length ? "暂无课题记录" : data.truncated ? "仅展示最近更新的 24 个课题" : "选择课题以查看研究历程";
+    $("#history-detail").innerHTML=detail;
+    $("#history-status").textContent=ref ? "已核对所选课题" : !data.items.length ? (cursor ? "没有更早的课题" : "暂无课题记录") : `本页 ${data.items.length} 个课题 · 选择课题查看历程`;
   } catch (error) {
     if (!current()) return;
     clearResearchHistory();
@@ -981,7 +1010,7 @@ function growthRows(g) {
     const data = g[key];
     const values = data?.status === "ok" && fields.every(k => pair(data[k])) && render(data);
     if (values) rows.push(...values);
-    else rows.push([title, data?.status === "limited" ? "记录超出统计上限" : "暂不可读"]);
+    else rows.push([title, data?.status === "limited" ? "记录超出统计上限" : g.limits?.[key]==="timeout" ? "本组查询超时，未计为零" : "暂不可读"]);
   }
   const trend = v => v.join(" → ");
   group("coverage", "可观察时长", ["days"], d => d.days[0] <= d.days[1] && d.days[1] <= 30 && [
@@ -1017,19 +1046,57 @@ function growthRows(g) {
     if (total>100) return null;
     return [["最近最多 100 次模型调用（非月度）",total ? `样本 ${total} · 其他 ${d.other_calls} · 效果凭据不代表结论正确` : "无样本"], ...stages];
   });
-  group("topics", "研究课题", ["new","links"], d => {
-    const states = {discovered:"已发现", proposed:"已提议", accepted:"已接纳", active:"在研", gathering:"收集", candidate:"候选", paused:"暂停", deferred:"延后"};
+  if (g.monthly) group("monthly","近 30 天模型调用",[],d=>{
+    if (typeof d.start!=="string" || d.end!==g.as_of || Date.parse(d.end)-Date.parse(d.start)!==30*86400000 ||
+        d.input_threshold!==4096 || d.small_sample_below!==20 || !d.families || typeof d.families!=="object" || Array.isArray(d.families)) return null;
+    const labels={world:"世界认知",thought:"自主思考",planning:"研究规划",sleep:"睡眠反思",expression:"表达规划",review:"表达复核"};
+    const loads={standard:"≤4,096",large:"＞4,096",unspecified:"输入量未知"};
+    for (const [key,group] of Object.entries(d.families)) {
+      if (!Object.hasOwn(labels,key) || !group || typeof group!=="object" || Array.isArray(group) ||
+          !Object.keys(group).length || !Object.keys(group).every(k=>Object.hasOwn(loads,k))) return null;
+    }
+    const lines=[["近 30 天 · 按首次预留输入量分层",`${formatTimestamp(d.start)} 起，截止时刻不计入。输入量仅代表负载，结构成功不代表结论正确。`]];
+    for (const [family,label] of Object.entries(labels)) {
+      for (const [load,bucket] of Object.entries(loads)) {
+        const x=d.families[family]?.[load];
+        if (x===undefined) continue;
+        if (!["calls","known","succeeded","failed","invalid_structure","unknown","pending"].every(k=>count(x?.[k])) ||
+            x.calls===0 || x.known!==x.succeeded+x.failed || x.known+x.unknown+x.pending!==x.calls || x.invalid_structure>x.failed || x.small_sample!==(x.known<20)) return null;
+        const rate=x.known ? `${x.succeeded}/${x.known}（${(100*x.succeeded/x.known).toFixed(1)}%）` : "无已知结果";
+        lines.push([`${label} · ${bucket} · ${x.calls} 次`, `结构成功 / 已知结果 ${rate}${x.small_sample ? " · 样本不足" : ""}；失败 ${x.failed}（结构错误 ${x.invalid_structure}），未知 ${x.unknown}，未终结 ${x.pending}`]);
+      }
+    }
+    if (lines.length===1) lines.push(["六类认知任务","窗口内无匹配调用"]);
+    return lines;
+  });
+  if (g.volume) group("volume","60 天核算输入",[],d=>[d.world_calls,d.attempts,d.versions,d.report_rows].every(count) && d.versions<=d.report_rows && [
+    ["60 天世界认知 · 调用 / 尝试",`${d.world_calls} / ${d.attempts}`],
+    ["60 天报告核算 · 版本 / 关联行",`${d.versions} / ${d.report_rows}，非验收数`]]);
+  if (g.inventory) group("inventory","课题存量",[],d=>{
+    if (!count(d.retained)) return null;
+    const lines=[["已保留课题（含已结束）",d.retained]];
+    if (g.portfolio?.status==="limited") {
+      const states=["active","gathering","candidate","paused","deferred"].map(k=>d.recorded_states?.[k]);
+      if (states.every(count) && states.reduce((sum,n)=>sum+n,0)<=d.retained)
+        lines.push(["仅按记录计数，未逐条核实 · 在研 / 收集 / 候选 / 暂停 / 延后",states.join(" / ")]);
+    }
+    return lines;
+  });
+  group(g.portfolio ? "portfolio" : "topics","当前课题状态",[],d=>{
     const reasons = {idle:"暂无新证据", stale:"证据过期或撤回", insufficient:"缺少有效比较", goal:"关联目标变化", other:"其他"};
-    if (![d.active,d.gathering,d.candidates,d.paused,d.deferred].every(count) || !d.reasons ||
-        !Array.isArray(d.recent) || d.recent.length > 5 || !d.recent.every(t => ref(t?.ref) &&
-          typeof t.state === "string" && Object.hasOwn(states,t.state) && count(t.observations) && count(t.hypotheses))) return null;
+    if (![d.active,d.gathering,d.candidates,d.paused,d.deferred].every(count) || !d.reasons) return null;
     const entries = Object.entries(d.reasons);
     if (!entries.every(([k,n]) => Object.hasOwn(reasons,k) && count(n)) ||
         entries.reduce((sum,[,n]) => sum+n,0) !== d.paused+d.deferred) return null;
     return [["当前在研 / 收集 / 候选", `${d.active} / ${d.gathering} / ${d.candidates}`],
       ["暂停 / 延后", `${d.paused} / ${d.deferred}`],
-      ["暂停与延后原因", entries.map(([k,n]) => `${reasons[k]} ${n}`).join(" · ") || "无记录"],
-      ["新方向线索 · 与前期无词项重叠的至少两条来源记录的课题", d.new_directions === null ? "前期样本不足" :
+      ["暂停与延后原因", entries.map(([k,n]) => `${reasons[k]} ${n}`).join(" · ") || "无记录"]];
+  });
+  group("topics", "研究课题", ["new","links"], d => {
+    const states = {discovered:"已发现", proposed:"已提议", accepted:"已接纳", active:"在研", gathering:"收集", candidate:"候选", paused:"暂停", deferred:"延后"};
+    if (!Array.isArray(d.recent) || d.recent.length > 5 || !d.recent.every(t => ref(t?.ref) &&
+          typeof t.state === "string" && Object.hasOwn(states,t.state) && count(t.observations) && count(t.hypotheses))) return null;
+    return [["新方向线索 · 与前期无词项重叠的至少两条来源记录的课题", d.new_directions === null ? "前期样本不足" :
         count(d.new_directions) && d.new_directions <= d.new[1] ? d.new_directions : "暂不可读"],
       ["新建课题",trend(d.new)], ["新增课题关联",trend(d.links)],
       ...d.recent.map(t => [`近期课题 #${t.ref}`, `${states[t.state]} · 来源 ${t.observations} · 假设 ${t.hypotheses}`])];
@@ -2742,9 +2809,9 @@ for (const selector of ["#runtime-log-category", "#runtime-log-status", "#runtim
 $("#runtime-log-auto").addEventListener("change", () => { clearTimeout(runtimeLogTimer); scheduleRuntimeLogs(); });
 $("#history-load").addEventListener("click",()=>void loadResearchHistory());
 $("#history-clear").addEventListener("click",clearResearchHistory);
-$("#history-index").addEventListener("click",event=>{
-  const ref=event.target.closest("[data-history]")?.dataset.history;
-  if (ref) void loadResearchHistory(ref);
+for (const id of ["#history-index","#history-detail"]) $(id).addEventListener("click",event=>{
+  const data=event.target.closest("[data-history]")?.dataset;
+  if (data) void loadResearchHistory(data.history,data.cursor,data.revision,data.report);
 });
 $("#logout").addEventListener("click", stopRuntimeLogPolling);
 document.addEventListener("visibilitychange", () => { if (document.hidden) stopRuntimeLogPolling(); else if (activeSection === "logs") { runtimeLogCursor = null; void loadRuntimeLogs(); } });

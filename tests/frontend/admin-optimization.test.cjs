@@ -1694,3 +1694,59 @@ test("research history is opt-in, escaped, cleared and bound to the newest reque
   pending[4].resolve({...catalog,detail});await loggedOut;
   assert.equal(nodes.get("#history-detail").innerHTML,"");
 });
+
+test("research navigation preserves separate cursors, rejects invalid response positions and clears stale pages", async () => {
+  const pending=[];
+  const {sandbox,nodes}=observationContext({request:path=>new Promise(resolve=>pending.push({path,resolve}))});
+  vm.runInContext(functionsBetween("function summaryRows(","const integerFormatter"),sandbox);
+  const ref="0123456789abcdef",cursor="3230."+ref,report="0000000000000001";
+  const catalog={format:"research-history/v1",items:[{ref,state:"active",question:"A"}],next_cursor:cursor};
+  const detail={question:"A",timeline:[],connections:[],reviews:[],next_revision:4,next_report:report,
+    reports:[{state:"reviewed",accepted_at:"t",cost:{known_microusd:{search:1,reading:2,review:3},
+      calls:1,attempts:1,estimated:0,missing:["search"],issues:["older_plans","oversize","unsettled"],total_microusd:null}}]};
+  const page=sandbox.loadResearchHistory("",cursor);
+  assert.equal(pending[0].path,"/api/admin/research-history?cursor="+cursor);
+  pending[0].resolve(catalog);await page;
+  const index=nodes.get("#history-index"),body=nodes.get("#history-detail");
+  assert.match(index.innerHTML,/返回最新课题.*下一页课题/);
+  const selection=sandbox.loadResearchHistory(ref,cursor,"36",report);
+  assert.equal(pending[1].path,`/api/admin/research-history?ref=${ref}&cursor=${cursor}&revision=36&report=${report}`);
+  pending[1].resolve({...catalog,detail});await selection;
+  assert.match(body.innerHTML,/更早的检索计划、超出读取上限、尚未结算/);
+  assert.match(body.innerHTML,/不可相加.*全生命周期费用未核算/);
+  assert.match(body.innerHTML,/data-revision="4" data-report="0000000000000001">更早的状态变化/);
+  assert.match(body.innerHTML,/data-revision="36".*更早的报告.*返回最新记录/);
+  const old=sandbox.loadResearchHistory(ref,cursor,4,report);
+  const newest=sandbox.loadResearchHistory();
+  pending[3].resolve({...catalog,items:[],next_cursor:null});await newest;
+  pending[2].resolve({...catalog,detail});await old;
+  assert.equal(body.innerHTML,"");assert.equal(index.innerHTML,"");
+  for (const bad of [{next_cursor:'" onclick="bad'}, {detail:{...detail,next_revision:[4]}},
+    {detail:{...detail,next_report:"not-a-reference"}}]) {
+    const request=sandbox.loadResearchHistory(ref);
+    pending.at(-1).resolve({...catalog,detail,...bad});await request;
+    assert.equal(body.innerHTML,"");assert.equal(index.innerHTML,"");
+    assert.match(nodes.get("#history-status").textContent,/无法核实/);
+  }
+});
+
+test("growth preserves recent cohorts on portfolio overflow and never treats unknown calls as failures", () => {
+  const {sandbox}=observationContext();
+  const bucket={calls:4,known:2,succeeded:1,failed:1,invalid_structure:1,unknown:1,pending:1,small_sample:true};
+  const end="2026-12-01T00:00:00Z";
+  const g={format:"growth/v1",as_of:end,portfolio:{status:"limited"},
+    inventory:{status:"ok",retained:514,recorded_states:{active:1,gathering:510,candidate:1,paused:1,deferred:1}},
+    topics:{status:"ok",new:[0,1],links:[1,2],recent:[],new_directions:null},
+    volume:{status:"ok",world_calls:1,attempts:2,versions:1,report_rows:3},
+    monthly:{status:"ok",start:"2026-11-01T00:00:00Z",end,input_threshold:4096,small_sample_below:20,
+      families:{sleep:{large:bucket}}},limits:{efficiency:"timeout"}};
+  const text=()=>JSON.stringify(sandbox.growthRows(g));
+  for (const hint of ["未逐条核实","1 / 510 / 1 / 1 / 1","统计上限","新建课题","0 → 1","本组查询超时",
+    "睡眠反思","1/2（50.0%）","样本不足","未知 1，未终结 1","非验收数"]) assert.ok(text().includes(hint),text());
+  bucket.known=3;
+  assert.doesNotMatch(text(),/50.0%|睡眠反思|无匹配调用/);
+  g.monthly.families={sleep:{invalid:bucket}};
+  assert.doesNotMatch(text(),/无匹配调用|invalid/);
+  g.monthly.families={};
+  assert.match(text(),/无匹配调用/);
+});

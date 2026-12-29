@@ -170,18 +170,34 @@ def admin_research_history(
         return True
     try:
         query = parse_qs(
-            parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1
+            parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=4
         )
-        if query and set(query) != {"ref"}:
+        if set(query) - {"ref", "cursor", "revision", "report"} or any(
+            len(v) != 1 or not v[0] for v in query.values()
+        ):
             raise ValueError
-        ref = query["ref"][0] if query else None
-        if ref is not None and (len(ref) != 16 or set(ref) - set("abcdef0123456789")):
+        params = {k: v[0] for k, v in query.items()}
+        revision = params.get("revision")
+        if revision is not None and (
+            len(revision) > 10
+            or not revision.isascii()
+            or not revision.isdecimal()
+            or revision.startswith("0")
+            or revision == "1"
+        ):
             raise ValueError
     except ValueError:
         self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_history_request"})
         return True
     try:
-        result = research_history(owner.kernel.database, owner.kernel.subject_id, ref)
+        result = research_history(
+            owner.kernel.database,
+            owner.kernel.subject_id,
+            params.get("ref"),
+            cursor=params.get("cursor"),
+            before_revision=int(revision) if revision else None,
+            before_report=params.get("report"),
+        )
     except NotFoundError:
         self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_history_request"})
     except (

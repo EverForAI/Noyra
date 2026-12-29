@@ -298,6 +298,8 @@ def build_report(
         limitations="Hypothesis relations are judgments, not proof of truth or publisher "
         "independence. Search history and reflections are context only.",
     )
+    if dossier.get("search_coverage") is not None:
+        body["search_coverage"] = dossier["search_coverage"]
     body["text"] = _render(body)
     return {**body, "report_hash": content_hash(body)}
 
@@ -481,6 +483,10 @@ class ResearchReportStore:
             return False
         body = cls._body(live)
         body["search_history"] = saved["search_history"]
+        # Coverage belongs to the frozen search log, not to the judgment.
+        body.pop("search_coverage", None)
+        if "search_coverage" in saved:
+            body["search_coverage"] = saved["search_coverage"]
         if "restored_after" in saved:
             body["restored_after"] = saved["restored_after"]
         return bool(content_hash(body) == saved["report_hash"])

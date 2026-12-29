@@ -111,16 +111,37 @@ class PlanBindingError(IntegrityError):
 
 
 def recent_plans(db: Any, subject: str, goal: str) -> list[dict[str, Any]]:
+    return _plan_window(db, subject, goal)[0]
+
+
+def _plan_window(db: Any, subject: str, goal: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Choose the window before applying byte limits. Never backfill hidden runs."""
     from .research import AutonomousResearch
 
-    result = []
-    for row in db.execute(
-        """SELECT * FROM research_search_runs WHERE subject_id=? AND goal_id=?
-        AND project_id IS NULL AND phase_id IS NULL AND length(CAST(rounds_json AS BLOB))<=262144
+    metadata = db.execute(
+        """SELECT rowid, length(CAST(rounds_json AS BLOB))<=262144
         AND length(CAST(plan_json AS BLOB))<=65536
-        AND length(CAST(accepted_source_ids_json AS BLOB))<=16384 ORDER BY rowid DESC LIMIT 8""",
+        AND length(CAST(accepted_source_ids_json AS BLOB))<=16384 AS readable
+        FROM research_search_runs WHERE subject_id=? AND goal_id=?
+        AND project_id IS NULL AND phase_id IS NULL ORDER BY rowid DESC LIMIT 9""",
         (subject, goal),
-    ):
+    ).fetchall()
+    result = []
+    omitted = 0
+    for position, readable in metadata[:8]:
+        if not readable:
+            omitted += 1
+            continue
+        row = db.execute(
+            """SELECT * FROM research_search_runs WHERE rowid=? AND subject_id=?
+            AND goal_id=? AND project_id IS NULL AND phase_id IS NULL
+            AND length(CAST(rounds_json AS BLOB))<=262144
+            AND length(CAST(plan_json AS BLOB))<=65536
+            AND length(CAST(accepted_source_ids_json AS BLOB))<=16384""",
+            (position, subject, goal),
+        ).fetchone()
+        if row is None:
+            raise PlanBindingError("topic plan changed during selection")
         readings = AutonomousResearch.verified_readings(db, subject, row)
         plan = strict_json_loads(row["plan_json"])
         if (
@@ -146,7 +167,7 @@ def recent_plans(db: Any, subject: str, goal: str) -> list[dict[str, Any]]:
                 observations=observations,
             )
         )
-    return result
+    return result, dict(older=len(metadata) > 8, omitted=omitted)
 
 
 def dossier(
@@ -185,7 +206,8 @@ def dossier(
                     epistemic_status="model-reflected context; not external evidence",
                 )
             )
-    plans = []
+    plans: list[dict[str, Any]] = []
+    coverage = None
     if goals and not agenda:
         raise IntegrityError("missing topic agenda")
     if goals and agenda:
@@ -200,7 +222,7 @@ def dossier(
             ).fetchone()
         ):
             raise IntegrityError("topic goal binding mismatch")
-        plans = recent_plans(db, subject, goals[0])
+        plans, coverage = _plan_window(db, subject, goals[0])
     return dict(
         question=topic["question"],
         status=topic["status"],
@@ -225,6 +247,7 @@ def dossier(
             )
         ],
         recent_plans=plans,
+        search_coverage=coverage,
         evidence_needed=review["next_question"]
         if review and review["next_question"]
         else "Independent evidence discriminating alternatives"

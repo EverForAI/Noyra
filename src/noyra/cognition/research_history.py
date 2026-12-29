@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from contextlib import suppress
+from datetime import datetime
 from typing import Any
 
 from noyra.core.database import Database
@@ -31,8 +33,27 @@ def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[
     calls: dict[str, str] = {}
     gaps = set()
     usage = CognitiveWorkUsageProjection(db, subject)
-    if len(report["search_history"]) >= 8:
-        gaps.add("search")  # Snapshot can omit earlier plans at its cap.
+    coverage = report.get("search_coverage")
+    issues: set[str] = set()
+    if coverage is None:
+        if report.get("goals") or report["search_history"]:
+            issues.add("legacy_window")
+    elif (
+        not isinstance(coverage, dict)
+        or type(coverage.get("older")) is not bool
+        or type(coverage.get("omitted")) is not int
+        or not 0 <= coverage["omitted"] <= 8
+        or len(report["search_history"]) + coverage["omitted"] > 8
+        or (coverage["older"] and len(report["search_history"]) + coverage["omitted"] != 8)
+    ):
+        raise IntegrityError("invalid plan coverage")
+    else:
+        if coverage["older"]:
+            issues.add("older_plans")
+        if coverage["omitted"]:
+            issues.add("oversize")
+    if issues:
+        gaps.add("search")
     for plan in report["search_history"]:
         rows = db.execute(
             """SELECT decision_id FROM metacognitive_outcomes WHERE subject_id=?
@@ -46,9 +67,18 @@ def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[
             or work["actual_goal_id"] not in report["goals"]
         ):
             gaps.add("search")
+            issues.add("unmapped")
             continue
         if not work["cost_complete"]:
             gaps.add("search")
+            if work.get("external_search_actions") or work.get("external_search_provider_uses"):
+                issues.add("external")
+            if work.get("ambiguous_auxiliary_call_keys"):
+                issues.add("unmapped")
+            if work.get("unsettled_attempts"):
+                issues.add("unsettled")
+            if work.get("unknown_price_attempts") or work.get("unknown_cost_legacy_calls"):
+                issues.add("unpriced")
         for call in work["calls"]:
             calls[call["call_id"]] = "search"
     for source in report["sources"].values():
@@ -62,9 +92,11 @@ def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[
             ),
         ).fetchall()
         if not matches or len(matches) > 16:
+            issues.add("oversize" if matches else "unmapped")
             gaps.add("reading")
             continue
         if not any(row[1] == "succeeded" for row in matches):
+            issues.add("unmapped")
             gaps.add("reading")
         for row in matches:
             calls[row[0]] = "reading"
@@ -83,12 +115,19 @@ def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[
             (subject, cid),
         ).fetchall()
         if not rows or len(rows) > 32:
+            issues.add("oversize" if rows else "unmapped")
             gaps.add(stage)
             continue
         for row in rows:
             attempts += 1
             amount = settled_cost(row)
             if amount is None:
+                settled = ("succeeded", "failed")
+                issues.add(
+                    "unpriced"
+                    if row["status"] in settled and row["attempt_status"] in settled
+                    else "unsettled"
+                )
                 gaps.add(stage)
                 continue
             costs[stage] += amount
@@ -100,6 +139,9 @@ def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[
         known_microusd=costs,
         estimated=estimated,
         missing=sorted(gaps),
+        issues=sorted(issues),
+        scope="version_shared_inputs",
+        lifetime_microusd=None,
         total_microusd=None if gaps else sum(costs.values()),
     )
 
@@ -145,16 +187,32 @@ def _connections(
     return result
 
 
-def _reports(db: sqlite3.Connection, subject: str, tid: str) -> list[dict[str, Any]]:
-    result = []
+def _reports(
+    db: sqlite3.Connection, subject: str, tid: str, before: str | None
+) -> tuple[list[dict[str, Any]], str | None]:
+    anchor = None
+    if before:
+        matches = db.execute(
+            """SELECT rowid FROM research_report_versions
+            WHERE subject_id=? AND topic_id=? AND history_ref(report_id)=? LIMIT 2""",
+            (subject, tid, before),
+        ).fetchall()
+        if len(matches) != 1:
+            raise NotFoundError("invalid report position")
+        anchor = matches[0][0]
+    result: list[dict[str, Any]] = []
+    last = None
     for row in db.execute(
         """SELECT subject_id,topic_id,topic_revision,status,report_id,report_hash,
         created_at,CASE WHEN length(CAST(report_json AS BLOB))<=262144
         THEN report_json END report_json
         FROM research_report_versions WHERE subject_id=? AND topic_id=?
-        ORDER BY rowid DESC LIMIT 8""",
-        (subject, tid),
+        AND (? IS NULL OR rowid<?) ORDER BY rowid DESC LIMIT 9""",
+        (subject, tid, anchor, anchor),
     ):
+        if len(result) == 8:
+            return result, last
+        last = _ref(subject, row["report_id"])
         if row["report_json"] is None:
             raise OverflowError
         report = ResearchReportStore.read_version(row, subject)
@@ -180,7 +238,7 @@ def _reports(db: sqlite3.Connection, subject: str, tid: str) -> list[dict[str, A
                 cost=cost,
             )
         )
-    return result
+    return result, None
 
 
 def _evidence(db: sqlite3.Connection, subject: str, review: dict[str, Any]) -> list[dict[str, Any]]:
@@ -212,28 +270,36 @@ def _evidence(db: sqlite3.Connection, subject: str, review: dict[str, Any]) -> l
 
 
 def _detail(
-    db: sqlite3.Connection, subject: str, topic: sqlite3.Row, cold: LocalReadings
+    db: sqlite3.Connection,
+    subject: str,
+    topic: sqlite3.Row,
+    cold: LocalReadings,
+    before_revision: int | None,
+    before_report: str | None,
 ) -> dict[str, Any]:
     tid = topic["topic_id"]
     timeline: list[dict[str, Any]] = []
-    expected = topic["current_revision"]
+    if before_revision is not None and not 1 < before_revision <= topic["current_revision"]:
+        raise NotFoundError("invalid revision position")
+    expected = topic["current_revision"] if before_revision is None else before_revision - 1
+    page_size = min(32, expected)
     for r in db.execute(
         """SELECT * FROM research_topic_revisions WHERE subject_id=?
-        AND topic_id=? ORDER BY revision_number DESC LIMIT 32""",
-        (subject, tid),
+        AND topic_id=? AND revision_number<=? ORDER BY revision_number DESC LIMIT 32""",
+        (subject, tid, expected),
     ):
         if (
             r["revision_number"] != expected
             or _state_hash({**dict(topic), **dict(r), "current_revision": expected})
             != r["state_hash"]
-            or (not timeline and r["state_hash"] != topic["state_hash"])
+            or (expected == topic["current_revision"] and r["state_hash"] != topic["state_hash"])
         ):
             raise IntegrityError("invalid topic history")
         timeline.append(
             dict(at=r["created_at"], revision=expected, state=r["status"], reason=r["reason"][:240])
         )
         expected -= 1
-    if len(timeline) != min(32, topic["current_revision"]):
+    if len(timeline) != page_size:
         raise IntegrityError("missing revisions")
     agenda = topic_evidence.latest_agenda(db, subject, tid)
     reviews = []
@@ -279,6 +345,7 @@ def _detail(
         AND e.reason='review follow-up' LIMIT 1""",
         (subject, tid),
     ).fetchone()
+    reports, next_report = _reports(db, subject, tid, before_report)
     interest = topic_interest(db, subject, tid)
     return dict(
         interest=dict(
@@ -296,38 +363,95 @@ def _detail(
         older_revisions=expected,
         reviews=reviews,
         connections=connections,
-        reports=_reports(db, subject, tid),
+        reports=reports,
+        next_report=next_report,
+        next_revision=expected + 1 if expected else None,
     )
 
 
-def research_history(database: Database, subject: str, ref: str | None = None) -> dict[str, Any]:
+def _resolve(db: sqlite3.Connection, subject: str, ref: str) -> sqlite3.Row:
+    # The operator reference is deliberately short: reject collisions even when
+    # only one matching item happens to be on the visible page.
+    matches = db.execute(
+        """SELECT * FROM research_topics WHERE subject_id=?
+        AND history_ref(topic_id)=? LIMIT 2""",
+        (subject, ref),
+    ).fetchall()
+    if len(matches) != 1:
+        raise NotFoundError("invalid topic reference")
+    row: sqlite3.Row = matches[0]
+    if _state_hash(dict(row)) != row["state_hash"]:
+        raise IntegrityError("invalid topic")
+    return row
+
+
+def research_history(
+    database: Database,
+    subject: str,
+    ref: str | None = None,
+    *,
+    cursor: str | None = None,
+    before_revision: int | None = None,
+    before_report: str | None = None,
+) -> dict[str, Any]:
+    if (ref is None and (before_report is not None or before_revision is not None)) or any(
+        v is not None and not re.fullmatch("[0-9a-f]{16}", v) for v in (ref, before_report)
+    ):
+        raise NotFoundError("invalid history position")
     deadline = time.monotonic() + 1.0
     with database.read_transaction() as db:
         db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA busy_timeout=100")  # Lock waits do not invoke the progress handler.
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
+        db.create_function("history_ref", 1, lambda key: _ref(subject, key), deterministic=True)
+        stamp = anchor = None
+        if cursor is not None:
+            if not re.fullmatch(r"(?:[0-9a-f]{2}){1,48}\.[0-9a-f]{16}", cursor):
+                raise NotFoundError("invalid history position")
+            raw, key = cursor.split(".")
+            try:
+                stamp = bytes.fromhex(raw).decode("ascii")
+                if datetime.fromisoformat(stamp).tzinfo is None:
+                    raise ValueError
+            except ValueError as error:
+                raise NotFoundError("invalid history timestamp") from error
+            # Use the original sort timestamp even if the anchor was updated.
+            anchor = _resolve(db, subject, key)["topic_id"]
         rows = db.execute(
-            """SELECT * FROM research_topics WHERE subject_id=?
+            """SELECT * FROM research_topics WHERE subject_id=:subject
+            AND (:stamp IS NULL OR updated_at<:stamp OR (updated_at=:stamp AND topic_id>:anchor))
             ORDER BY updated_at DESC,topic_id LIMIT 25""",
-            (subject,),
+            dict(subject=subject, stamp=stamp, anchor=anchor),
         ).fetchall()
         items = []
-        selected = []
         for row in rows[:24]:
             if _state_hash(dict(row)) != row["state_hash"]:
                 raise IntegrityError("invalid topic")
             key = _ref(subject, row["topic_id"])
-            if key == ref:
-                selected.append(row)
             items.append(dict(ref=key, question=row["question"][:160], state=row["status"]))
-        if ref is not None and len(selected) != 1:
-            raise NotFoundError("topic not in current selection")
+        next_cursor = (
+            rows[23]["updated_at"].encode("ascii").hex() + "." + items[-1]["ref"]
+            if len(rows) > 24
+            else None
+        )
         detail = (
-            _detail(db, subject, selected[0], LocalReadings(database, subject))
-            if selected
+            _detail(
+                db,
+                subject,
+                _resolve(db, subject, ref),
+                LocalReadings(database, subject),
+                before_revision,
+                before_report,
+            )
+            if ref is not None
             else None
         )
         if time.monotonic() >= deadline:
             raise TimeoutError
         return dict(
-            format="research-history/v1", items=items, truncated=len(rows) > 24, detail=detail
+            format="research-history/v1",
+            items=items,
+            truncated=len(rows) > 24,
+            next_cursor=next_cursor,
+            detail=detail,
         )

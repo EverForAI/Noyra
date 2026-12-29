@@ -251,13 +251,33 @@ can affect counts. Current topic states and reasons are not window totals.
   successful calls. Missing prices, legacy or unsettled usage suppress the rate;
   estimates are labelled. This is neither a bill nor a whole-project cost.
 
-The shared observation deadline applies. Row caps are 512 for topics, links and
-claim changes, 2048 for reads and attempt joins, and 64 for report joins, interest
+The observer uses at most 40% of its 250 ms query budget for growth after
+required health checks and before optional diagnostics. Each group has a deadline,
+with part of the remaining time reserved for later groups. These are cooperative
+limits, not wall-clock guarantees. If health checks exhaust the budget the entire
+projection can be absent. `limits` distinguishes timeouts, row or payload caps and
+other unavailability. No previous successful group is substituted for a failed one.
+
+`inventory` counts retained topic rows by recorded state, without authenticating
+each row. `portfolio` separately checks the five current workload states and pause
+reasons. The two creation cohorts in `topics` no longer compete with all old topics
+for row slots. `volume` counts logical world calls, attempts, reviewed report versions
+and joined report rows over 60 days. These are input counts, not credited results
+or charges. Row caps are 512 each for recent topics, portfolio, links and claim
+changes, 2048 for reads and attempt joins, and 64 for report joins, interest
 reviews and exploration outcomes. Reports over 256 KiB exceed the display budget.
 A limited or unverifiable section yields no totals; it does not override service
 health. No raw reason, question, report, provider response or address is exposed.
 
 ### Evidence coverage and planner feedback
+
+`monthly` groups retained logical calls created in the last 30 days by task family
+and first reserved input tokens (up to 4096, above 4096, or unknown). Retries do
+not add samples. The window is half-open at the reported UTC millisecond cutoff.
+The denominator for structural success is successes plus failures. Structural
+errors are a subset of failures. Pending and unknown calls are separate. Fewer
+than 20 known outcomes in a bucket is flagged as a small sample. Input volume
+is not task difficulty, and this is not a monthly business-effect rate.
 
 The separate pipeline sample uses the most recent 100 logical calls across all
 purposes, not the monthly cohorts. A dispatched call has at least one attempt
@@ -300,15 +320,18 @@ counterexample was found.
 ### Operator research history
 
 The overview does not fetch research text on load. An explicit operator action
-reads `GET /api/v1/admin/research-history`. The catalog covers the 24 most
-recently updated topics, including paused and withdrawn work. `?ref=` selects
-one unambiguous entry from that same subject's current catalog. Refresh the
-catalog if the selected topic has aged out. This reference is not a credential.
+reads `GET /api/v1/admin/research-history`. The catalog returns up to 24 topics per
+page, including paused and withdrawn work. Pass `next_cursor` as `cursor` for
+the next page in descending update order, breaking ties by ascending topic ID.
+The cursor retains the original timestamp even if its anchor moves. Each request
+uses a fresh snapshot: a topic updated between requests may move to the front.
+Refresh the first page or open `ref` directly. It resolves one unambiguous topic
+within the same subject, not just the current page. It is not a credential.
 Read-only monitoring tokens cannot access the history. Hide the view before
 screen sharing; questions, hypothesis statements and interpretations are private.
 Leaving the overview, clearing the view or signing out invalidates pending reads.
 
-The detail view verifies up to 32 revisions, replays the latest agenda's
+The detail view verifies up to 32 revisions per page, replays the latest agenda's
 comparisons and checks their pinned claim versions. It labels superseded claims
 and separates historical from current comparisons. Interest is the latest
 matching verified interpretation in the 16-review sample, not external proof.
@@ -317,13 +340,22 @@ review. A direction hint requires different question vocabulary, at least two
 shared claim terms and no detected overlapping or repeated origins. This is a
 lexical lead, not a classification of disciplines or publisher independence.
 
-For the eight newest report versions, the earliest recorded delivery receipt per
-version is reconstructed. Costs are for linked calls only: recorded search plans
+Reports are read eight at a time. With `ref`, pass `next_revision` as `revision`
+and `next_report` as `report` to read earlier records independently. Both are
+exclusive positions; absent or null continuation fields mean no earlier page.
+Paging does not change the agenda cycle displayed. The earliest recorded delivery
+receipt per version is reconstructed. Costs are for linked calls only: recorded search plans
 with attributable decisions, world cognition of cited observations up to the
 last comparison, and comparison calls. Repeated call IDs count once within a
 version. Non-cancelled attempts include failed retries. Unknown pricing, missing
-links, the eight-plan cap and unpriced external searches prevent a complete
-linked total. Estimates are flagged. Subtotals are not marginal costs and must
+links, unsettled attempts and unpriced external searches prevent a complete
+linked total. The latest eight matching plans are selected before byte checks;
+unreadable plans are not replaced with older ones. The frozen report records
+omissions and whether a ninth plan existed. Either condition suppresses the total;
+exactly eight readable plans alone do not. Legacy snapshots with a linked goal
+but no coverage metadata cannot establish completeness. This frozen context
+does not itself invalidate a judgment or change a previous receipt. Estimates
+are flagged. No topic lifetime bill is inferred. Subtotals are not marginal costs and must
 not be added across reports. Non-model overhead and unrelated planning work are
 outside this measure. The query uses a separate query-only transaction with a
 one-second execution budget. No archive download, model request or state
