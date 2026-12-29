@@ -613,7 +613,14 @@ class IntrinsicThought:
                 existing = existing_agendas.get((candidate["source_type"], candidate["source_id"]))
                 topic = None
                 if candidate.get("inquiry_receipt") and candidate["source_type"] == "question":
-                    topic = topics.discover(connection, candidate)
+                    parent = candidate.get("follow_on_topic")
+                    if parent:
+                        with reports.maintenance(connection, parent, now):
+                            topic = topics.discover(connection, candidate)
+                        if topic is None:
+                            continue
+                    else:
+                        topic = topics.discover(connection, candidate)
                     if existing is not None:
                         topics._link(
                             connection,

@@ -81,6 +81,7 @@ class GoalGovernanceContext:
     query_hash: str = ""
     isolated_goal: str | None = None
     trigger_event: str | None = None
+    reassessment_position: int | None = None
 
 
 def independent_candidate(connection: Any, subject_id: str, purpose: str) -> str | None:
@@ -405,7 +406,7 @@ class GoalGovernance:
         latest: GoalGovernanceRecord | None,
         isolated: str | None = None,
     ) -> GoalGovernanceContext:
-        with self.database.connection() as connection:
+        with self.database.read_transaction() as connection:
             placeholders = ",".join("?" for _ in EXCLUDED_EVENT_TYPES)
             event_rows = connection.execute(
                 f"SELECT event_id, event_type, source, occurred_at, payload_hash FROM events "
@@ -465,10 +466,10 @@ class GoalGovernance:
             ).fetchall()
             from .research_report import ResearchReportStore
 
-            reviews = (
-                []
+            reviews, positions = (
+                ([], [])
                 if isolated
-                else ResearchReportStore(self.database, self.subject_id).selected(
+                else ResearchReportStore(self.database, self.subject_id).selection_page(
                     connection, self.settings
                 )
             )
@@ -527,7 +528,11 @@ class GoalGovernance:
         self._trim_context(context)
         selected_ids = {str(item["goal_id"]) for item in context["goals"]}
         selected_goals = {goal.goal_id: goal for goal in goals if goal.goal_id in selected_ids}
+        # Trimming removes from the tail. Advance past retained items only, or
+        # one position if the entire optional section was clipped.
+        retained = len(context.get("optional_reassessments", []))
         return GoalGovernanceContext(
+            reassessment_position=positions[max(0, retained - 1)] if positions else None,
             trigger_event=trigger["event_id"] if trigger is not None else None,
             recalls=tuple(recalls[: len(context["recalled_memories"])]),
             query_hash=content_hash(recall_query.strip().casefold()),
@@ -861,6 +866,12 @@ class GoalGovernance:
                     created_at,
                 ),
             )
+            if context.reassessment_position is not None and not context.isolated_goal:
+                from .research_report import ResearchReportStore
+
+                ResearchReportStore(self.database, self.subject_id).advance_selection(
+                    connection, context.reassessment_position
+                )
             return self._load_connection(connection, governance_id)
 
     def _recoverable_calls(self, connection: Any, purpose: str) -> list[Any]:

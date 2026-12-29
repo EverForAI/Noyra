@@ -3,23 +3,36 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 from typing import Any
 
 from noyra.core.database import Database
-from noyra.core.errors import IntegrityError
+from noyra.core.errors import ArchiveUnavailableError, IntegrityError
 from noyra.core.types import canonical_json, content_hash, new_id, strict_json_loads, utc_now
 from noyra.world.store import ObservationStore, WorldClaimStore
 from noyra.world.types import ClaimEvidenceAssessment, ClaimProposal
 
-from . import inquiry, research_topics, topic_evidence
+from . import inquiry, research_topics, topic_evidence, topic_policy
 from .settings import CognitionSettings
 
 # Notebook evidence only; never satisfies a project-specific contract.
 _NOTEBOOK_CRITERIA = ("noyra-check/v1:distinct-content:2",)
+_LOCAL_FAILURES = (ArchiveUnavailableError, topic_evidence.PlanBindingError)
+_SCAN_LIMIT = 16
+_OUTPUT_LIMIT = 4
 
 
 def _citation(
-    db: Any, store: ObservationStore, subject: str, event: str, revision: str, digest: str
+    db: Any,
+    store: ObservationStore,
+    subject: str,
+    event: str,
+    revision: str,
+    digest: str,
+    *,
+    local_only: bool,
 ) -> dict[str, Any]:
     row = db.execute(
         """SELECT o.*, s.status AS source_status FROM observations o
@@ -31,7 +44,7 @@ def _citation(
     ).fetchone()
     if row is None:
         raise IntegrityError("missing report observation")
-    obs = store._from_row(store._materialize_row(row, connection=db))
+    obs = store._from_row(store._materialize_row(row, connection=db, local_only=local_only))
     r = db.execute(
         """SELECT r.* FROM world_claim_revisions r JOIN world_claims c ON c.claim_id=r.claim_id
         WHERE c.subject_id=? AND r.revision_id=?""",
@@ -144,7 +157,9 @@ def contest_exact_claim(
     hashes = dict(zip(pair["events"], pair["hashes"], strict=True))
     store = ObservationStore(database)
     left, right = [
-        _citation(db, store, subject, e.event_id, e.revision_id, hashes[e.event_id])
+        _citation(
+            db, store, subject, e.event_id, e.revision_id, hashes[e.event_id], local_only=False
+        )
         for e in (original, rival)
     ]
     if any(c["issues"] or c["claim_assessment"]["stance"] != "supports" for c in (left, right)):
@@ -181,7 +196,13 @@ def contest_exact_claim(
 
 
 def build_report(
-    database: Database, db: Any, subject: str, topic: Any, dossier: dict[str, Any]
+    database: Database,
+    db: Any,
+    subject: str,
+    topic: Any,
+    dossier: dict[str, Any],
+    *,
+    local_only: bool = False,
 ) -> dict[str, Any]:
     """Derive the report and every citation from one read snapshot, never a model summary."""
     from .research import topic_interest
@@ -202,7 +223,7 @@ def build_report(
             if event in sources:
                 raise IntegrityError("report reuses a reading across epochs")
             sources[event] = _citation(
-                db, store, subject, event, review["revisions"][event], digest
+                db, store, subject, event, review["revisions"][event], digest, local_only=local_only
             )
         findings = []
         for h in review["hypotheses"]:
@@ -446,8 +467,32 @@ class ResearchReportStore:
             raise IntegrityError("research report hash mismatch")
         return body
 
+    @classmethod
+    def _matches(cls, saved: dict[str, Any], live: dict[str, Any]) -> bool:
+        """Current v1 evidence, not identity of two immutable artifacts.
+
+        Only the planner log is ambient. Keep the exact hashed snapshot of that log
+        and compare every other field (including rendered text and source states).
+        Both inputs must originate from a verified version or a live rebuild.
+        """
+        if saved["report_hash"] == live["report_hash"]:
+            return True
+        if saved["format"] != "noyra-research-report/v1" or live["format"] != saved["format"]:
+            return False
+        body = cls._body(live)
+        body["search_history"] = saved["search_history"]
+        if "restored_after" in saved:
+            body["restored_after"] = saved["restored_after"]
+        return bool(content_hash(body) == saved["report_hash"])
+
     def _read(self, row: Any) -> dict[str, Any]:
-        return self.read_version(row, self.subject_id)
+        report = self.read_version(row, self.subject_id)
+        if "restored_after" in report and (
+            not row["supersedes_report_id"]
+            or report["restored_after"] != row["supersedes_report_id"]
+        ):
+            raise IntegrityError("invalid report restoration binding")
+        return report
 
     @classmethod
     def read_version(cls, row: Any, subject_id: str) -> dict[str, Any]:
@@ -473,7 +518,9 @@ class ResearchReportStore:
             (self.subject_id, topic_id),
         ).fetchone()
 
-    def _live(self, db: Any, topic: Any, settings: CognitionSettings) -> dict[str, Any]:
+    def _live(
+        self, db: Any, topic: Any, settings: CognitionSettings, *, local_only: bool = True
+    ) -> dict[str, Any]:
         dossier = topic_evidence.dossier(
             db,
             self.subject_id,
@@ -481,7 +528,9 @@ class ResearchReportStore:
             settings,
             research_topics.LocalReadings(self.database, self.subject_id),
         )
-        return build_report(self.database, db, self.subject_id, topic, dossier)
+        return build_report(
+            self.database, db, self.subject_id, topic, dossier, local_only=local_only
+        )
 
     def snapshot(
         self, topic_id: str, settings: CognitionSettings, *, now: str | None = None
@@ -490,19 +539,27 @@ class ResearchReportStore:
 
         with self.database.transaction() as db:
             topic = ResearchTopicStore(self.database, self.subject_id)._get(db, topic_id)
-            return self._save(db, self._live(db, topic, settings), now or utc_now())
+            return self._save(
+                db, self._live(db, topic, settings, local_only=False), now or utc_now()
+            )
 
     def _save(self, db: Any, report: dict[str, Any], stamp: str) -> dict[str, Any]:
         topic_id = report["topic_id"]
         previous = self._head(db, topic_id)
+        if previous and self._matches(self._read(previous), report):
+            return dict(previous)
         existing = db.execute(
             "SELECT * FROM research_report_versions WHERE subject_id=? AND topic_id=? "
             "AND report_hash=?",
             (self.subject_id, topic_id, report["report_hash"]),
         ).fetchone()
         if existing:
+            # A -> B -> A is a new transition, never a pointer back to an old
+            # delivery, decision or follow-up. Bind this occurrence to B.
             self._read(existing)
-            return dict(existing)
+            body = self._body(report)
+            body["restored_after"] = previous["report_id"]
+            report = {**body, "report_hash": content_hash(body)}
         rid = new_id("rreport")
         db.execute(
             "INSERT INTO research_report_versions VALUES(?,?,?,?,?,?,?,?,?)",
@@ -672,8 +729,8 @@ class ResearchReportStore:
         current = self._head(db, tid)["report_id"] == q["report_id"]
         terminal = topic["status"] in {"withdrawn", "completed", "evolving"}
         if current and not terminal and decision in (None, "select_for_research"):
-            live = self._live(db, topic, settings)
-            current = live["report_hash"] == report["report_hash"]
+            live = self._live(db, topic, settings, local_only=decision is None)
+            current = self._matches(report, live)
             if not current and decision is None:
                 self._save(db, live, stamp)
         used = db.execute(
@@ -758,50 +815,91 @@ class ResearchReportStore:
         )
         return dict(sequence=cursor.lastrowid, **payload)
 
+    @contextmanager
+    def maintenance(self, db: Any, tid: str, now: str) -> Iterator[None]:
+        """Roll back only a recoverable item. The enclosing writer owns commit."""
+        if not topic_policy.available(db, 140):
+            yield
+            return
+        db.execute("SAVEPOINT report_item")
+        try:
+            yield
+        except _LOCAL_FAILURES as error:
+            db.execute("ROLLBACK TO report_item")
+            reason = (
+                "archive_unavailable"
+                if isinstance(error, ArchiveUnavailableError)
+                else "plan_binding"
+            )
+            retry = datetime.fromisoformat(now) + timedelta(hours=2)
+            db.execute(
+                """INSERT INTO research_report_holds(
+                subject_id,topic_id,reason,attempts,failed_at,retry_at)
+                VALUES(?,?,?,1,?,?) ON CONFLICT(subject_id,topic_id) DO UPDATE SET
+                reason=excluded.reason,attempts=attempts+1,failed_at=excluded.failed_at,
+                retry_at=excluded.retry_at""",
+                (self.subject_id, tid, reason, now, retry.isoformat()),
+            )
+        db.execute("RELEASE report_item")
+
+    def maintenance_holds(self) -> list[dict[str, Any]]:
+        """Private, subject-scoped diagnostics. Never persist query text or exceptions."""
+        with self.database.read_transaction() as db:
+            if not topic_policy.available(db, 140):
+                return []
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT topic_id,reason,attempts,failed_at,retry_at FROM research_report_holds "
+                    "WHERE subject_id=? ORDER BY failed_at DESC,topic_id LIMIT 64",
+                    (self.subject_id,),
+                )
+            ]
+
     def refresh_next(self, db: Any, settings: CognitionSettings, now: str) -> None:
-        """Rotate through previously compared topics, including pre-migration ones."""
+        """Rotate through compared topics. Only a full rebuild can release a hold."""
         from .topic_system import ResearchTopicStore
 
         if not available(db):
             return
+        holds = topic_policy.available(db, 140)
+        eligible = (
+            """ AND NOT EXISTS (SELECT 1 FROM research_report_holds h
+            WHERE h.subject_id=l.subject_id AND h.topic_id=l.topic_id
+            AND julianday(h.retry_at)>julianday(:now))"""
+            if holds
+            else ""
+        )
         cursor = db.execute(
             "SELECT last_topic FROM research_report_cursor WHERE subject_id=?", (self.subject_id,)
         ).fetchone()
         for start in [cursor[0], ""] if cursor else [""]:
             row = db.execute(
-                "SELECT topic_id FROM research_topic_links WHERE subject_id=? "
-                "AND link_type='hypothesis' AND topic_id>? ORDER BY topic_id LIMIT 1",
-                (self.subject_id, start),
+                "SELECT topic_id FROM research_topic_links l WHERE subject_id=:subject "
+                "AND link_type='hypothesis' AND topic_id>:start "
+                + eligible
+                + " ORDER BY topic_id LIMIT 1",
+                dict(subject=self.subject_id, start=start, now=now),
             ).fetchone()
             if row:
                 break
         if not row:
             return
         tid = row[0]
-        topic = ResearchTopicStore(self.database, self.subject_id)._get(db, tid)
-        live = self._live(db, topic, settings)
-        head = self._head(db, tid)
-        old = self._read(head) if head else {}
-        # Do not generate a new delivery for every planner call or passing thought.
-        # Admission of a new pair temporarily hides the previous comparison.
-        # This alone is not evidence of a correction or a request for more work.
-        transient = topic["status"] == "gathering" and not live["invalidated_events"]
-        if (
-            live["history"]
-            and not transient
-            and any(
-                live[k] != old.get(k)
-                for k in (
-                    "history",
-                    "sources",
-                    "status",
-                    "topic_revision",
-                    "interest_context",
-                    "follow_on_topics",
+        with self.maintenance(db, tid, now):
+            topic = ResearchTopicStore(self.database, self.subject_id)._get(db, tid)
+            head = self._head(db, tid)
+            old = self._read(head) if head else None
+            live = self._live(db, topic, settings)
+            # Admitting a new pair temporarily hides the previous comparison.
+            transient = topic["status"] == "gathering" and not live["invalidated_events"]
+            if live["history"] and not transient and (not old or not self._matches(old, live)):
+                self._save(db, live, now)
+            if holds:
+                db.execute(
+                    "DELETE FROM research_report_holds WHERE subject_id=? AND topic_id=?",
+                    (self.subject_id, tid),
                 )
-            )
-        ):
-            self._save(db, live, now)
         db.execute(
             "INSERT INTO research_report_cursor VALUES(?,?) ON CONFLICT(subject_id) "
             "DO UPDATE SET last_topic=excluded.last_topic",
@@ -820,7 +918,7 @@ class ResearchReportStore:
         topic = ResearchTopicStore(self.database, self.subject_id)._get(db, topic_id)
         if topic["status"] != "candidate":
             return
-        live = self._live(db, topic, settings)
+        live = self._live(db, topic, settings, local_only=False)
         if (
             live["status"] != "reviewed"
             or not live["history"]
@@ -842,7 +940,7 @@ class ResearchReportStore:
         saved = self._save(db, live, stamp)
         rid = saved["report_id"]
         report = self._read(saved)
-        if report != live or self._head(db, live["topic_id"])["report_id"] != rid:
+        if not self._matches(report, live) or self._head(db, live["topic_id"])["report_id"] != rid:
             return
         # _live rebuilt all citations inside this same transaction.
         self._record_delivery(db, rid, {**report, "report_id": rid}, _NOTEBOOK_CRITERIA, stamp)
@@ -885,7 +983,7 @@ class ResearchReportStore:
             return
         self.checked_receipt(receipt, report)
         topic = ResearchTopicStore(self.database, self.subject_id)._get(db, parent)
-        if self._live(db, topic, CognitionSettings())["report_hash"] != report["report_hash"]:
+        if not self._matches(report, self._live(db, topic, CognitionSettings())):
             return
         self._queue_followups(db, rid, report, stamp)
         row = db.execute(
@@ -899,6 +997,7 @@ class ResearchReportStore:
             "admit",
             "Selected after two fresh distinct readings within the inquiry backlog limit.",
             stamp,
+            local_only=True,
         )
 
     @staticmethod
@@ -1004,13 +1103,14 @@ class ResearchReportStore:
             ).fetchone()
         )
 
-    def _require_current(self, db: Any, rid: str, report: dict[str, Any]) -> None:
+    def _require_current(
+        self, db: Any, rid: str, report: dict[str, Any], *, local_only: bool = False
+    ) -> None:
         from .topic_system import ResearchTopicStore
 
         topic = ResearchTopicStore(self.database, self.subject_id)._get(db, report["topic_id"])
-        if (
-            self._head(db, report["topic_id"])["report_id"] != rid
-            or self._live(db, topic, CognitionSettings())["report_hash"] != report["report_hash"]
+        if self._head(db, report["topic_id"])["report_id"] != rid or not self._matches(
+            report, self._live(db, topic, CognitionSettings(), local_only=local_only)
         ):
             raise IntegrityError("report is no longer current")
 
@@ -1075,7 +1175,14 @@ class ResearchReportStore:
             return self._decide_connection(db, followup_id, decision, reason, stamp)
 
     def _decide_connection(
-        self, db: Any, followup_id: str, decision: str, reason: str, stamp: str
+        self,
+        db: Any,
+        followup_id: str,
+        decision: str,
+        reason: str,
+        stamp: str,
+        *,
+        local_only: bool = False,
     ) -> dict[str, Any]:
         row = db.execute(
             "SELECT * FROM research_report_followups WHERE subject_id=? AND followup_id=?",
@@ -1095,7 +1202,7 @@ class ResearchReportStore:
                     (row["report_id"],),
                 ).fetchone()
             )
-            self._require_current(db, row["report_id"], parent)
+            self._require_current(db, row["report_id"], parent, local_only=local_only)
             delivery = db.execute(
                 "SELECT * FROM research_report_deliveries WHERE subject_id=? "
                 "AND report_id=? ORDER BY rowid LIMIT 1",
@@ -1166,53 +1273,116 @@ class ResearchReportStore:
             receipt = self.checked_receipt(row, report)
             return dict(row, acceptance=receipt)
 
+    @staticmethod
+    def _unheld(db: Any) -> str:
+        if not topic_policy.available(db, 140):
+            return ""
+        return """ AND NOT EXISTS (SELECT 1 FROM research_report_holds h
+                WHERE h.subject_id=q.subject_id AND h.topic_id=q.topic_id) """
+
     def review_due(self, db: Any, settings: CognitionSettings, now: str) -> None:
         if not available(db):
             return
         rows = db.execute(
-            """SELECT q.request_id FROM research_report_reassessments q
+            """SELECT q.request_id,q.topic_id FROM research_report_reassessments q
             LEFT JOIN research_report_decisions d ON d.sequence=(SELECT max(sequence)
             FROM research_report_decisions WHERE request_id=q.request_id)
             WHERE q.subject_id=? AND (q.status='pending' OR (q.status='deferred' AND
-            (d.sequence IS NULL OR julianday(d.decided_at)<=julianday(?)-2)))
-            ORDER BY coalesce(d.decided_at,q.created_at),q.request_id LIMIT 2""",
+            (d.sequence IS NULL OR julianday(d.decided_at)<=julianday(?)-2)))"""
+            + self._unheld(db)
+            + " ORDER BY coalesce(d.decided_at,q.created_at),q.request_id LIMIT 2",
             (self.subject_id, now),
         ).fetchall()
-        for row in rows:
-            self.decide(db, row[0], settings, now)
+        for request, tid in rows:
+            with self.maintenance(db, tid, now):
+                self.decide(db, request, settings, now)
 
     def selected(self, db: Any, settings: CognitionSettings) -> list[dict[str, Any]]:
-        if not available(db):
-            return []
+        return self.selection_page(db, settings)[0]
+
+    def selection_page(
+        self, db: Any, settings: CognitionSettings
+    ) -> tuple[list[dict[str, Any]], list[int]]:
+        """Read one bounded circular page. No write on preview, trim or model failure."""
         from .topic_system import ResearchTopicStore
 
-        result = []
-        for row in db.execute(
-            """SELECT q.request_id,q.topic_id FROM research_report_reassessments q
-            JOIN research_report_decisions d ON d.request_id=q.request_id
+        if not available(db):
+            return [], []
+        rotating = topic_policy.available(db, 140)
+        cursor = (
+            db.execute(
+                "SELECT last_sequence FROM research_reassessment_cursor WHERE subject_id=?",
+                (self.subject_id,),
+            ).fetchone()
+            if rotating
+            else None
+        )
+        # Drive the keyset scan by the sequence primary key. Starting with the
+        # request queue would re-sort every eligible head before applying LIMIT.
+        query = """SELECT q.request_id,q.topic_id,d.sequence FROM research_report_decisions d
+            CROSS JOIN research_report_reassessments q ON q.request_id=d.request_id
             JOIN research_report_versions v ON v.report_id=q.report_id AND v.subject_id=q.subject_id
             JOIN research_topics t ON t.topic_id=q.topic_id AND t.subject_id=q.subject_id
-            WHERE q.subject_id=? AND d.decision='select_for_research'
+            WHERE q.subject_id=:subject AND d.decision='select_for_research'
+            AND d.sequence=(SELECT max(sequence) FROM research_report_decisions
+                WHERE request_id=q.request_id)
             AND t.current_revision=v.topic_revision
             AND v.rowid=(SELECT max(rowid) FROM research_report_versions
-            WHERE subject_id=q.subject_id AND topic_id=q.topic_id)
-            ORDER BY d.sequence DESC LIMIT 4""",
-            (self.subject_id,),
+            WHERE subject_id=q.subject_id AND topic_id=q.topic_id)""" + self._unheld(db)
+        result = []
+        positions: list[int] = []
+        last = None
+        scanned = 0
+        topics = ResearchTopicStore(self.database, self.subject_id)
+        for window in (
+            (" AND d.sequence<:position", " AND d.sequence>=:position") if cursor else ("",)
         ):
-            _, report, _ = self._request(db, row[0])
-            topic = ResearchTopicStore(self.database, self.subject_id)._get(db, row[1])
-            if self._live(db, topic, settings)["report_hash"] == report["report_hash"]:
-                result.append(
-                    dict(
-                        topic_id=row[1],
-                        request_id=row[0],
-                        goal_ids=report["goals"],
-                        question=topic["question"][:200],
-                        invalidated_count=len(report["invalidated_events"]),
-                        status="needs independent review; not evidence or authorization",
+            rows = db.execute(
+                query + window + " ORDER BY d.sequence DESC LIMIT :limit",
+                dict(
+                    subject=self.subject_id,
+                    position=cursor[0] if cursor else None,
+                    limit=_SCAN_LIMIT - scanned,
+                ),
+            )
+            for rid, tid, sequence in rows:
+                scanned += 1
+                last = sequence if rotating else None
+                _, report, _ = self._request(db, rid)
+                topic = topics._get(db, tid)
+                try:
+                    live = self._live(db, topic, settings)
+                except _LOCAL_FAILURES:
+                    # Read-only preview: the rotating writer records/retries the hold.
+                    continue
+                if self._matches(report, live):
+                    if rotating:
+                        positions.append(sequence)
+                    result.append(
+                        dict(
+                            topic_id=tid,
+                            request_id=rid,
+                            goal_ids=report["goals"],
+                            question=topic["question"][:200],
+                            invalidated_count=len(report["invalidated_events"]),
+                            status="needs independent review; not evidence or authorization",
+                        )
                     )
-                )
-        return result
+                    if len(result) == _OUTPUT_LIMIT:
+                        return result, positions
+            if scanned >= _SCAN_LIMIT:
+                break
+        # If every item is stale, progress past the entire window anyway.
+        if not positions and last is not None:
+            positions.append(last)
+        return result, positions
+
+    def advance_selection(self, db: Any, sequence: int) -> None:
+        db.execute(
+            """INSERT INTO research_reassessment_cursor VALUES(?,?)
+            ON CONFLICT(subject_id) DO UPDATE SET last_sequence=excluded.last_sequence""",
+            (self.subject_id, sequence),
+        )
 
 
 def available(db: Any) -> bool:

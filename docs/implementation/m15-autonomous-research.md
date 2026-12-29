@@ -393,3 +393,36 @@ true, or that explicit `related` links provide general semantic retrieval. It ad
 counter-search, model call, goal transition, resource increase or belief write. Production
 knowledge quality and live-instance historical outcomes still require separate operational
 evidence.
+
+
+## Report currency, reassessment rotation and recovery
+
+A v1 snapshot keeps its complete content hash, including the search log. The live
+private dossier shows current query and reading status. That log alone is context:
+it cannot change the judgment, invalidate a receipt or create another version.
+Every other substantive field, including the text, citations, source state, claim
+revisions, interests and topic links, participates in currency checks. External
+snapshots must match the live artifact exactly or match the verified, still-current
+stored head exactly. Historical deliveries remain verifiable against their original
+version; verification is not permission to reuse a superseded judgment. A return to
+an earlier identical body after an intervening version records `restored_after`
+(the previous head ID) in the new hash instead of reusing an old decision.
+
+Starting at schema 140, ordinary goal governance scans at most 16 selected requests
+and supplies at most four live items. It advances the subject-local position in the
+same transaction as a new governance record. Tail trimming advances through the
+retained prefix, or one candidate if all were trimmed. An entirely stale window
+advances past the last checked request. Isolated reviews, previews, retries before
+commit and failed transactions do not move the position. These optional items grant
+no eligibility, actions, budget or permissions.
+
+Agenda maintenance uses one savepoint per report, due decision or dependent
+follow-up. A temporarily unavailable archive or a verified plan whose goal/query
+binding disagrees rolls back that item only. `ResearchReportStore.maintenance_holds()`
+returns up to 64 recent outstanding holds for that subject, including reason,
+attempts and retry time, without raw exceptions or search text. Held topics are
+excluded from automatic selection and review follow-ups. After two hours the
+ordinary topic rotation can retry the full rebuild; only success clears the hold.
+Automated refresh and selection use local archive reads only. Database failures,
+invalid hashes, authentication failures and unexpected exceptions still stop the
+transaction. On older schemas the new state is neither read nor written.

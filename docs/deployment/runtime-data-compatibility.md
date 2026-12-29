@@ -8,7 +8,7 @@ version or matching schema numbers alone.
 
 ## Runtime and database boundary
 
-The current source tree has package version `0.1.0` and schema ceiling `139`.
+The current source tree has package version `0.1.0` and schema ceiling `140`.
 The schema ceiling and migration list are defined in
 [`src/noyra/core/schema/base.py`](../../src/noyra/core/schema/base.py) and
 [`src/noyra/core/schema/migrations.py`](../../src/noyra/core/schema/migrations.py).
@@ -26,6 +26,7 @@ The schema ceiling and migration list are defined in
 | A build whose schema ceiling is `133` | Migration `131 → 132` adds private research topics, revision history and evidence references. `132 → 133` adds private topic lineage. Neither promotes an existing goal. | Verify an encrypted pre-upgrade backup. Rollback requires restoring that matching image, not just changing the executable. |
 | A build whose schema ceiling is `138` | Versions 134–138 add revision evidence, versioned reports, reassessment decisions, deliveries and follow-up records. | Restore the pre-upgrade image with its matching executable for rollback. |
 | A build whose schema ceiling is `139` | Adds one optional discovery position row per subject. No topic, identity, receipt or archived content is rewritten. Positions only guide sampling; they are not evidence. | Verify the encrypted backup before migration. Restore the matching image and executable for rollback. |
+| A build whose schema ceiling is `140` | Adds subject-scoped reassessment positions and retry holds. No report, decision or historical receipt is rewritten. | Verify an encrypted backup before migration. Restore the pre-upgrade image and matching executable for rollback. |
 
 These runtime classes may report package version `0.1.0`; the table therefore uses
 the schema ceiling, not the package version, to distinguish them. The `124 → 125`

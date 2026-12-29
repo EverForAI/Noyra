@@ -124,6 +124,7 @@ _GROUPS: dict[str, str] = {
     research_report_versions research_report_reassessments research_report_cursor
     research_report_diffs research_report_decisions research_report_deliveries
     research_discovery_cursor research_report_followups
+    research_reassessment_cursor research_report_holds
     world_claim_revision_evidence world_claim_revisions world_claims
     world_feed_seen world_poll_state
     world_source_revisions world_sources

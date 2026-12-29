@@ -873,6 +873,81 @@ class IntrinsicThoughtTestCase(unittest.IsolatedAsyncioTestCase):
                 db.execute("SELECT max(current_revision) FROM world_claims").fetchone()[0], 1
             )
 
+    async def test_search_context_does_not_orphan_a_live_delivery(self: Self) -> None:
+        from noyra.cognition import topic_evidence
+        from noyra.cognition.topic_system import ResearchTopicStore
+
+        thought, provider, _ = await self._automatic_comparison("Control measurement")
+        store = ResearchTopicStore(self.kernel.database, self.subject_id)
+        (parent,) = store.list()
+        (version,) = store.report_versions(parent.topic_id)
+        original = store.dossier(parent.topic_id, self.settings())["research_report"]
+        dossier = topic_evidence.dossier
+        for status in ("pending", "analyzed", "pending"):
+            with patch.object(
+                topic_evidence,
+                "dossier",
+                side_effect=lambda *a, status=status: {
+                    **dossier(*a),
+                    "recent_plans": [{"run": "new", "observations": [{"status": status}]}],
+                },
+            ):
+                thought._refresh_agenda()
+                changed = store.dossier(parent.topic_id, self.settings())["research_report"]
+                self.assertNotEqual(original["report_hash"], changed["report_hash"])
+                store.verify_report(parent.topic_id, self.settings(), original)
+                delivery = store.accept_research_delivery(
+                    version["report_id"], ("noyra-check/v1:distinct-content:2",)
+                )
+                store.verify_research_delivery(delivery["delivery_id"])
+                self.assertEqual(store.snapshot_report(parent.topic_id, self.settings()), version)
+                self.assertEqual(store.report_versions(parent.topic_id), [version])
+                self.assertFalse(store.pending_report_reassessments())
+                forged = {**original, "search_history": [{"run": "forged"}]}
+                forged.pop("report_hash")
+                forged["report_hash"] = content_hash(forged)
+                with self.assertRaises(IntegrityError):
+                    store.verify_report(parent.topic_id, self.settings(), forged)
+        self.assertEqual(len(provider.requests), 2)
+
+    async def test_unavailable_report_does_not_block_discovery_or_admit_a_child(self: Self) -> None:
+        from noyra.cognition.research_report import ResearchReportStore
+        from noyra.cognition.topic_system import ResearchTopicStore
+        from noyra.core.errors import ArchiveUnavailableError
+
+        thought, provider, _ = await self._automatic_comparison("Control measurement")
+        store = ResearchTopicStore(self.kernel.database, self.subject_id)
+        (parent,) = store.list()
+        reports = ResearchReportStore(self.kernel.database, self.subject_id)
+        self.record_reading("other", "ocean salinity control")
+        with (
+            patch(
+                "noyra.cognition.research_report._citation",
+                side_effect=ArchiveUnavailableError("not local"),
+            ) as citation,
+            patch.object(
+                thought, "_agenda_candidates", wraps=thought._agenda_candidates
+            ) as discover,
+        ):
+            thought._refresh_agenda()
+            thought._refresh_agenda()
+            self.assertEqual(discover.call_count, 2)
+            self.assertEqual(citation.call_count, 1)
+            self.assertTrue(citation.call_args.kwargs["local_only"])
+        (hold,) = reports.maintenance_holds()
+        self.assertEqual(hold["topic_id"], parent.topic_id)
+        self.assertEqual(hold["reason"], "archive_unavailable")
+        self.assertFalse(store.research_followups())
+        self.assertEqual(len(store.list()), 1)
+        self.clock_value = hold["retry_at"]
+        thought._refresh_agenda()
+        thought._refresh_agenda()
+        self.assertFalse(reports.maintenance_holds())
+        (followup,) = store.research_followups()
+        self.assertEqual(followup["status"], "admitted")
+        self.assertEqual(len(provider.requests), 2)
+        self.assertEqual(store.verify_integrity(), 2)
+
     async def test_explicit_deferral_survives_fresh_readings(self: Self) -> None:
         from noyra.cognition.topic_system import ResearchTopicStore
 

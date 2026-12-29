@@ -106,6 +106,10 @@ def planner_brief(
     )
 
 
+class PlanBindingError(IntegrityError):
+    """An otherwise verified run does not describe the linked topic goal/query."""
+
+
 def recent_plans(db: Any, subject: str, goal: str) -> list[dict[str, Any]]:
     from .research import AutonomousResearch
 
@@ -123,7 +127,7 @@ def recent_plans(db: Any, subject: str, goal: str) -> list[dict[str, Any]]:
             plan.get("goal_id") != goal
             or content_hash(plan.get("query") or "") != row["query_hash"]
         ):
-            raise IntegrityError("topic plan binding mismatch")
+            raise PlanBindingError("topic plan binding mismatch")
         observations = []
         for receipt in readings or []:
             oid = receipt["observation_id"]

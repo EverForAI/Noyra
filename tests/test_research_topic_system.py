@@ -4,6 +4,8 @@ import sqlite3
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -102,8 +104,6 @@ def test_normalization_keeps_distinct_questions_distinct() -> None:
 
 
 def test_topic_lineage_is_conservative_and_atomic() -> None:
-    from unittest.mock import patch
-
     temp, kernel = case()
     try:
         db = kernel.database
@@ -159,10 +159,8 @@ def test_topic_lineage_is_conservative_and_atomic() -> None:
         temp.cleanup()
 
 
-@pytest.mark.parametrize("version", [131, 132, 135, 137, 138])
+@pytest.mark.parametrize("version", [131, 132, 135, 137, 138, 139])
 def test_topic_migration_rollback_and_retry(tmp_path: Path, version: int) -> None:
-    from unittest.mock import patch
-
     from noyra.core import database
     from noyra.core.database import Database
     from noyra.core.identity import IdentityStore
@@ -344,7 +342,6 @@ def test_history_direction_needs_distinct_origins_and_shared_concepts(
     shared: bool, matched: bool, expected: bool
 ) -> None:
     from contextlib import closing
-    from unittest.mock import patch
 
     from noyra.cognition.research_history import _connections
 
@@ -523,3 +520,263 @@ def test_discovery_revisits_older_questions_and_readings_across_restarts(tmp_pat
         db.execute("UPDATE thought_agenda_items SET status='resolved' WHERE agenda_id=0")
         db.execute("UPDATE research_discovery_cursor SET parents=2,parked=2")
         assert follow_up(db, "s", now) is None
+
+
+def _report_queue(
+    db: Any, reports: ResearchReportStore, count: int, *, select: bool = True
+) -> dict[str, dict[str, Any]]:
+    """Real topics, queue, decision hashes and triggers; substitute only live evidence."""
+    from noyra.cognition.topic_system import ensure_topic_connection
+
+    topics = ResearchTopicStore(reports.database, reports.subject_id)
+    stamp = "2026-01-01T00:00:00+00:00"
+    settings = CognitionSettings(enabled=True)
+    snapshots = {}
+    for i in range(count):
+        tid = ensure_topic_connection(
+            db, reports.subject_id, f"How did measurement {i} change?", now=stamp
+        ).topic_id
+        topic = topics._get(db, tid)
+        live = reports._live(db, topic, settings)
+        live.pop("report_hash")
+        live.update(status="requires_reassessment", invalidated_events=[str(i)])
+        live["report_hash"] = content_hash(live)
+        snapshots[tid] = live
+        saved = reports._save(db, live, stamp)
+        if select:
+            request = db.execute(
+                "SELECT request_id FROM research_report_reassessments WHERE report_id=?",
+                (saved["report_id"],),
+            ).fetchone()[0]
+            with patch.object(reports, "_live", return_value=live):
+                reports.decide(
+                    db, request, settings, stamp, "select_for_research", "maintained interest"
+                )
+    return snapshots
+
+
+def _changed(report: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    body = {**report, **changes}
+    body.pop("report_hash")
+    return {**body, "report_hash": content_hash(body)}
+
+
+def test_reassessment_backfills_after_four_stale_heads() -> None:
+    temp, kernel = case()
+    try:
+        store = ResearchReportStore(kernel.database, "topic-test")
+        with kernel.database.transaction() as db:
+            snapshots = _report_queue(db, store, 5)
+        oldest = next(iter(snapshots))
+
+        def live(db: Any, topic: Any, settings: Any) -> dict[str, Any]:
+            saved = snapshots[topic["topic_id"]]
+            return (
+                saved
+                if topic["topic_id"] == oldest
+                else _changed(saved, invalidated_events=["different"])
+            )
+
+        with (
+            kernel.database.read_transaction() as db,
+            patch.object(store, "_live", side_effect=live),
+        ):
+            db.execute("PRAGMA query_only=ON")
+            assert [i["topic_id"] for i in store.selected(db, CognitionSettings())] == [oldest]
+    finally:
+        kernel.close()
+        temp.cleanup()
+
+
+def test_selection_rotation_survives_empty_pages_restart_and_rollback() -> None:
+    from noyra.core.database import Database
+    from noyra.core.errors import ArchiveUnavailableError
+
+    temp, kernel = case()
+    settings = CognitionSettings(enabled=True)
+    try:
+        database = kernel.database
+        reports = ResearchReportStore(database, "topic-test")
+        with database.transaction() as db:
+            snapshots = _report_queue(db, reports, 20)
+        tids = list(snapshots)
+        unavailable = set(tids[1:])
+
+        def live(db: Any, topic: Any, settings: Any) -> dict[str, Any]:
+            tid = topic["topic_id"]
+            if tid in unavailable:
+                raise ArchiveUnavailableError("unavailable")
+            return _changed(snapshots[tid], search_history=[{"run": "new"}])
+
+        with patch.object(ResearchReportStore, "_live", side_effect=live) as rebuild:
+            with pytest.raises(RuntimeError, match="interrupt"), database.transaction() as db:
+                page, positions = reports.selection_page(db, settings)
+                assert not page and rebuild.call_count == 16
+                reports.advance_selection(db, positions[-1])
+                raise RuntimeError("interrupt")
+            with database.transaction() as db:
+                assert reports.selection_page(db, settings) == (page, positions)
+                reports.advance_selection(db, positions[-1])
+            reopened = Database(database.path)
+            reports = ResearchReportStore(reopened, "topic-test")
+            with reopened.read_transaction() as db:
+                db.execute("PRAGMA query_only=ON")
+                assert [row["topic_id"] for row in reports.selected(db, settings)] == tids[:1]
+                assert not ResearchReportStore(reopened, "other").selected(db, settings)
+            unavailable.clear()
+            seen: list[str] = []
+            for _ in range(5):
+                with reopened.transaction() as db:
+                    page, positions = reports.selection_page(db, settings)
+                    assert len(page) == len(positions) == 4
+                    seen.extend(row["topic_id"] for row in page)
+                    reports.advance_selection(db, positions[-1])
+            assert len(set(seen)) == len(seen) == 20
+            with reopened.connection() as db:
+                for table in ("goals", "actions", "model_calls", "research_report_deliveries"):
+                    assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+                assert (
+                    db.execute("SELECT count(*) FROM research_report_decisions").fetchone()[0] == 20
+                )
+                assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                assert not db.execute("PRAGMA foreign_key_check").fetchall()
+    finally:
+        kernel.close()
+        temp.cleanup()
+
+
+def test_database_report_restoration_is_new_but_context_edits_are_not() -> None:
+    temp, kernel = case()
+    try:
+        reports = ResearchReportStore(kernel.database, "topic-test")
+        stamp = "2026-01-02T00:00:00+00:00"
+        with kernel.database.transaction() as db:
+            snapshots = _report_queue(db, reports, 1)
+            tid, original = next(iter(snapshots.items()))
+            first = reports._head(db, tid)
+            for field in (
+                "history",
+                "sources",
+                "goals",
+                "interest_context",
+                "topic_revision",
+                "follow_on_topics",
+                "topic_status",
+                "invalidated_events",
+                "text",
+            ):
+                assert not reports._matches(original, _changed(original, **{field: "changed"}))
+            changed = reports._save(db, _changed(original, invalidated_events=["different"]), stamp)
+            restored = reports._save(db, original, stamp)
+            assert restored["report_id"] != first["report_id"]
+            assert restored["supersedes_report_id"] == changed["report_id"]
+            with pytest.raises(IntegrityError, match="restoration binding"):
+                reports._read({**restored, "supersedes_report_id": first["report_id"]})
+            assert reports._save(db, original, stamp) == restored
+            assert (
+                reports._save(db, _changed(original, search_history=[{"query": "new"}]), stamp)
+                == restored
+            )
+            assert not reports.selected(db, CognitionSettings())
+            with pytest.raises(IntegrityError, match="hash mismatch"):
+                reports._read(
+                    {
+                        **restored,
+                        "report_json": restored["report_json"].replace(
+                            '"search_history":[]', '"search_history":[1]'
+                        ),
+                    }
+                )
+        assert len(reports.versions(tid)) == 3
+        assert len(reports.diffs(tid)) == 2
+        assert len(reports.pending_reassessments()) == 2
+    finally:
+        kernel.close()
+        temp.cleanup()
+
+
+def test_report_hold_is_topic_local_and_pending_work_recovers() -> None:
+    from noyra.cognition.topic_evidence import PlanBindingError
+    from noyra.core.database import Database
+    from noyra.core.errors import ArchiveAuthenticationError
+
+    temp, kernel = case()
+    try:
+        database = kernel.database
+        reports = ResearchReportStore(database, "topic-test")
+        settings = CognitionSettings(enabled=True)
+        now = "2026-01-01T00:00:00+00:00"
+        later = "2026-01-01T02:00:00+00:00"
+        with database.transaction() as db:
+            snapshots = _report_queue(db, reports, 3, select=False)
+            topics = ResearchTopicStore(database, "topic-test")
+            for tid in snapshots:
+                topics._insert_link(db, tid, "hypothesis", tid, "compared")
+            bad = db.execute(
+                "SELECT topic_id FROM research_report_reassessments ORDER BY request_id LIMIT 1"
+            ).fetchone()[0]
+
+        def live(
+            conn: Any, topic: Any, settings: Any, *, local_only: bool = True
+        ) -> dict[str, Any]:
+            assert local_only
+            tid = topic["topic_id"]
+            if tid == bad:
+                reports._save(conn, _changed(snapshots[tid], invalidated_events=["partial"]), now)
+                raise PlanBindingError("private query")
+            return snapshots[tid]
+
+        with patch.object(reports, "_live", side_effect=live):
+            with pytest.raises(RuntimeError, match="interrupt"), database.transaction() as db:
+                reports.review_due(db, settings, now)
+                raise RuntimeError("interrupt")
+            assert reports.maintenance_holds() == []
+            with database.transaction() as db:
+                reports.review_due(db, settings, now)
+                reports.review_due(db, settings, now)
+                assert (
+                    db.execute("SELECT count(*) FROM research_report_decisions").fetchone()[0] == 2
+                )
+                assert (
+                    db.execute("SELECT count(*) FROM research_report_versions").fetchone()[0] == 3
+                )
+                assert not db.execute("SELECT * FROM research_report_diffs").fetchall()
+        reports = ResearchReportStore(Database(database.path), "topic-test")
+        assert reports.maintenance_holds() == [
+            dict(topic_id=bad, reason="plan_binding", attempts=1, failed_at=now, retry_at=later)
+        ]
+        assert not ResearchReportStore(database, "other").maintenance_holds()
+        with patch.object(reports, "_live", side_effect=live), database.transaction() as db:
+            for _ in range(3):
+                reports.refresh_next(db, settings, now)
+            reports.review_due(db, settings, now)
+        assert reports.maintenance_holds()[0]["attempts"] == 1
+        for error in (
+            ArchiveAuthenticationError("bad archive"),
+            IntegrityError("hash mismatch"),
+            sqlite3.OperationalError("disk"),
+        ):
+            with (
+                pytest.raises(type(error)),
+                patch.object(reports, "_live", side_effect=error),
+                database.transaction() as db,
+            ):
+                reports.refresh_next(db, settings, later)
+        with (
+            patch.object(
+                reports,
+                "_live",
+                side_effect=lambda db, topic, settings, **kwargs: snapshots[topic["topic_id"]],
+            ),
+            database.transaction() as db,
+        ):
+            for _ in range(3):
+                reports.refresh_next(db, settings, later)
+            reports.review_due(db, settings, later)
+            reports.review_due(db, settings, later)
+            assert db.execute("SELECT count(*) FROM research_report_decisions").fetchone()[0] == 3
+            assert db.execute("SELECT count(*) FROM research_report_versions").fetchone()[0] == 3
+        assert reports.maintenance_holds() == []
+    finally:
+        kernel.close()
+        temp.cleanup()

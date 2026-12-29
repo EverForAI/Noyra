@@ -188,6 +188,9 @@ def _review_questions(
         AND NOT EXISTS (SELECT 1 FROM research_topic_edges b WHERE b.subject_id=t.subject_id
         AND b.kind='related' AND b.reason='review follow-up' AND
         (b.source_id=t.topic_id OR b.target_id=t.topic_id))"""
+    if topic_policy.available(db, 140):
+        query += """ AND NOT EXISTS (SELECT 1 FROM research_report_holds h
+            WHERE h.subject_id=t.subject_id AND h.topic_id=t.topic_id)"""
     recent = db.execute(query + " ORDER BY updated_at DESC,topic_id LIMIT 8", (subject,)).fetchall()
     revisit = pages.scan("reviews", query, (subject,), "t.rowid", 2)
     ordered = revisit + recent if pages.positions["turn"] == 3 else recent + revisit
