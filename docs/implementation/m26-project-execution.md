@@ -48,6 +48,12 @@ to project-level prose. Examples:
   `knowledge_collection` requires at least two distinct content hashes among
   accepted readings without injection signals (threshold 1-12). Duplicate
   copies count once. Different content is not proof of independent authorship.
+- `noyra-check/v2:source-separation:2` is opt-in for those same reading outputs.
+  At least two accepted usable readings need distinct sources, observations and
+  contents, complete hash-matching archive text (currently at most 1,200 characters),
+  primary-document signals as defined below and no detected dependency between
+  them. The measurement is 2 for a qualifying pair, not a publisher count. This
+  tests reading evidence, never a hypothesis, conclusion or software behavior.
 - `noyra-check/v1:contains:index.html:Measured prototype` for
   `software_prototype` looks for the case-sensitive UTF-8 literal in that
   exact logical output file. Use a normalized relative path and at least
@@ -57,7 +63,8 @@ to project-level prose. Examples:
   covering every output; none of these runs generated code.
 
 New successful deliveries of these three types use `project-execution/v4`.
-The validator stores `noyra-delivery/v1` under `acceptance.validator.delivery`:
+The validator stores `noyra-delivery/v1` (v2 for contracts including source
+separation) under `acceptance.validator.delivery`:
 measurement scope, phase criteria digest, measurements, and zero-based
 `passed_indices` and `unmeasured_indices`. The enclosing receipt binds the
 artifact and evidence hashes. Old v2/v3 successes need no backfill. A failed
@@ -169,7 +176,8 @@ transitions into dispute separately from rewrites and retractions.
 
 Schema 137 adds `research_report_deliveries`. A report can be accepted only when
 it is a current `reviewed` report with non-invalidated cited observations and
-precommitted `noyra-check/v1:distinct-content:N` criteria. The acceptance receipt
+explicit criteria (`noyra-check/v1:distinct-content:N` or the report-level
+v2 rules below). The acceptance receipt
 contains the report hash, criteria hash, measured distinct content count, cited
 source count, and an acceptance hash. It is idempotent for the same report and
 criteria and is append-only.
@@ -181,9 +189,64 @@ self-reports, or prose-only criteria cannot pass.
 
 When a project execution includes `report_delivery_id` in its evidence, the
 project execution validator additionally checks that the delivery is present,
-untampered, hash-consistent, and bound to the research goal. This is an
+bound to the same subject, topic and research goal, and reconstructs the
+acceptance from the hashed report version rather than trusting a reported score. This is an
 optional stronger gate and does not change historical v2/v3 executions.
 
+
+### Document screening and optional report grades
+
+A new cited version freezes `origin-screen/v1` inside the report hash. Screening
+uses the canonical observation URL, at most the first 4,096 characters of each
+already loaded body and up to three comparisons. It records fingerprints and
+pairwise dependency signals, not additional raw labels or URLs. Signals include
+same host, normalized organization names, DOI overlap, original-source links
+and near copies (at least 24 distinct five-token shingles per text, at least 80%
+coverage of the smaller set). Matching ignores case and normalizes Unicode;
+original links ignore query and fragment. Shared citations and site boilerplate
+can cause false positives. Translations, deep rewrites and undisclosed common
+ownership can escape the screen. No external URL or registry is queried.
+
+A primary-document signal requires a complete body within that bound, sufficient
+text, one named research institution, distinct labelled study and dataset DOIs,
+no reprint signal and bounded metadata. Examples of recognized fields include
+`Research institution:`, `Study DOI:`, `Dataset DOI:`, `Publisher:` and `Source:`.
+They are untrusted page declarations, not verified identities or DOI registrations.
+A different hostname or absence of a detected dependency alone is insufficient.
+
+Report contracts can request minimum grades. L1 and L2 apply to the version;
+L3 and L4 must specify an existing hypothesis slot A, B or C. Examples:
+
+- `noyra-check/v2:evidence-level:L1`: reviewed materials with bound citations.
+- `noyra-check/v2:evidence-level:L2`: comparison of different content without
+  detected identical or near-copy bodies. A shared institution can still limit
+  this to L2. Comparison need not imply support.
+- `noyra-check/v2:evidence-level:L3:A`: two current supporting positions on
+  provisional A, no recorded counters or prior dispute for A in this cycle,
+  no competing provisional result, primary-document signals throughout, no
+  detected dependencies and current direct support for the underlying claims.
+  For a supporting claim with **both** basis and freshness unknown, a narrow
+  alternative checks a single complete `Measurement:` or equivalent labelled
+  line in the citation excerpt against the exact proposition, including ISO
+  date and numeric quantity with a recognized unit. Measurement date must be
+  no later than acquisition and within 30 UTC calendar days of the last review.
+  This is a literal match, separately counted, not a change to the claim or an
+  override of an indirect, stale, uncertain or opposing assessment.
+- `noyra-check/v2:evidence-level:L4:A`: additionally, the preceding comparison
+  supported A and specified another hypothesis verbatim as its falsifier. Two
+  new readings fetched after that review support A and both counter that rival,
+  which moves from untested to withdrawn. Repetition or merely intending to
+  search for counterevidence is insufficient. This checks the recorded comparison
+  process, not semantic validity, experimental replication or truth.
+
+V2 receipts bind recomputed per-slot findings and limits. Acceptance rebuilds
+current evidence; historical verification instead replays the frozen version.
+Loss of eligibility blocks new acceptance without erasing a prior receipt.
+Pre-screen versions are ungraded and cannot obtain a retrospective v2 receipt;
+their v1 hashes and comparisons remain usable. A new screen alone does not
+force an old report into reassessment. Automatic notebook delivery still uses
+v1 material coverage, with detected pairwise dependencies now blocking that
+automatic step. It never certifies L3 or L4 on behalf of a project.
 
 ## Follow-up question lifecycle after accepted research
 
@@ -243,7 +306,15 @@ can affect counts. Current topic states and reasons are not window totals.
   Vocabulary drift is not proof of a new discipline.
 * Comparisons are deduplicated by review call across retained reviewed reports;
   reconstructed acceptance receipts count each version once per window. Neither
-  metric certifies truth. Claim edits compare adjacent propositions; transitions
+  metric certifies truth. When results are available, `delivery_levels` splits
+  the same delivered versions by highest formation-time grade (L1 to L4 or
+  legacy) separately in both windows. Multiple contracts cannot multiply one
+  version in a window. These counts are not a count of verified conclusions.
+  If a supplemental grade for v1 material cannot be reconstructed, the whole
+  histogram is withheld (`limits.delivery_levels = unavailable`), not counted
+  as legacy or zero. The verified delivery and comparison totals remain visible.
+  A failed v2 receipt reconstruction still invalidates the results group.
+  Claim edits compare adjacent propositions; transitions
   to retracted are separate, potentially overlapping events. Interest dispositions
   are verified review entries, not an objective measure of motivation.
 * Unit cost uses all non-cancelled attempt costs for world cognition calls created
@@ -251,13 +322,33 @@ can affect counts. Current topic states and reasons are not window totals.
   successful calls. Missing prices, legacy or unsettled usage suppress the rate;
   estimates are labelled. This is neither a bill nor a whole-project cost.
 
-The shared observation deadline applies. Row caps are 512 for topics, links and
-claim changes, 2048 for reads and attempt joins, and 64 for report joins, interest
+The observer uses at most 40% of its 250 ms query budget for growth after
+required health checks and before optional diagnostics. Each group has a deadline,
+with part of the remaining time reserved for later groups. These are cooperative
+limits, not wall-clock guarantees. If health checks exhaust the budget the entire
+projection can be absent. `limits` distinguishes timeouts, row or payload caps and
+other unavailability. No previous successful group is substituted for a failed one.
+
+`inventory` counts retained topic rows by recorded state, without authenticating
+each row. `portfolio` separately checks the five current workload states and pause
+reasons. The two creation cohorts in `topics` no longer compete with all old topics
+for row slots. `volume` counts logical world calls, attempts, reviewed report versions
+and joined report rows over 60 days. These are input counts, not credited results
+or charges. Row caps are 512 each for recent topics, portfolio, links and claim
+changes, 2048 for reads and attempt joins, and 64 for report joins, interest
 reviews and exploration outcomes. Reports over 256 KiB exceed the display budget.
 A limited or unverifiable section yields no totals; it does not override service
 health. No raw reason, question, report, provider response or address is exposed.
 
 ### Evidence coverage and planner feedback
+
+`monthly` groups retained logical calls created in the last 30 days by task family
+and first reserved input tokens (up to 4096, above 4096, or unknown). Retries do
+not add samples. The window is half-open at the reported UTC millisecond cutoff.
+The denominator for structural success is successes plus failures. Structural
+errors are a subset of failures. Pending and unknown calls are separate. Fewer
+than 20 known outcomes in a bucket is flagged as a small sample. Input volume
+is not task difficulty, and this is not a monthly business-effect rate.
 
 The separate pipeline sample uses the most recent 100 logical calls across all
 purposes, not the monthly cohorts. A dispatched call has at least one attempt
@@ -300,15 +391,18 @@ counterexample was found.
 ### Operator research history
 
 The overview does not fetch research text on load. An explicit operator action
-reads `GET /api/v1/admin/research-history`. The catalog covers the 24 most
-recently updated topics, including paused and withdrawn work. `?ref=` selects
-one unambiguous entry from that same subject's current catalog. Refresh the
-catalog if the selected topic has aged out. This reference is not a credential.
+reads `GET /api/v1/admin/research-history`. The catalog returns up to 24 topics per
+page, including paused and withdrawn work. Pass `next_cursor` as `cursor` for
+the next page in descending update order, breaking ties by ascending topic ID.
+The cursor retains the original timestamp even if its anchor moves. Each request
+uses a fresh snapshot: a topic updated between requests may move to the front.
+Refresh the first page or open `ref` directly. It resolves one unambiguous topic
+within the same subject, not just the current page. It is not a credential.
 Read-only monitoring tokens cannot access the history. Hide the view before
 screen sharing; questions, hypothesis statements and interpretations are private.
 Leaving the overview, clearing the view or signing out invalidates pending reads.
 
-The detail view verifies up to 32 revisions, replays the latest agenda's
+The detail view verifies up to 32 revisions per page, replays the latest agenda's
 comparisons and checks their pinned claim versions. It labels superseded claims
 and separates historical from current comparisons. Interest is the latest
 matching verified interpretation in the 16-review sample, not external proof.
@@ -317,13 +411,28 @@ review. A direction hint requires different question vocabulary, at least two
 shared claim terms and no detected overlapping or repeated origins. This is a
 lexical lead, not a classification of disciplines or publisher independence.
 
-For the eight newest report versions, the earliest recorded delivery receipt per
-version is reconstructed. Costs are for linked calls only: recorded search plans
+Reports are read eight at a time. With `ref`, pass `next_revision` as `revision`
+and `next_report` as `report` to read earlier records independently. Both are
+exclusive positions; absent or null continuation fields mean no earlier page.
+Paging does not change the agenda cycle displayed. The earliest recorded delivery
+receipt per version is reconstructed. Private `evidence_review` displays the
+formation-time level and statement for each hypothesis, with limitations. The
+slot is joined within its own report version, not by array position or the
+latest agenda. The statement is not added to receipts or aggregate growth data.
+Missing or malformed
+grades are not promoted; legacy reports remain ungraded. The highest slot does
+not transfer to competing explanations. Costs are for linked calls only: recorded search plans
 with attributable decisions, world cognition of cited observations up to the
 last comparison, and comparison calls. Repeated call IDs count once within a
 version. Non-cancelled attempts include failed retries. Unknown pricing, missing
-links, the eight-plan cap and unpriced external searches prevent a complete
-linked total. Estimates are flagged. Subtotals are not marginal costs and must
+links, unsettled attempts and unpriced external searches prevent a complete
+linked total. The latest eight matching plans are selected before byte checks;
+unreadable plans are not replaced with older ones. The frozen report records
+omissions and whether a ninth plan existed. Either condition suppresses the total;
+exactly eight readable plans alone do not. Legacy snapshots with a linked goal
+but no coverage metadata cannot establish completeness. This frozen context
+does not itself invalidate a judgment or change a previous receipt. Estimates
+are flagged. No topic lifetime bill is inferred. Subtotals are not marginal costs and must
 not be added across reports. Non-model overhead and unrelated planning work are
 outside this measure. The query uses a separate query-only transaction with a
 one-second execution budget. No archive download, model request or state

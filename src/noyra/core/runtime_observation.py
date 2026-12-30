@@ -924,6 +924,21 @@ class RuntimeObserver:
             model_sample = result.get("model_sample")
             if isinstance(loop, dict) and isinstance(model_sample, dict):
                 loop["pending_calls"] = model_sample["pending_calls"]
+            # Give growth an independent slice before optional diagnostics. Do
+            # not extend the query deadline or displace required health checks.
+            if time.monotonic() < deadline and connection.in_transaction:
+                from noyra.cognition.growth import growth_snapshot
+
+                try:
+                    result["growth"] = growth_snapshot(
+                        connection,
+                        self.subject_id,
+                        now,
+                        min(deadline, time.monotonic() + QUERY_SECONDS * 0.4),
+                        manage_progress=True,
+                    )
+                finally:
+                    connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
             # Optional, last and within the original query budget. Missing legacy
             # tables, invalid receipts or timeouts must not erase loop health.
             try:
@@ -1020,10 +1035,6 @@ class RuntimeObserver:
                 TimeoutError,
             ):
                 pass  # Optional private counts are not service health or research progress.
-            if time.monotonic() < deadline and connection.in_transaction:
-                from noyra.cognition.growth import growth_snapshot
-
-                result["growth"] = growth_snapshot(connection, self.subject_id, now, deadline)
         except (OSError, sqlite3.Error, IntegrityError):
             # Incomplete queries never masquerade as zero usage or healthy state.
             pass

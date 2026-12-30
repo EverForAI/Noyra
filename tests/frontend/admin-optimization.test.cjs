@@ -1694,3 +1694,101 @@ test("research history is opt-in, escaped, cleared and bound to the newest reque
   pending[4].resolve({...catalog,detail});await loggedOut;
   assert.equal(nodes.get("#history-detail").innerHTML,"");
 });
+
+test("research navigation preserves separate cursors, rejects invalid response positions and clears stale pages", async () => {
+  const pending=[];
+  const {sandbox,nodes}=observationContext({request:path=>new Promise(resolve=>pending.push({path,resolve}))});
+  vm.runInContext(functionsBetween("function summaryRows(","const integerFormatter"),sandbox);
+  const ref="0123456789abcdef",cursor="3230."+ref,report="0000000000000001";
+  const catalog={format:"research-history/v1",items:[{ref,state:"active",question:"A"}],next_cursor:cursor};
+  const detail={question:"A",timeline:[],connections:[],reviews:[],next_revision:4,next_report:report,
+    reports:[{state:"reviewed",accepted_at:"t",cost:{known_microusd:{search:1,reading:2,review:3},
+      calls:1,attempts:1,estimated:0,missing:["search"],issues:["older_plans","oversize","unsettled"],total_microusd:null}}]};
+  const page=sandbox.loadResearchHistory("",cursor);
+  assert.equal(pending[0].path,"/api/admin/research-history?cursor="+cursor);
+  pending[0].resolve(catalog);await page;
+  const index=nodes.get("#history-index"),body=nodes.get("#history-detail");
+  assert.match(index.innerHTML,/返回最新课题.*下一页课题/);
+  const selection=sandbox.loadResearchHistory(ref,cursor,"36",report);
+  assert.equal(pending[1].path,`/api/admin/research-history?ref=${ref}&cursor=${cursor}&revision=36&report=${report}`);
+  pending[1].resolve({...catalog,detail});await selection;
+  assert.match(body.innerHTML,/更早的检索计划、超出读取上限、尚未结算/);
+  assert.match(body.innerHTML,/不可相加.*全生命周期费用未核算/);
+  assert.match(body.innerHTML,/data-revision="4" data-report="0000000000000001">更早的状态变化/);
+  assert.match(body.innerHTML,/data-revision="36".*更早的报告.*返回最新记录/);
+  const old=sandbox.loadResearchHistory(ref,cursor,4,report);
+  const newest=sandbox.loadResearchHistory();
+  pending[3].resolve({...catalog,items:[],next_cursor:null});await newest;
+  pending[2].resolve({...catalog,detail});await old;
+  assert.equal(body.innerHTML,"");assert.equal(index.innerHTML,"");
+  for (const bad of [{next_cursor:'" onclick="bad'}, {detail:{...detail,next_revision:[4]}},
+    {detail:{...detail,next_report:"not-a-reference"}}]) {
+    const request=sandbox.loadResearchHistory(ref);
+    pending.at(-1).resolve({...catalog,detail,...bad});await request;
+    assert.equal(body.innerHTML,"");assert.equal(index.innerHTML,"");
+    assert.match(nodes.get("#history-status").textContent,/无法核实/);
+  }
+});
+
+test("growth preserves recent cohorts on portfolio overflow and never treats unknown calls as failures", () => {
+  const {sandbox}=observationContext();
+  const bucket={calls:4,known:2,succeeded:1,failed:1,invalid_structure:1,unknown:1,pending:1,small_sample:true};
+  const end="2026-12-01T00:00:00Z";
+  const g={format:"growth/v1",as_of:end,portfolio:{status:"limited"},
+    inventory:{status:"ok",retained:514,recorded_states:{active:1,gathering:510,candidate:1,paused:1,deferred:1}},
+    topics:{status:"ok",new:[0,1],links:[1,2],recent:[],new_directions:null},
+    volume:{status:"ok",world_calls:1,attempts:2,versions:1,report_rows:3},
+    monthly:{status:"ok",start:"2026-11-01T00:00:00Z",end,input_threshold:4096,small_sample_below:20,
+      families:{sleep:{large:bucket}}},limits:{efficiency:"timeout"}};
+  const text=()=>JSON.stringify(sandbox.growthRows(g));
+  for (const hint of ["未逐条核实","1 / 510 / 1 / 1 / 1","统计上限","新建课题","0 → 1","本组查询超时",
+    "睡眠反思","1/2（50.0%）","样本不足","未知 1，未终结 1","非验收数"]) assert.ok(text().includes(hint),text());
+  bucket.known=3;
+  assert.doesNotMatch(text(),/50.0%|睡眠反思|无匹配调用/);
+  g.monthly.families={sleep:{invalid:bucket}};
+  assert.doesNotMatch(text(),/无匹配调用|invalid/);
+  g.monthly.families={};
+  assert.match(text(),/无匹配调用/);
+});
+
+
+test("research history keeps evidence scoped to one hypothesis, not the receipt", () => {
+  const {sandbox}=observationContext();
+  vm.runInContext(functionsBetween("function summaryRows(","const integerFormatter"),sandbox);
+  const at="2026-12-01T00:00:00Z";
+  const a={slot:"A",level:4,reasons:[]},b={slot:"B",level:2,reasons:["counterevidence"]};
+  const show=(patch={},state="reviewed")=>JSON.stringify(sandbox.historyRows({question:"Example",created_at:at,
+    timeline:[],reviews:[],connections:[],reports:[{at,state,revision:2,accepted_at:at,
+      evidence_review:{level:4,signals:[],findings:[a,b],...patch}}]}));
+  assert.match(show(),/假设 A","L4 .*假设 B","L2 .*存在反对证据/);
+  assert.match(show(),/历史交付（不等于结论成立）/);
+  const reordered=show({findings:[{...b,statement:"Higher tide"},{...a,statement:"Thermal drift"}]});
+  assert.match(reordered,/假设 B · Higher tide","L2 .*假设 A · Thermal drift","L4 /);
+  assert.doesNotMatch(show({findings:[{...a,statement:"x".repeat(241)},b]}),/xxx/);
+  assert.match(show({level:null,signals:["legacy"],findings:[]}),/旧版本未分级/);
+  assert.match(show({level:2,signals:["same_organization"],findings:[{...a,level:2},b]}),/相同机构署名/);
+  for (const text of [show({signals:["shared_identifier"]}),show({},"withdrawn"),show({findings:[a]}),
+      show({findings:[a,a]}),show({findings:[a,{...a,slot:"B"}]}),show({findings:[a,{...b,slot:"secret"}]}),
+      show({signals:["secret"]}),show({findings:[null,b]})]) {
+    assert.match(text,/形成时的证据等级","不可确认/);
+    assert.doesNotMatch(text,/secret|L4|最高等级/);
+    assert.match(text,/历史交付/);
+  }
+});
+
+test("delivery grades must reconcile separately with each period's version counts", () => {
+  const {sandbox}=observationContext();
+  const g={format:"growth/v1",as_of:"2026-12-01T00:00:00Z",
+    results:{status:"ok",comparisons:[1,3],deliveries:[1,2]},
+    delivery_levels:{L1:[0,0],L2:[0,1],L3:[0,0],L4:[0,1],legacy:[1,0]}};
+  const levels=()=>sandbox.growthRows(g).find(r=>r[0].includes("最高等级"))?.[1];
+  assert.equal(levels(),"0 / 0 / 0 / 0 / 1 → 0 / 1 / 0 / 1 / 0");
+  g.limits={delivery_levels:"unavailable"};
+  assert.equal(levels(),"分级暂不可读，交付统计仍有效");
+  assert.match(JSON.stringify(sandbox.growthRows(g)),/通过交付条件.*1 → 2/);
+  delete g.limits;
+  g.delivery_levels.L4=[1,0];
+  assert.equal(levels(),"暂不可读");
+  g.results.status="limited";
+  assert.equal(levels(),undefined);
+});

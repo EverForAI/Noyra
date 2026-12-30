@@ -490,6 +490,7 @@ scripts/run-ci-tests.py
 scripts/setup-ubuntu-single-disk-storage.sh
 scripts/unlock-ubuntu-single-disk-storage.sh
 scripts/upgrade-ubuntu-runner.sh
+scripts/verified-merge.py
 scripts/verify-cloud-security-results.py
 scripts/verify-committed.py
 scripts/verify-root-permission-results.py
@@ -567,6 +568,7 @@ src/noyra/cognition/reflection.py
 src/noyra/cognition/research.py
 src/noyra/cognition/research_behavior.py
 src/noyra/cognition/research_history.py
+src/noyra/cognition/research_quality.py
 src/noyra/cognition/research_reading.py
 src/noyra/cognition/research_report.py
 src/noyra/cognition/research_topics.py
@@ -1307,6 +1309,7 @@ tests/test_remote_acceptance.py
 tests/test_research.py
 tests/test_research_behavior.py
 tests/test_research_planning_recovery.py
+tests/test_research_quality.py
 tests/test_research_topic_system.py
 tests/test_resilience.py
 tests/test_resource_groups_env.py
@@ -1358,6 +1361,7 @@ tests/test_upgrade_deployment.py
 tests/test_upgrade_manager.py
 tests/test_upgrade_storage_boundary.py
 tests/test_usage_projection.py
+tests/test_verified_merge.py
 tests/test_wallet.py
 tests/test_wallet_acquisition.py
 tests/test_wallet_admin_projection.py

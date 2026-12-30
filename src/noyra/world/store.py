@@ -537,6 +537,7 @@ class ObservationStore:
         row: Any,
         *,
         connection: Any | None = None,
+        local_only: bool = False,
     ) -> dict[str, Any] | Any:
         archive_key = row["content_archive_key"]
         if archive_key is None:
@@ -561,6 +562,7 @@ class ObservationStore:
             str(archive_key),
             str(row["observation_id"]),
             connection=connection,
+            local_only=local_only,
         )
         return materialized
 

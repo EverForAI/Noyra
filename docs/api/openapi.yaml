@@ -1486,11 +1486,23 @@ paths:
     get:
       tags: [observation]
       operationId: adminResearchHistory
-      description: Explicit operator read of the latest 24 topics. Optional reference selects a bounded evidence timeline. Not a bill or a truth assessment.
+      description: Explicit operator read of 24 topics per page. Each read is a new snapshot. A reference can select one subject-local topic outside this page. Not a bill or a truth assessment.
       security: [{ operatorBearer: [] }]
       parameters:
         - in: query
           name: ref
+          schema: { type: string, pattern: '^[a-f0-9]{16}$' }
+        - in: query
+          name: cursor
+          description: Opaque next_cursor returned by the preceding catalog page.
+          schema: { type: string, pattern: '^(?:[a-f0-9]{2}){1,48}\.[a-f0-9]{16}$' }
+        - in: query
+          name: revision
+          description: Exclusive next_revision from detail. Requires ref. Up to 32 revisions per page.
+          schema: { type: integer, minimum: 2, maximum: 9999999999 }
+        - in: query
+          name: report
+          description: Exclusive next_report from detail. Requires ref. Up to eight reports per page.
           schema: { type: string, pattern: '^[a-f0-9]{16}$' }
       responses:
         '200': { $ref: '#/components/responses/JsonObject' }

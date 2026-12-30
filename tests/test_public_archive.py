@@ -131,7 +131,7 @@ def test_public_schema_has_fixed_reviewed_fingerprints(
     archive: tuple[PublicArchive, SubjectKernel],
 ) -> None:
     _, kernel = archive
-    # Reviewed whole-database schema 138, including non-archive tables. Versions
+    # Reviewed whole-database schema 140, including non-archive tables. Versions
     # 108-112 add acquisition state, its immutable-cache guard, an agenda
     # revision index, append-only thought-round closures and bounded scheduling state.
     # v113 adds explicit email identity versions and per-event mailbox evidence.
@@ -144,6 +144,8 @@ def test_public_schema_has_fixed_reviewed_fingerprints(
     # receipt-bound redaction for memory blocks and entity graphs.
     # v133 adds topic edges; v134 binds evidence to claim revisions. v135-v138 add
     # report history, reassessment decisions, cursor, diffs, deliveries and follow-ups.
+    # v140 adds report maintenance holds and a governance selection position.
+    # v139 adds subject-local discovery positions without changing existing records.
     # Keep independent literals for the whole database fingerprints,
     # never derive the expectation from the implementation's fingerprint registry.
     with kernel.database.connection() as connection:
@@ -152,19 +154,19 @@ def test_public_schema_has_fixed_reviewed_fingerprints(
                 "SELECT value FROM schema_meta WHERE key='schema_version'"
             ).fetchone()[0]
             == str(CURRENT_SCHEMA_VERSION)
-            == "138"
+            == "140"
         )
         assert (
             kernel.database.schema_ddl_fingerprint(connection)
-            == "2021a6acaaaf7b01926ad25bd38d328f764a17528d48f7e3c4591d57424fe7f3"
+            == "b606efcaec4c340db98ac0a745d8f7ccfcc5ca5c520666b17c2ee6735ec67b13"
         )
         assert (
             kernel.database.schema_structure_fingerprint(connection)
-            == "95ad4cdfd8e30713ff8fba30f90813f73ba68e4f513c00b51d1069df5316f30e"
+            == "bde67f40af37c156202853bda580db64d6005475814c6f6383a0dd3d45e37ded"
         )
 
 
-@pytest.mark.parametrize("old_version", [107, 108, 109, 110, 133])
+@pytest.mark.parametrize("old_version", [107, 108, 109, 110, 133, 138, 139])
 def test_schema_upgrade_preserves_reviewed_public_archive(
     tmp_path: Path,
     old_version: int,

@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from noyra.core.errors import IntegrityError
 from noyra.core.types import canonical_json, content_hash
 
-from . import research_topics, topic_policy
+from . import research_quality, research_topics, topic_policy
 from .discovery import host_key
 from .types import IntrinsicThoughtProposal
 
@@ -128,15 +128,19 @@ def history(db: Any, subject: str, agenda: str) -> list[dict[str, Any]]:
     return result
 
 
-def materials(db: Any, subject: str, agenda: str) -> dict[str, dict[str, Any]]:
+def materials(
+    db: Any, subject: str, agenda: str, cold: research_topics.LocalReadings | None = None
+) -> dict[str, dict[str, Any]]:
     """Load exact current claim evidence and exclude explicitly stale observations."""
     result = {}
+    traces = {}
     for anchor in research_topics.anchors(db, subject, agenda):
         event = anchor["event_id"]
         row = db.execute(
             """SELECT r.revision_id,r.proposition,o.content_hash,s.url,
             substr(o.content,1,4096),coalesce(a.stance,'unclassified'),
-            coalesce(a.basis,'unknown'),coalesce(a.freshness,'unknown')
+            coalesce(a.basis,'unknown'),coalesce(a.freshness,'unknown'),o.content_archive_key,
+            o.canonical_url
             FROM observations o JOIN world_sources s ON s.source_id=o.source_id
             JOIN world_claims w ON w.subject_id=o.subject_id
             JOIN world_claim_revisions r ON r.claim_id=w.claim_id
@@ -145,7 +149,7 @@ def materials(db: Any, subject: str, agenda: str) -> dict[str, dict[str, Any]]:
               AND a.claim_id=w.claim_id AND a.revision_id=r.revision_id
               AND a.observation_id=o.observation_id
             WHERE o.subject_id=? AND o.event_id=? AND w.status='active' AND r.status='active'
-            AND o.content_archive_key IS NULL AND s.subject_id=o.subject_id
+            AND s.subject_id=o.subject_id
             AND length(r.proposition)<=320 AND json_array_length(r.evidence_observation_ids_json)=1
             AND json_extract(r.evidence_observation_ids_json,'$[0]')=o.observation_id
             AND coalesce(a.freshness,'unknown')!='stale'
@@ -153,16 +157,24 @@ def materials(db: Any, subject: str, agenda: str) -> dict[str, dict[str, Any]]:
             (subject, event),
         ).fetchone()
         if row:
+            body = row[4]
+            if row[8] is not None:
+                body = cold.prefix(db, event) if cold else None
+                if body is None:
+                    continue
             keys = {
                 content_hash(["host", host_key(row[3])]),
                 row[2],
                 content_hash(["claim", research_topics.identity(row[1])]),
             }
-            dois = {doi.rstrip(".,;").casefold() for doi in _DOI.findall(row[3] + " " + row[4])}
+            dois = {doi.rstrip(".,;").casefold() for doi in _DOI.findall(row[3] + " " + body)}
             # Very long bibliographies cannot establish independent provenance.
             if len(dois) > 16:
                 return {}
             keys.update(content_hash(["doi", doi]) for doi in dois)
+            traces[event] = research_quality.trace(row[9], body)
+            keys.add(content_hash(["host", host_key(row[9])]))
+            keys.update(traces[event].origin_keys())
             result[event] = dict(
                 revision_id=row[0],
                 proposition=row[1],
@@ -171,10 +183,20 @@ def materials(db: Any, subject: str, agenda: str) -> dict[str, dict[str, Any]]:
                 evidence_basis=row[6],
                 evidence_freshness=row[7],
             )
+    if len(traces) == 2:
+        left, right = traces.values()
+        # A common marker prevents a pair of mirrors from acting as two
+        # independent votes. The actual signals are not model instructions.
+        if research_quality.overlap(left, right):
+            marker = content_hash(["dependent-pair", sorted(traces)])
+            for item in result.values():
+                item["origins"] = sorted([*item["origins"], marker])
     return result
 
 
-def related_materials(db: Any, subject: str, agenda: str) -> list[dict[str, Any]]:
+def related_materials(
+    db: Any, subject: str, agenda: str, cold: research_topics.LocalReadings | None = None
+) -> list[dict[str, Any]]:
     """Recall a small, explicit related-topic sample as context, never as current proof."""
     linked = db.execute(
         """SELECT topic_id FROM research_topic_links WHERE subject_id=?
@@ -203,7 +225,7 @@ def related_materials(db: Any, subject: str, agenda: str) -> list[dict[str, Any]
         ).fetchone()
         if topic is None or prior_agenda is None:
             continue
-        prior = materials(db, subject, prior_agenda[0])
+        prior = materials(db, subject, prior_agenda[0], cold)
         claims = [
             dict(
                 event_id=event,
@@ -232,18 +254,26 @@ def _public_related_materials(related: list[dict[str, Any]]) -> list[dict[str, A
     ]
 
 
-def related_context_hash(db: Any, subject: str, agenda: str) -> str:
-    return content_hash(_public_related_materials(related_materials(db, subject, agenda)))
+def related_context_hash(
+    db: Any, subject: str, agenda: str, cold: research_topics.LocalReadings | None = None
+) -> str:
+    return content_hash(_public_related_materials(related_materials(db, subject, agenda, cold)))
 
 
-def comparison(db: Any, subject: str, agenda: str) -> dict[str, Any] | None:
-    return _compare_cycle(db, subject, agenda, materials(db, subject, agenda))
+def comparison(
+    db: Any, subject: str, agenda: str, cold: research_topics.LocalReadings | None = None
+) -> dict[str, Any] | None:
+    return _compare_cycle(db, subject, agenda, materials(db, subject, agenda, cold), cold)
 
 
 def _compare_cycle(
-    db: Any, subject: str, agenda: str, sources: dict[str, dict[str, Any]]
+    db: Any,
+    subject: str,
+    agenda: str,
+    sources: dict[str, dict[str, Any]],
+    cold: research_topics.LocalReadings | None = None,
 ) -> dict[str, Any] | None:
-    related = related_materials(db, subject, agenda)
+    related = related_materials(db, subject, agenda, cold)
     result = _comparison(sources, history(db, subject, agenda), related)
     if result is not None:
         result["related_prior_topics"] = _public_related_materials(related)
@@ -326,9 +356,10 @@ def adjudicate(
     call: str,
     proposal: InquiryProposal,
     supplied: dict[str, Any],
+    cold: research_topics.LocalReadings | None = None,
 ) -> str:
-    sources = materials(db, subject, agenda)
-    current = _compare_cycle(db, subject, agenda, sources)
+    sources = materials(db, subject, agenda, cold)
+    current = _compare_cycle(db, subject, agenda, sources, cold)
     if not current or current != supplied:
         raise ReviewConflict
     refs = {v["event_id"]: v["revision_id"] for v in current["claims"]}

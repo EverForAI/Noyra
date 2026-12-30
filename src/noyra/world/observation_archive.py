@@ -508,6 +508,7 @@ class ObservationContentArchive:
         observation_id: str,
         *,
         connection: Any | None = None,
+        local_only: bool = False,
         max_compressed_bytes: int = 16_000_000,
         max_decompressed_bytes: int = 64_000_000,
     ) -> str:
@@ -520,6 +521,7 @@ class ObservationContentArchive:
                     object_key,
                     observation_id,
                     connection=owned_connection,
+                    local_only=local_only,
                     max_compressed_bytes=max_compressed_bytes,
                     max_decompressed_bytes=max_decompressed_bytes,
                 )
@@ -543,6 +545,8 @@ class ObservationContentArchive:
         try:
             compressed = provider.get(object_key, max_bytes=max_compressed_bytes)
         except FileNotFoundError:
+            if local_only:
+                raise ArchiveUnavailableError("observation segment is not local") from None
             compressed = ArchiveReplicaResolver(
                 self.database,
                 subject_id,

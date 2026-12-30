@@ -941,6 +941,93 @@ def test_signer_non_ascii_authorization_is_unauthorized(http_server: SignerHTTPS
     )
 
 
+def test_signer_unauthorized_split_post_delivers_complete_response(
+    http_server: SignerHTTPServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.client
+    import socket
+    from unittest.mock import Mock
+
+    # Force the two writes used by HTTPConnection.request to straddle header
+    # parsing. A single combined write can hide unread socket data in rfile.
+    headers_ready = threading.Event()
+    body_sent = threading.Event()
+    finished = threading.Event()
+    pending: list[bytes] = []
+    handler = cast(Any, http_server.RequestHandlerClass)
+    original_post = handler.do_POST
+    original_shutdown = http_server.shutdown_request
+    dispatch = Mock()
+
+    def after_headers(request: Any) -> None:
+        headers_ready.set()
+        assert body_sent.wait(5)
+        original_post(request)
+
+    def observe_close(request: socket.socket) -> None:
+        try:
+            request.setblocking(False)
+            with suppress(BlockingIOError):
+                if tail := request.recv(2, socket.MSG_PEEK):
+                    pending.append(tail)
+        finally:
+            original_shutdown(request)
+            finished.set()
+
+    monkeypatch.setattr(handler, "do_POST", after_headers)
+    monkeypatch.setattr(handler, "_dispatch", dispatch)
+    monkeypatch.setattr(http_server, "shutdown_request", observe_close)
+    connection = http.client.HTTPConnection("127.0.0.1", http_server.server_port, timeout=5)
+    try:
+        connection.putrequest("POST", "/v1/nonce")
+        connection.putheader("Authorization", "Bearer caf\xe9")
+        connection.putheader("Content-Length", "2")
+        connection.endheaders()
+        assert headers_ready.wait(5)
+        connection.send(b"{}")
+        body_sent.set()
+        assert finished.wait(5)
+        with connection.getresponse() as response:
+            assert response.status == 401
+            assert response.getheader("Connection") == "close"
+            assert json.loads(response.read()) == {"error": "unauthorized"}
+        assert not pending
+        dispatch.assert_not_called()
+    finally:
+        body_sent.set()
+        connection.close()
+
+
+def test_signer_rejection_replies_before_bounded_cleanup(
+    http_server: SignerHTTPServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from email.message import Message
+    from unittest.mock import Mock, call
+
+    from noyra.core.deadline import operation_deadline
+    from noyra.signer_service import MAX_BODY_BYTES
+
+    handler = cast(Any, object.__new__(http_server._handler()))
+    handler.headers = Message()
+    handler.headers["Content-Length"] = "99999999"
+    actions = Mock()
+    handler._send = actions.reply
+    handler.wfile = actions.writer
+    handler._request_reader = actions.reader
+    handler.rfile = Mock()
+    handler._dispatch = Mock()
+    monkeypatch.setattr("noyra.core.deadline.monotonic_time", lambda: 0.0)
+    with operation_deadline(0.010):
+        handler.do_POST()
+    assert actions.mock_calls == [
+        call.reply(401, {"error": "unauthorized"}),
+        call.writer.flush(),
+        call.reader.discard_pending(max_bytes=MAX_BODY_BYTES, timeout_seconds=0.010),
+    ]
+    assert not handler.rfile.mock_calls
+    handler._dispatch.assert_not_called()
+
+
 def test_legacy_http_client_has_no_new_transfer_route(http_server: SignerHTTPServer) -> None:
     response = post_json(
         http_server,

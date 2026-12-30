@@ -397,27 +397,55 @@ class ResearchTopicStore:
                 return False
             agenda = topic_evidence.latest_agenda(connection, self.subject_id, topic_id)
             return bool(
-                agenda and topic_evidence.current_review(connection, self.subject_id, agenda[0])
+                agenda
+                and topic_evidence.current_review(
+                    connection,
+                    self.subject_id,
+                    agenda[0],
+                    research_topics.LocalReadings(self.database, self.subject_id),
+                )
             )
 
     def dossier(self, topic_id: str, settings: CognitionSettings) -> dict[str, Any]:
         """Private evidence snapshot; limits are shared ceilings, not estimates."""
         with self.database.read_transaction() as db:
-            from .research_report import build_report
+            return self._dossier(db, topic_id, settings)
 
-            topic = self._get(db, topic_id)
-            dossier = topic_evidence.dossier(db, self.subject_id, topic, settings)
-            dossier["research_report"] = build_report(
-                self.database, db, self.subject_id, topic, dossier
-            )
-            return dossier
+    def _dossier(self, db: Any, topic_id: str, settings: CognitionSettings) -> dict[str, Any]:
+        from .research_report import build_report
+
+        topic = self._get(db, topic_id)
+        dossier = topic_evidence.dossier(
+            db,
+            self.subject_id,
+            topic,
+            settings,
+            research_topics.LocalReadings(self.database, self.subject_id),
+        )
+        dossier["research_report"] = build_report(
+            self.database, db, self.subject_id, topic, dossier
+        )
+        return dossier
 
     def verify_report(
         self, topic_id: str, settings: CognitionSettings, report: dict[str, Any]
     ) -> None:
         """Verify a private snapshot against live evidence, not merely its own digest."""
-        expected = self.dossier(topic_id, settings)["research_report"]
-        if content_hash(report) != content_hash(expected):
+        from .research_report import ResearchReportStore
+
+        with self.database.read_transaction() as db:
+            expected = self._dossier(db, topic_id, settings)["research_report"]
+            digest = content_hash(report)
+            if digest == content_hash(expected):
+                return
+            # Caller-supplied logs cannot be normalized away. Accept only the
+            # exact persisted head, after validating its current evidence too.
+            reports = ResearchReportStore(self.database, self.subject_id)
+            head = reports._head(db, topic_id)
+            if head:
+                saved = reports._read(head)
+                if digest == content_hash(saved) and reports._matches(saved, expected):
+                    return
             raise IntegrityError("research report changed or no longer current")
 
     def snapshot_report(self, topic_id: str, settings: CognitionSettings) -> dict[str, Any]:

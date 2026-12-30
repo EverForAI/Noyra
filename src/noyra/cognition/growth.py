@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections import Counter
+from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -36,10 +38,13 @@ class GrowthWindow:
     def __init__(self, db: sqlite3.Connection, subject: str, now: datetime, deadline: float):
         self.db = db
         self.subject = subject
-        self.end = now.astimezone(UTC)
+        # Match utc_now() and SQLite date precision. Report the actual boundary
+        # used by SQL, never a later, sub-millisecond Python timestamp.
+        self.end = now.astimezone(UTC).replace(microsecond=now.microsecond // 1000 * 1000)
         self.mid = self.end - timedelta(days=30)
         self.start = self.mid - timedelta(days=30)
         self.deadline = deadline
+        self.delivery_levels: dict[str, list[int]] | None = None
 
     def check(self) -> None:
         if time.monotonic() >= self.deadline:
@@ -79,17 +84,38 @@ class GrowthWindow:
             ]
         )
 
+    def inventory(self) -> dict[str, Any]:
+        """Retained row count only, never a count of verified findings."""
+        counts = {
+            r[0]: r[1]
+            for r in self.rows(
+                "SELECT status,count(*) FROM research_topics "
+                "WHERE subject_id=:subject GROUP BY status",
+                11,
+            )
+        }
+        return dict(
+            retained=sum(counts.values()),
+            recorded_states={
+                k: counts.get(k, 0)
+                for k in ("active", "gathering", "candidate", "paused", "deferred")
+            },
+        )
+
     def topics(self) -> dict[str, Any]:
+        # Old questions can remain active for years. They are not new questions
+        # and must not consume either creation cohort's verification allowance.
         rows = self.rows(
             """SELECT * FROM research_topics WHERE subject_id=:subject
-            ORDER BY updated_at DESC,topic_id""",
+            AND ((julianday(created_at)>=julianday(:start)
+                  AND julianday(created_at)<julianday(:end))
+                 OR julianday(created_at) IS NULL)""",
             512,
         )
         refs: list[dict[str, Any]] = []
         new = [0, 0]
         prior_terms: set[str] = set()
         current_terms: list[set[str]] = []
-        states: Counter[str] = Counter()
         for r in rows:
             self.check()
             if _state_hash(dict(r)) != r["state_hash"]:
@@ -104,16 +130,57 @@ class GrowthWindow:
                             prior_terms.update(terms)
                         else:
                             current_terms.append(terms)
-            states[r["status"]] += 1
-            if len(refs) < 5 and r["status"] not in ("withdrawn", "completed", "evolving"):
-                refs.append(
-                    dict(
-                        ref=content_hash([self.subject, r["topic_id"]])[:8],
-                        state=r["status"],
-                        observations=r["source_count"],
-                        hypotheses=r["hypothesis_count"],
-                    )
+        for r in self.db.execute(
+            """SELECT * FROM research_topics WHERE subject_id=?
+            AND status NOT IN ('withdrawn','completed','evolving')
+            ORDER BY updated_at DESC,topic_id LIMIT 5""",
+            (self.subject,),
+        ):
+            if _state_hash(dict(r)) != r["state_hash"]:
+                raise IntegrityError("topic state mismatch")
+            refs.append(
+                dict(
+                    ref=content_hash([self.subject, r["topic_id"]])[:8],
+                    state=r["status"],
+                    observations=r["source_count"],
+                    hypotheses=r["hypothesis_count"],
                 )
+            )
+        links = [0, 0]
+        for edge in self.rows(
+            """SELECT created_at FROM research_topic_edges WHERE subject_id=:subject
+            AND kind='related'
+            AND julianday(created_at)>=julianday(:start)
+            AND julianday(created_at)<julianday(:end)""",
+            512,
+        ):
+            w = self.cohort(edge[0])
+            if w is not None:
+                links[w] += 1
+        return dict(
+            new_directions=sum(t.isdisjoint(prior_terms) for t in current_terms)
+            if prior_terms
+            else None,
+            links=links,
+            new=new,
+            recent=refs,
+        )
+
+    def portfolio(self) -> dict[str, Any]:
+        """Current state and pause reasons have their own verification boundary."""
+        # Probe the covering status index before decoding hundreds of rows.
+        population = """ FROM research_topics WHERE subject_id=:subject
+            AND status IN ('active','gathering','candidate','paused','deferred')"""
+        if self.db.execute(
+            "SELECT 1" + population + " LIMIT 1 OFFSET 512", {"subject": self.subject}
+        ).fetchone():
+            raise OverflowError
+        states: Counter[str] = Counter()
+        for r in self.rows("SELECT *" + population, 512):
+            self.check()
+            if _state_hash(dict(r)) != r["state_hash"]:
+                raise IntegrityError("topic state mismatch")
+            states[r["status"]] += 1
         reasons: Counter[str] = Counter()
         for item in self.rows(
             """SELECT r.reason FROM research_topic_revisions r
@@ -133,29 +200,87 @@ class GrowthWindow:
             ] += 1
         if sum(reasons.values()) != states["paused"] + states["deferred"]:
             raise IntegrityError("missing pause revision")
-        links = [0, 0]
-        for edge in self.rows(
-            """SELECT created_at FROM research_topic_edges WHERE subject_id=:subject
-            AND kind='related'
-            AND julianday(created_at) BETWEEN julianday(:start) AND julianday(:end)""",
-            512,
-        ):
-            w = self.cohort(edge[0])
-            if w is not None:
-                links[w] += 1
         return dict(
-            new_directions=sum(t.isdisjoint(prior_terms) for t in current_terms)
-            if prior_terms
-            else None,
-            links=links,
-            new=new,
             active=states["active"],
             gathering=states["gathering"],
             candidates=states["candidate"],
             paused=states["paused"],
             deferred=states["deferred"],
             reasons=dict(reasons),
-            recent=refs,
+        )
+
+    def volume(self) -> dict[str, Any]:
+        """Input cardinalities, never evidence verification or a partial cost sum."""
+        calls = self.rows(
+            """SELECT count(DISTINCT c.call_id),count(a.call_id)
+            FROM model_calls c LEFT JOIN model_attempts a
+            ON a.subject_id=c.subject_id AND a.call_id=c.call_id
+            WHERE c.subject_id=:subject AND c.purpose GLOB 'world_cognition:*'
+            AND julianday(c.created_at)>=julianday(:start)
+            AND julianday(c.created_at)<julianday(:end)""",
+            1,
+        )[0]
+        reports = self.rows(
+            """SELECT count(DISTINCT v.report_id),count(*)
+            FROM research_report_versions v LEFT JOIN research_report_deliveries d
+            ON d.report_id=v.report_id AND d.subject_id=v.subject_id
+            WHERE v.subject_id=:subject AND v.status='reviewed' AND
+            ((julianday(v.created_at)>=julianday(:start)
+              AND julianday(v.created_at)<julianday(:end))
+             OR (julianday(d.created_at)>=julianday(:start)
+                 AND julianday(d.created_at)<julianday(:end)))""",
+            1,
+        )[0]
+        return dict(
+            world_calls=calls[0], attempts=calls[1], versions=reports[0], report_rows=reports[1]
+        )
+
+    def monthly(self) -> dict[str, Any]:
+        """All retained logical calls, not a sample of recent physical attempts."""
+        from .output_window import _FAMILIES
+
+        # First reservation is known before the response. This is a workload
+        # proxy, not a measurement of reasoning difficulty or output quality.
+        buckets: dict[str, dict[str, dict[str, Any]]] = {}
+        for row in self.rows(
+            """WITH population AS (
+            SELECT CASE WHEN instr(c.purpose,':')>0 THEN substr(c.purpose,1,instr(c.purpose,':')-1)
+                ELSE c.purpose END AS prefix,c.status,c.error_code,
+                CASE WHEN a.reserved_input_tokens IS NULL THEN 'unspecified'
+                     WHEN a.reserved_input_tokens<=4096 THEN 'standard' ELSE 'large' END AS load
+            FROM model_calls c LEFT JOIN model_attempts a ON a.call_id=c.call_id
+                AND a.subject_id=c.subject_id AND a.attempt_number=1
+            WHERE c.subject_id=:subject AND julianday(c.created_at)>=julianday(:end)-30
+                AND julianday(c.created_at)<julianday(:end))
+            SELECT prefix,load,count(*),sum(status='succeeded'),sum(status='failed'),
+                sum(status='unknown'),sum(status IN ('prepared','executing')),
+                sum(CASE WHEN status='failed' AND error_code='structured_output_invalid'
+                    THEN 1 ELSE 0 END)
+            FROM population WHERE prefix IN ('world_cognition','intrinsic_thought',
+                'sleep_reflection','research_plan','expression_plan','expression_review')
+            GROUP BY prefix,load""",
+            18,
+        ):
+            prefix, load, total, success, failed, unknown, pending, invalid = row
+            if success + failed + unknown + pending != total:
+                raise IntegrityError("inconsistent monthly counts")
+            known = success + failed
+            buckets.setdefault(_FAMILIES[prefix], {})[load] = dict(
+                calls=total,
+                known=known,
+                succeeded=success,
+                failed=failed,
+                unknown=unknown,
+                pending=pending,
+                invalid_structure=invalid,
+                small_sample=known < 20,
+            )
+        return dict(
+            start=self.mid.isoformat(),
+            end=self.end.isoformat(),
+            families=buckets,
+            small_sample_below=20,
+            input_threshold=4096,
         )
 
     def pipeline(self) -> dict[str, Any]:
@@ -200,7 +325,8 @@ class GrowthWindow:
         for outcome in self.rows(
             """SELECT * FROM metacognitive_outcomes WHERE subject_id=:subject
             AND strategy='research' AND source_type='research_run'
-            AND julianday(created_at) BETWEEN julianday(:start) AND julianday(:end)
+            AND julianday(created_at)>=julianday(:start)
+            AND julianday(created_at)<julianday(:end)
             ORDER BY julianday(created_at) DESC, rowid DESC""",
             64,
         ):
@@ -262,7 +388,8 @@ class GrowthWindow:
             FROM observations o JOIN events e ON e.subject_id=o.subject_id AND e.event_id=o.event_id
             WHERE o.subject_id=:subject AND o.status='analyzed' AND o.injection_signals_json='[]'
             AND e.source='safe_web_reader' AND e.event_type='world_observation'
-            AND julianday(o.fetched_at) BETWEEN julianday(:start) AND julianday(:end)""",
+            AND julianday(o.fetched_at)>=julianday(:start)
+            AND julianday(o.fetched_at)<julianday(:end)""",
             2048,
         )
         for r in rows:
@@ -294,7 +421,8 @@ class GrowthWindow:
             LEFT JOIN world_claim_revisions p ON p.claim_id=r.claim_id
             AND p.revision_number=r.revision_number-1
             WHERE c.subject_id=:subject AND r.revision_number>1
-            AND julianday(r.created_at) BETWEEN julianday(:start) AND julianday(:end)""",
+            AND julianday(r.created_at)>=julianday(:start)
+            AND julianday(r.created_at)<julianday(:end)""",
             512,
         ):
             self.check()
@@ -338,7 +466,8 @@ class GrowthWindow:
         reviews = self.rows(
             """SELECT * FROM motivation_reviews WHERE subject_id=:subject
             AND status IN ('committed','no_change') AND proposal_json LIKE '%interest_trajectories%'
-            AND julianday(created_at) BETWEEN julianday(:start) AND julianday(:end)
+            AND julianday(created_at)>=julianday(:start)
+            AND julianday(created_at)<julianday(:end)
             ORDER BY julianday(created_at) DESC,rowid DESC""",
             64,
         )
@@ -383,8 +512,12 @@ class GrowthWindow:
         return counts
 
     def results(self) -> dict[str, Any]:
+        from .research_quality import assess
         from .research_report import ResearchReportStore
 
+        levels: dict[str, list[int]] | None = {
+            k: [0, 0] for k in ("legacy", "L1", "L2", "L3", "L4")
+        }
         reviews: list[set[str]] = [set(), set()]
         deliveries: list[set[str]] = [set(), set()]
         for r in self.rows(
@@ -396,8 +529,10 @@ class GrowthWindow:
             FROM research_report_versions v LEFT JOIN research_report_deliveries d
             ON d.report_id=v.report_id AND d.subject_id=v.subject_id
             WHERE v.subject_id=:subject AND v.status='reviewed' AND
-            (julianday(v.created_at) BETWEEN julianday(:start) AND julianday(:end)
-            OR julianday(d.created_at) BETWEEN julianday(:start) AND julianday(:end))""",
+            ((julianday(v.created_at)>=julianday(:start)
+              AND julianday(v.created_at)<julianday(:end))
+             OR (julianday(d.created_at)>=julianday(:start)
+                 AND julianday(d.created_at)<julianday(:end)))""",
             64,
         ):
             self.check()
@@ -413,10 +548,23 @@ class GrowthWindow:
             if r["accepted_at"]:
                 if r["delivered_topic"] != r["topic_id"]:
                     raise IntegrityError("delivery topic mismatch")
-                ResearchReportStore.checked_receipt(r, report)
+                verified = ResearchReportStore.checked_receipt(r, report)
                 w = self.cohort(r["accepted_at"])
-                if w is not None:
+                if w is not None and r["report_id"] not in deliveries[w]:
+                    # Same immutable version, possibly several accepted contracts.
+                    # Count the evidence scope once, not the number of receipts.
+                    if levels is not None:
+                        # v2 already required a full reconstruction above. Only a
+                        # supplemental grade on a v1 delivery can fail in isolation.
+                        try:
+                            grade = verified.get("evidence_review") or assess(report)
+                        except IntegrityError:
+                            levels = None  # Do not publish a partial histogram.
+                        else:
+                            level = grade["level"]
+                            levels["legacy" if level is None else f"L{level}"][w] += 1
                     deliveries[w].add(r["report_id"])
+        self.delivery_levels = levels
         return dict(comparisons=list(map(len, reviews)), deliveries=list(map(len, deliveries)))
 
     def efficiency(self) -> dict[str, Any]:
@@ -438,7 +586,8 @@ class GrowthWindow:
             LEFT JOIN observations o ON o.observation_id=substr(c.purpose,17)
             AND o.subject_id=c.subject_id AND o.status='analyzed' AND o.injection_signals_json='[]'
             WHERE c.subject_id=:subject AND c.purpose GLOB 'world_cognition:*'
-            AND julianday(c.created_at) BETWEEN julianday(:start) AND julianday(:end)""",
+            AND julianday(c.created_at)>=julianday(:start)
+            AND julianday(c.created_at)<julianday(:end)""",
             2048,
         ):
             self.check()
@@ -472,13 +621,21 @@ class GrowthWindow:
 
 
 def growth_snapshot(
-    db: sqlite3.Connection, subject: str, now: datetime, deadline: float
+    db: sqlite3.Connection,
+    subject: str,
+    now: datetime,
+    deadline: float,
+    *,
+    manage_progress: bool = False,
 ) -> dict[str, Any]:
     window = GrowthWindow(db, subject, now, deadline)
     result: dict[str, Any] = {"format": "growth/v1", "as_of": window.end.isoformat()}
-    for measure in (
+    measures = (
         window.coverage,
+        window.inventory,
         window.topics,
+        window.monthly,
+        window.volume,
         window.reading,
         window.corrections,
         window.results,
@@ -486,8 +643,53 @@ def growth_snapshot(
         window.efficiency,
         window.exploration,
         window.pipeline,
-    ):
+        # Rechecking up to 512 historical states can use spare time, but
+        # must not delay the current cohorts or model outcome evidence.
+        window.portfolio,
+    )
+    # Borrow unused time, not later groups' guaranteed share. Only the observer
+    # owning this connection may replace its SQLite progress handler.
+    if manage_progress:
+        db.set_progress_handler(lambda: int(time.monotonic() >= window.deadline), 500)
+    try:
+        if manage_progress and time.monotonic() < deadline:
+            # A cold connection loads the entire schema on first access. Give
+            # that shared work the overall deadline, not the first group's slice:
+            # interrupting it repeatedly prevents *every* query from preparing.
+            with suppress(sqlite3.Error):  # Groups report availability independently below.
+                db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        limits = _measure(window, deadline, measures, result)
+    finally:
+        if manage_progress:
+            db.set_progress_handler(None, 0)
+    result["limits"] = limits
+    if result["results"]["status"] == "ok":
+        if window.delivery_levels is None:
+            limits["delivery_levels"] = "unavailable"
+        else:
+            result["delivery_levels"] = window.delivery_levels
+    if result["portfolio"]["status"] == result["topics"]["status"] == "ok":
+        result["topics"].update(result["portfolio"])  # v1 readers
+    return result
+
+
+def _measure(
+    window: GrowthWindow,
+    deadline: float,
+    measures: tuple[Callable[[], dict[str, Any]], ...],
+    result: dict[str, Any],
+) -> dict[str, str]:
+    limits: dict[str, str] = {}
+    # Reserve up to half the initial budget equally. The rest is elastic so a
+    # moderately expensive group can use spare time without starving the tail.
+    reserve = min(0.005, max(0.0, deadline - time.monotonic()) / (2 * len(measures)))
+    for index, measure in enumerate(measures):
         key = measure.__name__
+        start = time.monotonic()
+        remaining = max(0.0, deadline - start)
+        groups = len(measures) - index
+        allowance = max(remaining / groups, min(0.025, remaining - reserve * (groups - 1)))
+        window.deadline = min(deadline, start + allowance)
         try:
             window.check()
             data = measure()
@@ -495,6 +697,7 @@ def growth_snapshot(
             result[key] = dict(status="ok", **data)
         except OverflowError:
             result[key] = {"status": "limited"}
+            limits[key] = "row_or_payload_cap"
         except (
             sqlite3.Error,
             TimeoutError,
@@ -507,4 +710,5 @@ def growth_snapshot(
             RecursionError,
         ):
             result[key] = {"status": "unavailable"}
-    return result
+            limits[key] = "timeout" if time.monotonic() >= window.deadline else "unavailable"
+    return limits

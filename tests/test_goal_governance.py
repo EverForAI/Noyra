@@ -352,6 +352,54 @@ class GoalGovernanceTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(provider.requests), 1)
         self.assertEqual(recovered.verify_integrity(), 1)
 
+    async def test_reassessment_position_advances_only_with_committed_unisolated_governance(
+        self: Self,
+    ) -> None:
+        from noyra.cognition.research_report import ResearchReportStore
+
+        provider = FakeProvider(
+            [ProviderResponse(content=self.proposal(), usage=ModelUsage(700, 250))]
+        )
+        worker = self.governance(provider)
+
+        def position() -> int | None:
+            with self.kernel.database.connection() as db:
+                row = db.execute(
+                    "SELECT last_sequence FROM research_reassessment_cursor WHERE subject_id=?",
+                    (self.subject_id,),
+                ).fetchone()
+                return int(row[0]) if row else None
+
+        def page(*args: Any) -> tuple[list[dict[str, Any]], list[int]]:
+            return ([dict(question=str(i) + "x" * 200) for i in range(4)], [8, 7, 6, 5])
+
+        with patch.object(ResearchReportStore, "selection_page", side_effect=page) as scan:
+            isolated = worker._context([self.goal], None, self.goal.goal_id)
+            self.assertIsNone(isolated.reassessment_position)
+            scan.assert_not_called()
+            preview = worker._context([self.goal], None)
+            self.assertNotIn("reassessment_position", preview.serialized)
+            self.assertEqual(preview.reassessment_position, 5)
+            worker.settings = worker.settings.model_copy(
+                update={"max_goal_governance_context_chars": len(preview.serialized) - 1}
+            )
+            trimmed = worker._context([self.goal], None)
+            self.assertEqual(len(json.loads(trimmed.serialized)["optional_reassessments"]), 3)
+            self.assertEqual(trimmed.reassessment_position, 6)
+            self.assertIsNone(position())
+            with (
+                patch.object(
+                    worker, "_load_connection", side_effect=RuntimeError("commit interrupted")
+                ),
+                self.assertRaisesRegex(RuntimeError, "commit interrupted"),
+            ):
+                await worker.run_due()
+            self.assertIsNone(position())
+            self.assertEqual(await worker.run_due(), "goal_governance_committed")
+            self.assertEqual(position(), 6)
+            self.assertEqual(len(provider.requests), 1)
+            self.assertEqual(worker.verify_integrity(), 1)
+
     async def test_isolated_rounds_stop_on_second_unknown(self: Self) -> None:
         def unknown() -> ProviderCallError:
             return ProviderCallError(

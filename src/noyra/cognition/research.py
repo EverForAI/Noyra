@@ -52,6 +52,7 @@ from .discovery import (
 )
 from .goal_evidence import pin_trigger, world_trigger
 from .research_reading import ResearchReading
+from .research_topics import LocalReadings
 from .result_kinds import committed_result
 from .settings import CognitionSettings
 from .topic_evidence import planner_brief
@@ -465,7 +466,9 @@ class AutonomousResearch:
         key = logical_key_from_route(planner.idempotency_key, planner.resource_pool)
         if goal is not None:
             with self.database.read_transaction() as db:
-                brief = planner_brief(db, self.subject_id, goal.goal_id)
+                brief = planner_brief(
+                    db, self.subject_id, goal.goal_id, LocalReadings(self.database, self.subject_id)
+                )
                 interest_reflection = _motivation_trajectory(db, self.subject_id, goal.goal_id)
             pinned = key.partition(":topic-v1:")
             topic_context_hash = (
@@ -939,7 +942,9 @@ class AutonomousResearch:
         if goal_id not in context.goals:
             return context
         with self.database.read_transaction() as db:
-            brief = planner_brief(db, self.subject_id, goal_id)
+            brief = planner_brief(
+                db, self.subject_id, goal_id, LocalReadings(self.database, self.subject_id)
+            )
             interest_reflection = _motivation_trajectory(db, self.subject_id, goal_id)
         if not brief and not interest_reflection:
             return context
