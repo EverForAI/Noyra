@@ -490,6 +490,7 @@ scripts/run-ci-tests.py
 scripts/setup-ubuntu-single-disk-storage.sh
 scripts/unlock-ubuntu-single-disk-storage.sh
 scripts/upgrade-ubuntu-runner.sh
+scripts/verified-merge.py
 scripts/verify-cloud-security-results.py
 scripts/verify-committed.py
 scripts/verify-root-permission-results.py
@@ -1360,6 +1361,7 @@ tests/test_upgrade_deployment.py
 tests/test_upgrade_manager.py
 tests/test_upgrade_storage_boundary.py
 tests/test_usage_projection.py
+tests/test_verified_merge.py
 tests/test_wallet.py
 tests/test_wallet_acquisition.py
 tests/test_wallet_admin_projection.py
