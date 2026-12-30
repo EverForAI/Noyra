@@ -48,6 +48,7 @@ MAX_BODY_BYTES = 16_384
 MAX_RPC_RESPONSE_BYTES = 262_144
 MAX_SIGNER_WORKERS = 16
 SIGNER_REQUEST_SECONDS = 30.0
+_REJECTED_POST_DRAIN_SECONDS = 0.025
 _LOGGER = logging.getLogger(__name__)
 _PAYMENT_REQUEST_ID = re.compile(r"([A-Za-z0-9_.-]{1,128}):attempt:([1-9]|[12][0-9]|3[0-2])\Z")
 ALLOWED_RPC_METHODS = frozenset(
@@ -1131,14 +1132,13 @@ class SignerHTTPServer(ThreadingHTTPServer):
             def setup(self) -> None:
                 super().setup()
                 self.connection.settimeout(SIGNER_REQUEST_SECONDS)
-                self.rfile = io.BufferedReader(
-                    DeadlineRequestReader(
-                        self.rfile,
-                        self.connection,
-                        SIGNER_REQUEST_SECONDS,
-                        max_bytes=MAX_BODY_BYTES + 16_384,
-                    )
+                self._request_reader = DeadlineRequestReader(
+                    self.rfile,
+                    self.connection,
+                    SIGNER_REQUEST_SECONDS,
+                    max_bytes=MAX_BODY_BYTES + 16_384,
                 )
+                self.rfile = io.BufferedReader(self._request_reader)
 
             def handle_one_request(self) -> None:
                 try:
@@ -1156,6 +1156,15 @@ class SignerHTTPServer(ThreadingHTTPServer):
                     authorization, f"Bearer {owner.bearer_token}"
                 ):
                     self._send(401, {"error": "unauthorized"})
+                    # A separately written POST body can still be in the socket.
+                    # Closing with unread input may reset TCP and lose the 401.
+                    # Reply first, then discard only a short, bounded tail. Never
+                    # trust the declared length or parse a rejected request.
+                    self.wfile.flush()
+                    self._request_reader.discard_pending(
+                        max_bytes=MAX_BODY_BYTES,
+                        timeout_seconds=remaining_seconds(_REJECTED_POST_DRAIN_SECONDS),
+                    )
                     return
                 try:
                     if (
