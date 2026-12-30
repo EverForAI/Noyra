@@ -337,7 +337,15 @@ and joined report rows over 60 days. These are input counts, not credited result
 or charges. Row caps are 512 each for recent topics, portfolio, links and claim
 changes, 2048 for reads and attempt joins, and 64 for report joins, interest
 reviews and exploration outcomes. Reports over 256 KiB exceed the display budget.
-A limited or unverifiable section yields no totals; it does not override service
+Schema 141 adds date-range indexes for reviewed versions and deliveries and
+ordered access for topic and report pages. Recent versions still contribute all
+contracts to verification. For older versions, only in-window receipts are in
+scope. Both ranges use SQLite UTC dates and the same half-open boundaries.
+The join cap is checked on keys before fetching report bodies. The observer
+streams one immutable version at a time, sharing its verified evidence grade
+between contracts while independently reconstructing each receipt. Neither
+versions nor grades are cached across read transactions. A limited or
+unverifiable section yields no totals; it does not override service
 health. No raw reason, question, report, provider response or address is exposed.
 
 ### Evidence coverage and planner feedback
@@ -411,7 +419,13 @@ review. A direction hint requires different question vocabulary, at least two
 shared claim terms and no detected overlapping or repeated origins. This is a
 lexical lead, not a classification of disciplines or publisher independence.
 
-Reports are read eight at a time. With `ref`, pass `next_revision` as `revision`
+Reports are read eight at a time. Only the eight visible bodies are loaded;
+the ninth key is a continuation probe. Shared searches, reading matches and
+attempt costs are reused only inside the same subject's page snapshot. Reading
+matches include the review cutoff in their key. Each version still computes its
+own stage assignments, completeness and totals. The catalog cursor and selected
+topic share one subject-wide collision check, not a page-local lookup.
+With `ref`, pass `next_revision` as `revision`
 and `next_report` as `report` to read earlier records independently. Both are
 exclusive positions; absent or null continuation fields mean no earlier page.
 Paging does not change the agenda cycle displayed. The earliest recorded delivery

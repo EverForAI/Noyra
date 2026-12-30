@@ -17,6 +17,30 @@ from noyra.world.store import ObservationStore, WorldClaimStore
 from .discovery import host_key, topic_terms
 from .topic_system import _state_hash
 
+# Two disjoint, indexed ranges preserve the old LEFT JOIN + OR semantics:
+# a recent version brings *all* its receipts; otherwise only recent receipts
+# bring a version into scope. IS NOT TRUE includes a NULL SQLite date.
+# Unary + keeps SQLite from scanning a subject's whole delivery date index
+# for each version instead of looking up its receipts by report_id (both
+# subject keys are TEXT). The subsequent rowid probes deliberately ignore
+# secondary indexes for the same reason.
+_REPORT_INPUTS = """
+    SELECT v.rowid AS version_key,d.rowid AS receipt_key,v.report_id
+    FROM research_report_versions v LEFT JOIN research_report_deliveries d
+      ON d.report_id=v.report_id AND +d.subject_id=v.subject_id
+    WHERE v.subject_id=:subject AND v.status='reviewed'
+      AND julianday(v.created_at)>=julianday(:start)
+      AND julianday(v.created_at)<julianday(:end)
+    UNION ALL
+    SELECT v.rowid,d.rowid,v.report_id FROM research_report_deliveries d
+    CROSS JOIN research_report_versions v
+    WHERE d.subject_id=:subject AND v.subject_id=d.subject_id AND v.report_id=d.report_id
+      AND v.status='reviewed' AND julianday(d.created_at)>=julianday(:start)
+      AND julianday(d.created_at)<julianday(:end)
+      AND (julianday(v.created_at)>=julianday(:start)
+           AND julianday(v.created_at)<julianday(:end)) IS NOT TRUE
+"""
+
 
 def settled_cost(row: sqlite3.Row) -> int | None:
     """Only settled, traceably priced attempts; an explicit free price is valid."""
@@ -221,14 +245,7 @@ class GrowthWindow:
             1,
         )[0]
         reports = self.rows(
-            """SELECT count(DISTINCT v.report_id),count(*)
-            FROM research_report_versions v LEFT JOIN research_report_deliveries d
-            ON d.report_id=v.report_id AND d.subject_id=v.subject_id
-            WHERE v.subject_id=:subject AND v.status='reviewed' AND
-            ((julianday(v.created_at)>=julianday(:start)
-              AND julianday(v.created_at)<julianday(:end))
-             OR (julianday(d.created_at)>=julianday(:start)
-                 AND julianday(d.created_at)<julianday(:end)))""",
+            f"SELECT count(DISTINCT report_id),count(*) FROM ({_REPORT_INPUTS})",
             1,
         )[0]
         return dict(
@@ -512,58 +529,77 @@ class GrowthWindow:
         return counts
 
     def results(self) -> dict[str, Any]:
-        from .research_quality import assess
-        from .research_report import ResearchReportStore
+        from .research_report import ResearchReportStore, _ReceiptReview
 
+        self.delivery_levels = None
         levels: dict[str, list[int]] | None = {
             k: [0, 0] for k in ("legacy", "L1", "L2", "L3", "L4")
         }
         reviews: list[set[str]] = [set(), set()]
         deliveries: list[set[str]] = [set(), set()]
-        for r in self.rows(
-            """SELECT v.subject_id,v.topic_id,v.report_id,v.report_hash,v.topic_revision,v.status,
-            CASE WHEN length(CAST(v.report_json AS BLOB))<=262144
-            THEN v.report_json END report_json,
-            d.acceptance_json,d.acceptance_hash,d.criteria_hash,
-            d.created_at AS accepted_at,d.topic_id AS delivered_topic
-            FROM research_report_versions v LEFT JOIN research_report_deliveries d
-            ON d.report_id=v.report_id AND d.subject_id=v.subject_id
-            WHERE v.subject_id=:subject AND v.status='reviewed' AND
-            ((julianday(v.created_at)>=julianday(:start)
-              AND julianday(v.created_at)<julianday(:end))
-             OR (julianday(d.created_at)>=julianday(:start)
-                 AND julianday(d.created_at)<julianday(:end)))""",
-            64,
-        ):
-            self.check()
-            if r["report_json"] is None:
-                raise OverflowError
-            report = ResearchReportStore.read_version(r, self.subject)
-            if not report["history"]:
-                raise IntegrityError("missing report history")
-            for review in report["history"]:
-                w = self.cohort(review["reviewed_at"])
-                if w is not None:
-                    reviews[w].add(review["call_id"])
-            if r["accepted_at"]:
-                if r["delivered_topic"] != r["topic_id"]:
-                    raise IntegrityError("delivery topic mismatch")
-                verified = ResearchReportStore.checked_receipt(r, report)
-                w = self.cohort(r["accepted_at"])
-                if w is not None and r["report_id"] not in deliveries[w]:
-                    # Same immutable version, possibly several accepted contracts.
-                    # Count the evidence scope once, not the number of receipts.
-                    if levels is not None:
-                        # v2 already required a full reconstruction above. Only a
-                        # supplemental grade on a v1 delivery can fail in isolation.
-                        try:
-                            grade = verified.get("evidence_review") or assess(report)
-                        except IntegrityError:
-                            levels = None  # Do not publish a partial histogram.
-                        else:
-                            level = grade["level"]
+        # Apply the existing join cap before touching any large JSON. Rowids
+        # are internal to this read snapshot and never become public cursors.
+        keys: dict[int, list[int]] = {}
+        for item in self.rows(_REPORT_INPUTS, 64):
+            receipts = keys.setdefault(item["version_key"], [])
+            if item["receipt_key"] is not None:
+                receipts.append(item["receipt_key"])
+        if keys:
+            slots = ",".join("?" for _ in keys)
+            versions = self.db.execute(
+                f"""SELECT rowid AS version_key,subject_id,topic_id,report_id,report_hash,
+                topic_revision,status,CASE WHEN length(CAST(report_json AS BLOB))<=262144
+                THEN report_json END report_json FROM research_report_versions NOT INDEXED
+                WHERE rowid IN ({slots}) AND subject_id=? AND status='reviewed'""",
+                (*keys, self.subject),
+            )
+            for row in versions:
+                self.check()
+                if row["report_json"] is None:
+                    raise OverflowError
+                batch = _ReceiptReview.from_version(row, self.subject)
+                report = batch.report
+                if not report["history"]:
+                    raise IntegrityError("missing report history")
+                for review in report["history"]:
+                    w = self.cohort(review["reviewed_at"])
+                    if w is not None:
+                        reviews[w].add(review["call_id"])
+                ids = keys.pop(row["version_key"])
+                if not ids:
+                    continue
+                periods: set[int] = set()
+                receipt_slots = ",".join("?" for _ in ids)
+                seen = 0
+                for receipt in self.db.execute(
+                    f"""SELECT report_id,topic_id,acceptance_json,acceptance_hash,
+                    criteria_hash,created_at FROM research_report_deliveries NOT INDEXED
+                    WHERE rowid IN ({receipt_slots}) AND subject_id=? AND report_id=?""",
+                    (*ids, self.subject, row["report_id"]),
+                ):
+                    self.check()
+                    # Validate even a second contract for an already counted version.
+                    ResearchReportStore._checked_receipt(receipt, batch)
+                    seen += 1
+                    w = self.cohort(receipt["created_at"])
+                    if w is not None:
+                        periods.add(w)
+                if seen != len(ids):
+                    raise IntegrityError("missing delivery")
+                if levels is not None and periods:
+                    # v2 required a grade above. Only a supplemental v1 grade
+                    # can fail here without invalidating the verified totals.
+                    try:
+                        level = batch.grade()["level"]
+                    except IntegrityError:
+                        levels = None
+                    else:
+                        for w in periods:
                             levels["legacy" if level is None else f"L{level}"][w] += 1
-                    deliveries[w].add(r["report_id"])
+                for w in periods:
+                    deliveries[w].add(row["report_id"])
+            if keys:
+                raise IntegrityError("missing report version")
         self.delivery_levels = levels
         return dict(comparisons=list(map(len, reviews)), deliveries=list(map(len, deliveries)))
 

@@ -342,6 +342,16 @@ CREATE TRIGGER IF NOT EXISTS prevent_research_report_reassessment_delete
 BEFORE DELETE ON research_report_reassessments BEGIN
  SELECT RAISE(ABORT,'research report reassessments are append-only'); END;
 """,
+    141: r"""
+CREATE INDEX IF NOT EXISTS idx_report_review_window
+ ON research_report_versions(subject_id,julianday(created_at),report_id) WHERE status='reviewed';
+CREATE INDEX IF NOT EXISTS idx_report_delivery_window
+ ON research_report_deliveries(subject_id,julianday(created_at),report_id);
+CREATE INDEX IF NOT EXISTS idx_topic_history_page
+ ON research_topics(subject_id,updated_at DESC,topic_id);
+CREATE INDEX IF NOT EXISTS idx_report_history_page
+ ON research_report_versions(subject_id,topic_id);
+""",
     140: r"""
 CREATE TABLE IF NOT EXISTS research_reassessment_cursor (
     subject_id TEXT PRIMARY KEY REFERENCES subject_identity(subject_id),

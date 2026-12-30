@@ -175,6 +175,9 @@ class CognitiveWorkUsageProjectionTests(unittest.TestCase):
         planner = "planner-retry"
         self.insert_call(planner, "research_plan:4", "research-plan:4", usage=(250, 0), cost=5)
         self.insert_attempt(planner, 1, "failed", (300, 40), 4)
+        # Neighboring sequences and keys just beyond the delimiter are not matches.
+        self.insert_call("neighbor", "research_plan:40:x:y", f"research_reading:{planner};1")
+        self.insert_call("other-plan", "research_plan:4;", f"research_reading:{planner}0:1")
         self.insert_attempt(planner, 2, "succeeded", (200, 50), 5)
         search = "search-fallback"
         self.insert_call(search, "research_model_search:4:1", "research-model:4:1")
