@@ -510,6 +510,18 @@ def _read_artifact(
     return manifest, rows
 
 
+def test_export_ownership_is_explicit_through_current_schema() -> None:
+    # v33 is the first reviewed graph. New versions must explicitly choose
+    # their rules, even when a migration adds only indexes.
+    assert set(_OWNERSHIP_GRAPHS) == set(range(33, CURRENT_SCHEMA_VERSION + 1))
+    assert _OWNERSHIP_GRAPHS[141] == _OWNERSHIP_GRAPHS[140]
+    with (
+        closing(sqlite3.connect(":memory:")) as connection,
+        pytest.raises(RuntimeError, match="ownership graph is unavailable"),
+    ):
+        RuntimeLogExporter._ownership_graph(connection, CURRENT_SCHEMA_VERSION + 1, ())
+
+
 def test_parent_graph_contract_is_explicit_for_every_revision_family() -> None:
     assert len(EXPECTED_PARENT_GRAPH_V33) == 28
     assert set(_PARENT_TABLES_V33) == set(EXPECTED_PARENT_GRAPH_V33)

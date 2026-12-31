@@ -873,6 +873,9 @@ _OWNERSHIP_GRAPHS[140] = {
     "research_report_holds": _subject_rule(),
 }
 
+# v141 adds only report-window and history indexes, not tables or ownership edges.
+_OWNERSHIP_GRAPHS[141] = _OWNERSHIP_GRAPHS[140]
+
 
 @dataclass(frozen=True)
 class RuntimeExportArtifact:

@@ -130,6 +130,8 @@ def test_source_subject_and_record_isolation(archive: tuple[PublicArchive, Subje
 def test_public_schema_has_fixed_reviewed_fingerprints(
     archive: tuple[PublicArchive, SubjectKernel],
 ) -> None:
+    from noyra.core.runtime_export import RuntimeLogExporter
+
     _, kernel = archive
     # Reviewed whole-database schema 141, including non-archive tables. Versions
     # 108-112 add acquisition state, its immutable-cache guard, an agenda
@@ -165,6 +167,11 @@ def test_public_schema_has_fixed_reviewed_fingerprints(
             kernel.database.schema_structure_fingerprint(connection)
             == "fb7d005a4fe5cdce959634885cc0551b9139b740305d03d155b18583eea56c0a"
         )
+        # Run the exporter's real table, subject and parent-edge checks in
+        # the fast schema preflight, before snapshot/publication tests run.
+        tables = RuntimeLogExporter._tables(connection)
+        graph = RuntimeLogExporter._ownership_graph(connection, CURRENT_SCHEMA_VERSION, tables)
+        assert set(graph) == set(tables)
 
 
 @pytest.mark.parametrize("old_version", [107, 108, 109, 110, 133, 138, 139, 140])
