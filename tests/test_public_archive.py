@@ -130,8 +130,10 @@ def test_source_subject_and_record_isolation(archive: tuple[PublicArchive, Subje
 def test_public_schema_has_fixed_reviewed_fingerprints(
     archive: tuple[PublicArchive, SubjectKernel],
 ) -> None:
+    from noyra.core.runtime_export import RuntimeLogExporter
+
     _, kernel = archive
-    # Reviewed whole-database schema 140, including non-archive tables. Versions
+    # Reviewed whole-database schema 141, including non-archive tables. Versions
     # 108-112 add acquisition state, its immutable-cache guard, an agenda
     # revision index, append-only thought-round closures and bounded scheduling state.
     # v113 adds explicit email identity versions and per-event mailbox evidence.
@@ -146,6 +148,7 @@ def test_public_schema_has_fixed_reviewed_fingerprints(
     # report history, reassessment decisions, cursor, diffs, deliveries and follow-ups.
     # v140 adds report maintenance holds and a governance selection position.
     # v139 adds subject-local discovery positions without changing existing records.
+    # v141 indexes report windows and private history pages without rewriting data.
     # Keep independent literals for the whole database fingerprints,
     # never derive the expectation from the implementation's fingerprint registry.
     with kernel.database.connection() as connection:
@@ -154,19 +157,24 @@ def test_public_schema_has_fixed_reviewed_fingerprints(
                 "SELECT value FROM schema_meta WHERE key='schema_version'"
             ).fetchone()[0]
             == str(CURRENT_SCHEMA_VERSION)
-            == "140"
+            == "141"
         )
         assert (
             kernel.database.schema_ddl_fingerprint(connection)
-            == "b606efcaec4c340db98ac0a745d8f7ccfcc5ca5c520666b17c2ee6735ec67b13"
+            == "b67a035c784800c1f5d74a93eac43d43dad4d10460d836d7949ac71d1d1ee3cd"
         )
         assert (
             kernel.database.schema_structure_fingerprint(connection)
-            == "bde67f40af37c156202853bda580db64d6005475814c6f6383a0dd3d45e37ded"
+            == "fb7d005a4fe5cdce959634885cc0551b9139b740305d03d155b18583eea56c0a"
         )
+        # Run the exporter's real table, subject and parent-edge checks in
+        # the fast schema preflight, before snapshot/publication tests run.
+        tables = RuntimeLogExporter._tables(connection)
+        graph = RuntimeLogExporter._ownership_graph(connection, CURRENT_SCHEMA_VERSION, tables)
+        assert set(graph) == set(tables)
 
 
-@pytest.mark.parametrize("old_version", [107, 108, 109, 110, 133, 138, 139])
+@pytest.mark.parametrize("old_version", [107, 108, 109, 110, 133, 138, 139, 140])
 def test_schema_upgrade_preserves_reviewed_public_archive(
     tmp_path: Path,
     old_version: int,

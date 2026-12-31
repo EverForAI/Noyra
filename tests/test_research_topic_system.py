@@ -161,7 +161,7 @@ def test_topic_lineage_is_conservative_and_atomic() -> None:
         temp.cleanup()
 
 
-@pytest.mark.parametrize("version", [131, 132, 135, 137, 138, 139])
+@pytest.mark.parametrize("version", [131, 132, 135, 137, 138, 139, 140])
 def test_topic_migration_rollback_and_retry(tmp_path: Path, version: int) -> None:
     from noyra.core import database
     from noyra.core.database import Database
@@ -822,6 +822,13 @@ def test_history_keyset_survives_ties_moved_anchor_and_independent_detail_pages(
         topics.withdraw(ids[23], "updated after reading")
         second = research_history(database, subject, cursor=first["next_cursor"])
         third = research_history(database, subject, cursor=second["next_cursor"])
+        with patch("noyra.cognition.research_history._ref", wraps=_ref) as refs:
+            selected = research_history(
+                database, subject, _ref(subject, ids[-1]), cursor=second["next_cursor"]
+            )
+            assert selected["items"] == third["items"]
+            assert selected["detail"]["question"] == third["items"][-1]["question"]
+            assert refs.call_count < 2 * len(ids)
         assert third["next_cursor"] is None and len(third["items"]) == 2
         assert [i["ref"] for page in (first, second, third) for i in page["items"]] == [
             _ref(subject, k) for k in ids

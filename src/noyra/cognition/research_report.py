@@ -467,6 +467,33 @@ def compare_reports(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     return {**body, "diff_hash": content_hash(body)}
 
 
+class _ReceiptReview:
+    """One frozen version, never shared across versions or read transactions."""
+
+    def __init__(self, report: dict[str, Any]):
+        self.report = report
+        self._grade: dict[str, Any] | None = None
+        self._verified = False
+
+    @classmethod
+    def from_version(cls, row: Any, subject: str) -> _ReceiptReview:
+        batch = cls(ResearchReportStore.read_version(row, subject))
+        # A stored body containing an envelope field is not the same hash
+        # domain as the v2 delivery input. Preserve the independent check.
+        batch._verified = "report_id" not in batch.report
+        return batch
+
+    def grade(self) -> dict[str, Any]:
+        if self._grade is None:
+            # Never accept a caller-supplied score or hash the delivery envelope.
+            if not self._verified:
+                ResearchReportStore._body(
+                    {k: v for k, v in self.report.items() if k != "report_id"}
+                )
+            self._grade = research_quality.assess(self.report)
+        return self._grade
+
+
 class ResearchReportStore:
     """Append-only report versions and explicit, non-dispatching re-assessment work."""
 
@@ -1030,6 +1057,15 @@ class ResearchReportStore:
 
     @staticmethod
     def delivery_receipt(report: dict[str, Any], criteria: tuple[str, ...]) -> dict[str, Any]:
+        return ResearchReportStore._delivery_receipt(
+            _ReceiptReview(report), criteria, report.get("report_id")
+        )
+
+    @staticmethod
+    def _delivery_receipt(
+        review: _ReceiptReview, criteria: tuple[str, ...], report_id: str | None
+    ) -> dict[str, Any]:
+        report = review.report
         if report.get("format") != "noyra-research-report/v1":
             raise IntegrityError("research delivery report format is invalid")
         if report.get("status") != "reviewed":
@@ -1063,10 +1099,7 @@ class ResearchReportStore:
                 passed = distinct >= int(count[1])
             elif level and report.get("origin_screen"):
                 if quality is None:
-                    # Only immutable report fields participate, not the
-                    # surrounding delivery envelope or a caller-supplied score.
-                    ResearchReportStore._body({k: v for k, v in report.items() if k != "report_id"})
-                    quality = research_quality.assess(report)
+                    quality = review.grade()
                 requirement = level[1]
                 minimum = int(requirement[0])
                 passed = (
@@ -1085,7 +1118,7 @@ class ResearchReportStore:
             raise IntegrityError(f"research delivery criteria failed: {failures}")
         body = dict(
             format="noyra-research-delivery/v1",
-            report_id=report.get("report_id"),
+            report_id=report_id,
             report_hash=report["report_hash"],
             criteria=list(criteria),
             criteria_hash=content_hash(criteria),
@@ -1294,6 +1327,11 @@ class ResearchReportStore:
 
     @classmethod
     def checked_receipt(cls, row: Any, report: dict[str, Any]) -> dict[str, Any]:
+        return cls._checked_receipt(row, _ReceiptReview(report))
+
+    @classmethod
+    def _checked_receipt(cls, row: Any, review: _ReceiptReview) -> dict[str, Any]:
+        report = review.report
         receipt = strict_json_loads(row["acceptance_json"])
         if (
             not isinstance(receipt, dict)
@@ -1301,9 +1339,7 @@ class ResearchReportStore:
             or not all(isinstance(c, str) for c in receipt["criteria"])
         ):
             raise IntegrityError("invalid delivery criteria")
-        expected = cls.delivery_receipt(
-            {**report, "report_id": row["report_id"]}, tuple(receipt["criteria"])
-        )
+        expected = cls._delivery_receipt(review, tuple(receipt["criteria"]), row["report_id"])
         if (
             row["topic_id"] != report["topic_id"]
             or expected != receipt

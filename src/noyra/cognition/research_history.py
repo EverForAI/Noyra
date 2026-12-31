@@ -14,11 +14,11 @@ from noyra.core.errors import IntegrityError, NotFoundError
 from noyra.core.types import content_hash, strict_json_loads
 from noyra.world.store import WorldClaimStore
 
-from . import inquiry, research_quality, topic_evidence
+from . import inquiry, topic_evidence
 from .discovery import topic_terms
 from .growth import settled_cost
 from .research import topic_interest
-from .research_report import ResearchReportStore
+from .research_report import ResearchReportStore, _ReceiptReview
 from .research_topics import LocalReadings
 from .topic_system import _state_hash
 from .work_usage import CognitiveWorkUsageProjection
@@ -28,11 +28,74 @@ def _ref(subject: str, topic: str) -> str:
     return content_hash([subject, topic])[:16]
 
 
+class _PageCosts:
+    """Read-only, single-subject lookups shared by at most eight versions."""
+
+    def __init__(self, db: sqlite3.Connection, subject: str):
+        self.db = db
+        self.subject = subject
+        self.usage = CognitiveWorkUsageProjection(db, subject)
+        self.plans: dict[str, dict[str, Any] | None] = {}
+        self.readings: dict[tuple[str, str], list[sqlite3.Row]] = {}
+        self.attempts: dict[str, list[tuple[int | None, bool, bool]]] = {}
+
+    def plan(self, run: str) -> dict[str, Any] | None:
+        if run not in self.plans:
+            rows = self.db.execute(
+                """SELECT decision_id FROM metacognitive_outcomes WHERE subject_id=?
+                AND strategy='research' AND source_type='research_run' AND source_id=? LIMIT 2""",
+                (self.subject, run),
+            ).fetchall()
+            work = self.usage.for_decision(rows[0][0]) if len(rows) == 1 else None
+            # Discard per-call token breakdowns and roles once attributed. The
+            # page needs only IDs and the run-level completeness indicators.
+            if work and work.get("research_id") == run:
+                self.plans[run] = {**work, "calls": tuple(c["call_id"] for c in work["calls"])}
+            else:
+                self.plans[run] = None
+        return self.plans[run]
+
+    def reading(self, observation: str, cutoff: str) -> list[sqlite3.Row]:
+        key = (observation, cutoff)
+        if key not in self.readings:
+            self.readings[key] = self.db.execute(
+                """SELECT call_id,status FROM model_calls WHERE subject_id=? AND purpose=?
+                AND julianday(created_at)<=julianday(?) LIMIT 17""",
+                (self.subject, "world_cognition:" + observation, cutoff),
+            ).fetchall()
+        return self.readings[key]
+
+    def charges(self, cid: str) -> list[tuple[int | None, bool, bool]]:
+        if cid not in self.attempts:
+            rows = self.db.execute(
+                """SELECT c.status,a.status AS attempt_status,a.cost_microusd,a.usage_source,
+                a.pricing_snapshot_json,c.usage_estimated FROM model_calls c JOIN model_attempts a
+                ON a.subject_id=c.subject_id AND a.call_id=c.call_id WHERE c.subject_id=?
+                AND c.call_id=? AND a.status!='cancelled' LIMIT 33""",
+                (self.subject, cid),
+            ).fetchall()
+            # Retain derived amounts, never raw pricing snapshots. Oversized
+            # groups are unknown, not the sum of the first 32 attempts.
+            settled = ("succeeded", "failed")
+            self.attempts[cid] = [
+                (
+                    settled_cost(row) if len(rows) <= 32 else None,
+                    row["status"] in settled and row["attempt_status"] in settled,
+                    bool(row["usage_source"] == "estimated" or row["usage_estimated"]),
+                )
+                for row in rows
+            ]
+        return self.attempts[cid]
+
+
 def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[str, Any]:
+    return _version_cost(_PageCosts(db, subject), report)
+
+
+def _version_cost(page: _PageCosts, report: dict[str, Any]) -> dict[str, Any]:
     """Deduplicate within this version only. Shared inputs are not marginal costs."""
     calls: dict[str, str] = {}
     gaps = set()
-    usage = CognitiveWorkUsageProjection(db, subject)
     coverage = report.get("search_coverage")
     issues: set[str] = set()
     if coverage is None:
@@ -55,17 +118,8 @@ def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[
     if issues:
         gaps.add("search")
     for plan in report["search_history"]:
-        rows = db.execute(
-            """SELECT decision_id FROM metacognitive_outcomes WHERE subject_id=?
-            AND strategy='research' AND source_type='research_run' AND source_id=? LIMIT 2""",
-            (subject, plan["run"]),
-        ).fetchall()
-        work = usage.for_decision(rows[0][0]) if len(rows) == 1 else None
-        if (
-            not work
-            or work.get("research_id") != plan["run"]
-            or work["actual_goal_id"] not in report["goals"]
-        ):
+        work = page.plan(plan["run"])
+        if not work or work["actual_goal_id"] not in report["goals"]:
             gaps.add("search")
             issues.add("unmapped")
             continue
@@ -79,18 +133,10 @@ def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[
                 issues.add("unsettled")
             if work.get("unknown_price_attempts") or work.get("unknown_cost_legacy_calls"):
                 issues.add("unpriced")
-        for call in work["calls"]:
-            calls[call["call_id"]] = "search"
+        for call_id in work["calls"]:
+            calls[call_id] = "search"
     for source in report["sources"].values():
-        matches = db.execute(
-            """SELECT call_id,status FROM model_calls WHERE subject_id=? AND purpose=?
-            AND julianday(created_at)<=julianday(?) LIMIT 17""",
-            (
-                subject,
-                "world_cognition:" + source["observation_id"],
-                report["history"][-1]["reviewed_at"],
-            ),
-        ).fetchall()
+        matches = page.reading(source["observation_id"], report["history"][-1]["reviewed_at"])
         if not matches or len(matches) > 16:
             issues.add("oversize" if matches else "unmapped")
             gaps.add("reading")
@@ -107,31 +153,19 @@ def _cost(db: sqlite3.Connection, subject: str, report: dict[str, Any]) -> dict[
     if len(calls) > 128:
         raise OverflowError
     for cid, stage in calls.items():
-        rows = db.execute(
-            """SELECT c.status,a.status AS attempt_status,a.cost_microusd,a.usage_source,
-            a.pricing_snapshot_json,c.usage_estimated FROM model_calls c JOIN model_attempts a
-            ON a.subject_id=c.subject_id AND a.call_id=c.call_id WHERE c.subject_id=?
-            AND c.call_id=? AND a.status!='cancelled' LIMIT 33""",
-            (subject, cid),
-        ).fetchall()
-        if not rows or len(rows) > 32:
-            issues.add("oversize" if rows else "unmapped")
+        charges = page.charges(cid)
+        if not charges or len(charges) > 32:
+            issues.add("oversize" if charges else "unmapped")
             gaps.add(stage)
             continue
-        for row in rows:
+        for amount, settled, estimate in charges:
             attempts += 1
-            amount = settled_cost(row)
             if amount is None:
-                settled = ("succeeded", "failed")
-                issues.add(
-                    "unpriced"
-                    if row["status"] in settled and row["attempt_status"] in settled
-                    else "unsettled"
-                )
+                issues.add("unpriced" if settled else "unsettled")
                 gaps.add(stage)
                 continue
             costs[stage] += amount
-            if row["usage_source"] == "estimated" or row["usage_estimated"]:
+            if estimate:
                 estimated += 1
     return dict(
         calls=len(calls),
@@ -201,39 +235,50 @@ def _reports(
             raise NotFoundError("invalid report position")
         anchor = matches[0][0]
     result: list[dict[str, Any]] = []
+    page = _PageCosts(db, subject)
+    # Seek on the topic/rowid index; the lookahead row never loads a report.
+    boundary = " AND rowid<?" if anchor is not None else ""
+    params = (subject, tid, anchor) if anchor is not None else (subject, tid)
+    ids = db.execute(
+        "SELECT rowid FROM research_report_versions WHERE subject_id=? AND topic_id=?"
+        + boundary
+        + " ORDER BY rowid DESC LIMIT 9",
+        params,
+    ).fetchall()
+    if not ids:
+        return [], None
     last = None
+    slots = ",".join("?" for _ in ids[:8])
     for row in db.execute(
-        """SELECT subject_id,topic_id,topic_revision,status,report_id,report_hash,
+        f"""SELECT subject_id,topic_id,topic_revision,status,report_id,report_hash,
         created_at,CASE WHEN length(CAST(report_json AS BLOB))<=262144
-        THEN report_json END report_json
-        FROM research_report_versions WHERE subject_id=? AND topic_id=?
-        AND (? IS NULL OR rowid<?) ORDER BY rowid DESC LIMIT 9""",
-        (subject, tid, anchor, anchor),
+        THEN report_json END report_json FROM research_report_versions NOT INDEXED
+        WHERE rowid IN ({slots}) AND subject_id=? AND topic_id=? ORDER BY rowid DESC""",
+        (*(r[0] for r in ids[:8]), subject, tid),
     ):
-        if len(result) == 8:
-            return result, last
         last = _ref(subject, row["report_id"])
         if row["report_json"] is None:
             raise OverflowError
-        report = ResearchReportStore.read_version(row, subject)
+        batch = _ReceiptReview.from_version(row, subject)
+        report = batch.report
+        # Seek by report rather than scanning the subject's date index.
         receipt = db.execute(
-            """SELECT * FROM research_report_deliveries WHERE subject_id=?
+            """SELECT * FROM research_report_deliveries WHERE +subject_id=?
             AND report_id=? ORDER BY rowid LIMIT 1""",
             (subject, row["report_id"]),
         ).fetchone()
         cost = None
-        verified = None
         if receipt:
-            verified = ResearchReportStore.checked_receipt(receipt, report)
+            ResearchReportStore._checked_receipt(receipt, batch)
             # A missing billing link cannot revoke a validated historical receipt.
             with suppress(
                 ValueError, TypeError, AttributeError, LookupError, IntegrityError, OverflowError
             ):
-                cost = _cost(db, subject, report)
+                cost = _version_cost(page, report)
         # An optional projection must not hide the history or relax receipt checks.
         quality = None
         with suppress(IntegrityError):
-            grade = (verified or {}).get("evidence_review") or research_quality.assess(report)
+            grade = batch.grade()
             # Different notebook cycles may reuse slot letters, and a model can
             # reorder findings. Bind private labels to this version, not to the
             # current review or its array order. Never edit the verified receipt.
@@ -258,7 +303,7 @@ def _reports(
                 evidence_review=quality,
             )
         )
-    return result, None
+    return result, last if len(ids) > 8 else None
 
 
 def _evidence(db: sqlite3.Connection, subject: str, review: dict[str, Any]) -> list[dict[str, Any]]:
@@ -390,20 +435,24 @@ def _detail(
     )
 
 
-def _resolve(db: sqlite3.Connection, subject: str, ref: str) -> sqlite3.Row:
-    # The operator reference is deliberately short: reject collisions even when
-    # only one matching item happens to be on the visible page.
+def _resolve(db: sqlite3.Connection, subject: str, refs: set[str]) -> dict[str, sqlite3.Row]:
+    # A detail request on a later page has two short references. Resolve both
+    # in one subject scan and reject collisions anywhere, not just on the page.
+    if not refs:
+        return {}
+    slots = ",".join("?" for _ in refs)
     matches = db.execute(
-        """SELECT * FROM research_topics WHERE subject_id=?
-        AND history_ref(topic_id)=? LIMIT 2""",
-        (subject, ref),
+        f"""SELECT * FROM research_topics WHERE subject_id=?
+        AND history_ref(topic_id) IN ({slots}) LIMIT 3""",
+        (subject, *refs),
     ).fetchall()
-    if len(matches) != 1:
+    resolved = {_ref(subject, row["topic_id"]): row for row in matches}
+    if len(matches) != len(refs) or resolved.keys() != refs:
         raise NotFoundError("invalid topic reference")
-    row: sqlite3.Row = matches[0]
-    if _state_hash(dict(row)) != row["state_hash"]:
-        raise IntegrityError("invalid topic")
-    return row
+    for row in matches:
+        if _state_hash(dict(row)) != row["state_hash"]:
+            raise IntegrityError("invalid topic")
+    return resolved
 
 
 def research_history(
@@ -425,23 +474,29 @@ def research_history(
         db.execute("PRAGMA busy_timeout=100")  # Lock waits do not invoke the progress handler.
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
         db.create_function("history_ref", 1, lambda key: _ref(subject, key), deterministic=True)
-        stamp = anchor = None
+        stamp = cursor_ref = None
         if cursor is not None:
             if not re.fullmatch(r"(?:[0-9a-f]{2}){1,48}\.[0-9a-f]{16}", cursor):
                 raise NotFoundError("invalid history position")
-            raw, key = cursor.split(".")
+            raw, cursor_ref = cursor.split(".")
             try:
                 stamp = bytes.fromhex(raw).decode("ascii")
                 if datetime.fromisoformat(stamp).tzinfo is None:
                     raise ValueError
             except ValueError as error:
                 raise NotFoundError("invalid history timestamp") from error
-            # Use the original sort timestamp even if the anchor was updated.
-            anchor = _resolve(db, subject, key)["topic_id"]
+        resolved = _resolve(db, subject, {r for r in (cursor_ref, ref) if r is not None})
+        # Use the original sort timestamp even if the anchor was updated.
+        anchor = resolved[cursor_ref]["topic_id"] if cursor_ref is not None else None
+        boundary = (
+            " AND updated_at<=:stamp AND (updated_at<:stamp OR topic_id>:anchor)"
+            if stamp is not None
+            else ""
+        )
         rows = db.execute(
-            """SELECT * FROM research_topics WHERE subject_id=:subject
-            AND (:stamp IS NULL OR updated_at<:stamp OR (updated_at=:stamp AND topic_id>:anchor))
-            ORDER BY updated_at DESC,topic_id LIMIT 25""",
+            "SELECT * FROM research_topics WHERE subject_id=:subject"
+            + boundary
+            + " ORDER BY updated_at DESC,topic_id LIMIT 25",
             dict(subject=subject, stamp=stamp, anchor=anchor),
         ).fetchall()
         items = []
@@ -459,7 +514,7 @@ def research_history(
             _detail(
                 db,
                 subject,
-                _resolve(db, subject, ref),
+                resolved[ref],
                 LocalReadings(database, subject),
                 before_revision,
                 before_report,

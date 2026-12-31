@@ -123,16 +123,19 @@ class CognitiveWorkUsageProjection:
             sequence_collisions = 0
             if sequence is not None:
                 sequence_prefix = f"research_plan:{sequence}"
+                # Binary text order: [prefix + ':', prefix + ';') includes
+                # every suffix after the delimiter, but not sequence 40 for 4.
+                # Separate seeks avoid scanning every purpose in the subject.
                 count = connection.execute(
-                    "SELECT COUNT(DISTINCT purpose) FROM model_calls WHERE subject_id=? "
-                    "AND (purpose=? OR (substr(purpose,1,?)=? "
-                    "AND substr(purpose,?+1,1)=':'))",
+                    "SELECT count(*) FROM (SELECT purpose FROM model_calls "
+                    "WHERE subject_id=? AND purpose=? UNION SELECT purpose FROM model_calls "
+                    "WHERE subject_id=? AND purpose>=? AND purpose<?)",
                     (
                         self.subject_id,
                         sequence_prefix,
-                        len(sequence_prefix),
-                        sequence_prefix,
-                        len(sequence_prefix),
+                        self.subject_id,
+                        sequence_prefix + ":",
+                        sequence_prefix + ";",
                     ),
                 ).fetchone()[0]
                 # The same sequence is shared by model-search and assessment keys. Project
@@ -157,8 +160,8 @@ class CognitiveWorkUsageProjection:
             reading_prefix = f"research_reading:{planner['call_id']}:"
             reading_rows = connection.execute(
                 "SELECT call_id,idempotency_key,purpose FROM model_calls WHERE subject_id=? "
-                "AND substr(idempotency_key,1,?)=? ORDER BY call_id LIMIT 66",
-                (self.subject_id, len(reading_prefix), reading_prefix),
+                "AND idempotency_key>=? AND idempotency_key<? ORDER BY call_id LIMIT 66",
+                (self.subject_id, reading_prefix, reading_prefix[:-1] + ";"),
             ).fetchall()
             if len(reading_rows) > 64:
                 raise IntegrityError("research reading calls exceed attribution bounds")

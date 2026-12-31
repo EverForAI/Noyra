@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -391,3 +394,233 @@ def test_competing_positive_explanations_do_not_both_receive_strong_support() ->
     quality = assess(report)
     assert quality["level"] == 2 and "competing_support" in quality["signals"]
     assert [f["level"] for f in quality["findings"]] == [2, 2]
+
+
+def _window_db() -> sqlite3.Connection:
+    from noyra.core.database import MIGRATIONS
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=OFF")  # Isolated read-model fixture without the subject kernel.
+    for version in (132, 135, 137, 141):
+        db.executescript(MIGRATIONS[version])
+    db.executescript("""
+        CREATE TABLE model_calls(subject_id,call_id,purpose,created_at,status,usage_estimated);
+        CREATE TABLE model_attempts(subject_id,call_id,status,cost_microusd,usage_source,
+            pricing_snapshot_json);
+    """)
+    return db
+
+
+def _version(
+    db: sqlite3.Connection, rid: str, when: str, revision: int = 1, padding: int = 0
+) -> dict[str, Any]:
+    report = _report()
+    for i, entry in enumerate(report["history"]):
+        entry["call_id"] = f"shared-{i}"
+    report = _seal(dict(report, topic_revision=revision, padding="x" * padding))
+    db.execute(
+        "INSERT INTO research_report_versions VALUES(?,'s','t',?,?,?,'reviewed',NULL,?)",
+        (rid, revision, report["report_hash"], json.dumps(report), when),
+    )
+    return {**report, "report_id": rid}
+
+
+def _deliver(
+    db: sqlite3.Connection,
+    report: dict[str, Any],
+    when: str,
+    criterion: str,
+    *,
+    corrupt: bool = False,
+) -> None:
+    receipt = ResearchReportStore.delivery_receipt(report, ("noyra-check/" + criterion,))
+    db.execute(
+        "INSERT INTO research_report_deliveries VALUES(?,'s','t',?,?,?,?,?)",
+        (
+            report["report_id"] + criterion,
+            report["report_id"],
+            receipt["criteria_hash"],
+            "0" * 64 if corrupt else receipt["acceptance_hash"],
+            json.dumps(receipt),
+            when,
+        ),
+    )
+
+
+def test_multiple_contracts_replay_once_but_each_receipt_is_verified() -> None:
+    from unittest.mock import patch
+
+    from noyra.cognition.growth import GrowthWindow
+
+    with closing(_window_db()) as db:
+        window = GrowthWindow(db, "s", datetime(2026, 2, 1, tzinfo=UTC), float("inf"))
+        report = _version(db, "v", "2026-01-02T12:00:00Z")
+        _deliver(db, report, "2026-01-01T21:00:00Z", "v1:distinct-content:1")
+        _deliver(db, report, "2026-01-02T01:00:00+01:00", "v2:evidence-level:L3:A")
+        _deliver(db, report, "2026-01-03T12:00:00Z", "v2:evidence-level:L4:A")
+        with (
+            patch.object(
+                ResearchReportStore, "read_version", wraps=ResearchReportStore.read_version
+            ) as reads,
+            patch("noyra.cognition.research_quality.assess", wraps=assess) as grades,
+        ):
+            assert window.results() == dict(comparisons=[1, 1], deliveries=[1, 1])
+            assert window.delivery_levels and window.delivery_levels["L4"] == [1, 1]
+            assert reads.call_count == grades.call_count == 1
+        # Even an out-of-window contract of a recent version must still be checked.
+        _deliver(db, report, "2026-02-01T00:00:00Z", "v2:evidence-level:L2", corrupt=True)
+        with pytest.raises(IntegrityError, match="acceptance mismatch"):
+            window.results()
+        assert window.delivery_levels is None
+
+
+def test_report_inputs_match_original_left_join_across_time_boundaries() -> None:
+    from noyra.cognition.growth import _REPORT_INPUTS
+
+    with closing(_window_db()) as db:
+        dates = [
+            "2025-11-01T00:00:00Z",
+            "2025-12-03T02:00:00+02:00",
+            "2026-01-05T00:00:00Z",
+            "2026-02-01T00:00:00Z",
+            "invalid",
+        ]
+        for i, stamp in enumerate(dates):
+            report = _version(db, str(i), stamp, i + 1)
+            for j, accepted in enumerate(dates[:4]):
+                _deliver(db, report, accepted, f"v1:distinct-content:{j + 1}")
+        _version(db, "no-receipt", dates[1], 7)
+        db.execute(
+            "INSERT INTO research_report_deliveries VALUES('x','other','t','1',?,?,?,?)",
+            ("a" * 64, "b" * 64, "invalid", dates[2]),
+        )
+        params = dict(subject="s", start=dates[1], end=dates[3])
+        original = """SELECT v.rowid,d.rowid,v.report_id
+            FROM research_report_versions v LEFT JOIN research_report_deliveries d
+            ON d.report_id=v.report_id AND d.subject_id=v.subject_id
+            WHERE v.subject_id=:subject AND v.status='reviewed' AND
+            ((julianday(v.created_at)>=julianday(:start)
+              AND julianday(v.created_at)<julianday(:end))
+             OR (julianday(d.created_at)>=julianday(:start)
+                 AND julianday(d.created_at)<julianday(:end)))"""
+        assert sorted(map(tuple, db.execute(_REPORT_INPUTS, params))) == sorted(
+            map(tuple, db.execute(original, params))
+        )
+
+
+def test_old_reports_and_receipts_do_not_consume_the_recent_window_budget() -> None:
+    from noyra.cognition.growth import GrowthWindow
+
+    with closing(_window_db()) as db:
+        old = "2024-01-01T00:00:00Z"
+        stamp = "2026-01-03T00:00:00Z"
+        report = _version(db, "delayed", old)
+        _deliver(db, report, stamp, "v1:distinct-content:1")
+        _version(db, "current", stamp, 2)
+        db.executemany(
+            """INSERT INTO research_report_versions VALUES(?,'s','t',1,?,
+            'not read','reviewed',NULL,?)""",
+            ((str(i), f"{i:064x}", old) for i in range(12000)),
+        )
+        db.execute("""INSERT INTO research_report_deliveries
+            SELECT report_id,'s','t',report_id,report_hash,report_hash,'not read',created_at
+            FROM research_report_versions WHERE report_json='not read'""")
+        window = GrowthWindow(db, "s", datetime(2026, 2, 1, tzinfo=UTC), float("inf"))
+        # Bound database work, not machine speed. A single full scan exceeds this budget.
+        ticks = 0
+
+        def progress() -> int:
+            nonlocal ticks
+            ticks += 1
+            return int(ticks > 50)
+
+        db.set_progress_handler(progress, 100)
+        try:
+            assert window.volume() == dict(world_calls=0, attempts=0, versions=2, report_rows=2)
+            assert window.results() == dict(comparisons=[1, 1], deliveries=[0, 1])
+        finally:
+            db.set_progress_handler(None, 0)
+
+
+def test_over_cap_never_selects_report_payloads() -> None:
+    from noyra.cognition.growth import GrowthWindow
+
+    with closing(_window_db()) as db:
+        window = GrowthWindow(db, "s", datetime(2026, 2, 1, tzinfo=UTC), float("inf"))
+        db.executemany(
+            """INSERT INTO research_report_versions VALUES(?,'s','t',1,?,
+            'not read','reviewed',NULL,'2026-01-03T00:00:00Z')""",
+            ((str(i), f"{i:064x}") for i in range(65)),
+        )
+        statements: list[str] = []
+        db.set_trace_callback(statements.append)
+        with pytest.raises(OverflowError):
+            window.results()
+        assert statements and not any(
+            "report_json" in q or "acceptance_json" in q for q in statements
+        )
+
+
+def test_page_cost_lookups_are_shared_but_cutoffs_and_totals_are_version_local() -> None:
+    from noyra.cognition.research_history import _PageCosts, _version_cost
+
+    with closing(_window_db()) as db:
+        db.executescript("""
+            INSERT INTO model_calls VALUES
+            ('s','a','world_cognition:obs','2026-01-01T00:00:00Z','succeeded',0),
+            ('s','b','world_cognition:obs','2026-01-02T00:00:00Z','succeeded',0),
+            ('s','review','review','2026-01-01T00:00:00Z','succeeded',0);
+            INSERT INTO model_attempts VALUES
+            ('s','a','succeeded',3,'provider','{"status":"priced"}'),
+            ('s','b','succeeded',4,'provider','{"status":"priced"}'),
+            ('s','review','succeeded',5,'provider','{"status":"priced"}');
+        """)
+        page = _PageCosts(db, "s")
+        statements: list[str] = []
+        db.set_trace_callback(statements.append)
+        report = dict(
+            search_history=[],
+            sources={"a": dict(observation_id="obs")},
+            history=[dict(call_id="review", reviewed_at="2026-01-01T00:00:00Z")],
+        )
+        assert _version_cost(page, report)["total_microusd"] == 8
+        assert _version_cost(page, report)["total_microusd"] == 8
+        assert len(statements) == 3
+        newer = dict(report, history=[dict(call_id="review", reviewed_at="2026-01-02T00:00:00Z")])
+        assert _version_cost(page, newer)["total_microusd"] == 12
+        assert len(statements) == 5
+        db.execute("UPDATE model_attempts SET cost_microusd=6 WHERE call_id='a'")
+        assert _version_cost(_PageCosts(db, "s"), report)["total_microusd"] == 11
+
+
+def test_history_page_loads_only_visible_reports_and_shares_common_inputs() -> None:
+    from noyra.cognition.research_history import _ref, _reports
+
+    with closing(_window_db()) as db:
+        stamp = "2026-01-03T12:00:00Z"
+        for revision in range(1, 10):
+            report = _version(db, str(revision), stamp, revision, 270000 if revision == 1 else 0)
+            _deliver(db, report, stamp, "v1:distinct-content:1")
+        statements: list[str] = []
+        db.set_trace_callback(statements.append)
+        db.create_function("history_ref", 1, lambda key: _ref("s", key))
+        items, cursor = _reports(db, "s", "t", None)
+        assert [r["revision"] for r in items] == list(range(9, 1, -1))
+        assert cursor == _ref("s", "2")
+        assert all(item["cost"]["missing"] == ["reading", "review"] for item in items)
+        assert sum("FROM model_calls" in q for q in statements) == 6
+        # Probe for continuation, but reject the oversized body only on its own page.
+        with pytest.raises(OverflowError):
+            _reports(db, "s", "t", cursor)
+
+
+def test_stored_envelope_field_cannot_bypass_the_v2_hash_check() -> None:
+    from noyra.cognition.research_report import _ReceiptReview
+
+    report = _seal(dict(_report(), report_id="unexpected", topic_revision=1))
+    batch = _ReceiptReview.from_version(
+        dict(report, subject_id="s", report_json=json.dumps(report)), "s"
+    )
+    with pytest.raises(IntegrityError, match="report hash mismatch"):
+        batch.grade()
