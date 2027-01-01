@@ -603,6 +603,49 @@ def test_sqlite_quick_check_uses_a_dedicated_deadline_only_in_periodic_shards(
         kernel.close()
 
 
+@pytest.mark.parametrize("recover", [True, False])
+def test_cold_start_quick_check_gets_one_priority_slot(tmp_path: Path, recover: bool) -> None:
+    kernel = _active_kernel(tmp_path, "Noyra-cold-scan")
+    calls: list[str] = []
+
+    def scan(_context: Any) -> IntegrityCheckOutcome:
+        calls.append("scan")
+        if recover and calls.count("scan") > 1:
+            return IntegrityCheckOutcome()
+        return IntegrityCheckOutcome("incomplete", "p1", "hard_timeout")
+
+    def other(_context: Any) -> IntegrityCheckOutcome:
+        calls.append("other")
+        return IntegrityCheckOutcome()
+
+    registry = IntegrityRegistry(
+        (
+            IntegrityCheckSpec(
+                "test.other", 1, "test", frozenset({"periodic_deep", "manual"}), other
+            ),
+            IntegrityCheckSpec(
+                "core.sqlite_quick_check",
+                1,
+                "core",
+                frozenset({"startup_light", "periodic_deep", "manual"}),
+                scan,
+                "light",
+            ),
+        )
+    )
+    try:
+        controller = _controller(kernel, tmp_path, registry=registry)
+        controller.run_startup()
+        assert controller.summary()["p1"] == 1
+        controller = _controller(kernel, tmp_path, registry=registry)
+        controller.run_periodic_if_due(force=True)
+        assert controller.summary()["p1"] == (0 if recover else 1)
+        controller.run_periodic_if_due(force=True)
+        assert calls == ["scan", "scan", "other"]
+    finally:
+        kernel.close()
+
+
 def test_incomplete_shard_retries_are_bounded_and_do_not_starve_later_checks(
     tmp_path: Path,
 ) -> None:

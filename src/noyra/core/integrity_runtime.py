@@ -190,6 +190,22 @@ class IntegrityRuntimeController:
             self._state["registry_upgrade_pending"] = False
             self._evidence_recheck_pending = False
         incomplete = any(result.status == "incomplete" for result in report.checks)
+        # A cold SQLite scan can exhaust the shared startup budget. Give it
+        # one dedicated periodic slot without disturbing an existing retry pair,
+        # registry upgrade, or the normal cursor. Never retry corruption here.
+        if (
+            not upgrade_pending
+            and not self._state.get("timeout_recheck")
+            and not self._state.get("incomplete_retries")
+            and any(
+                result.id == "core.sqlite_quick_check"
+                and result.status == "incomplete"
+                and result.reason_code in ("timeout", "hard_timeout")
+                for result in report.checks
+            )
+        ):
+            self._state["timeout_recheck"] = "core.sqlite_quick_check"
+            self._state["timeout_recheck_ready"] = True
         delay = self.retry_seconds if incomplete else self.interval_seconds
         self._state["next_due_at"] = self._format_time(self._now() + timedelta(seconds=delay))
         return self._commit_report(report)

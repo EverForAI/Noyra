@@ -230,29 +230,32 @@ class ActionLedger:
         if not reason.strip():
             raise ValueError("cancellation reason is required")
         with self.database.transaction() as connection:
-            row = self._get_row(connection, action_id)
-            if row["status"] != "prepared":
-                raise InvalidTransitionError(f"cannot cancel action in state {row['status']}")
-            completed_at = utc_now()
-            connection.execute(
-                "UPDATE actions SET status = 'cancelled', result_json = ?, completed_at = ? "
-                "WHERE action_id = ?",
-                (canonical_json({"reason": reason}), completed_at, action_id),
-            )
-            self._insert_behavior_log(
-                connection,
-                row,
-                completed_at=completed_at,
-                result_status="cancelled",
-                public_goal_reference=None,
-                public_target=None,
-                side_effect_summary="none",
-                resource_summary="none",
-                public_explanation=reason,
-                redaction_reason=None,
-            )
-            self._record_revision(connection, action_id, "cancelled")
-            return self._load_connection(connection, action_id)
+            return self._cancel_connection(connection, action_id, reason)
+
+    def _cancel_connection(self, connection: Any, action_id: str, reason: str) -> ActionRecord:
+        row = self._get_row(connection, action_id)
+        if row["status"] != "prepared":
+            raise InvalidTransitionError(f"cannot cancel action in state {row['status']}")
+        completed_at = utc_now()
+        connection.execute(
+            "UPDATE actions SET status = 'cancelled', result_json = ?, completed_at = ? "
+            "WHERE action_id = ?",
+            (canonical_json({"reason": reason}), completed_at, action_id),
+        )
+        self._insert_behavior_log(
+            connection,
+            row,
+            completed_at=completed_at,
+            result_status="cancelled",
+            public_goal_reference=None,
+            public_target=None,
+            side_effect_summary="none",
+            resource_summary="none",
+            public_explanation=reason,
+            redaction_reason=None,
+        )
+        self._record_revision(connection, action_id, "cancelled")
+        return self._load_connection(connection, action_id)
 
     def recover_interrupted(self, subject_id: str) -> list[ActionRecord]:
         """Quarantine interrupted actions as unknown so they cannot execute twice."""
