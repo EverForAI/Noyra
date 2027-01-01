@@ -27,6 +27,18 @@ Sleep and fatigue operations accept a shared clock. Sleep timestamps are
 normalized to UTC milliseconds. No schema migration or historical data rewrite
 is needed for this protocol.
 
+## Unsent expression at sleep admission
+
+A single prepared autonomous draft may be withheld at sleep entry when the
+planner, private draft, initial action revision and one completed review attempt
+agree. Both the call and attempt must record `provider_outcome_unknown` with
+unknown status. The draft must never have started or charged a capability.
+Ambiguous evidence, other blockers and assistance actions retain the ordinary
+conflict policy. Cancellation, its behavior log, the private round receipt and
+sleep admission commit together. The unknown model outcome and reservation are
+not settled, retried or counted as publication. Already paused subjects still
+require explicit operator review; this path does not resume them.
+
 ## Loop advancement and persistent failures
 
 Each sleep tick has a tracked lease, including while its reflection callback

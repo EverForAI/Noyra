@@ -177,7 +177,7 @@ class AutonomousExpressionTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tuple(row), ("cancelled", "parent_expression_review_failed"))
         self.assertEqual(len(self.provider.requests), 1)
 
-    async def test_unknown_review_is_not_resent_on_next_day(self) -> None:
+    async def _unknown_review(self, code: str) -> tuple[str, str]:
         self.worker.settings = self.settings.model_copy(
             update={"max_expression_model_calls_per_day": 1}
         )
@@ -198,13 +198,77 @@ class AutonomousExpressionTestCase(unittest.IsolatedAsyncioTestCase):
         )
         ledger.start_attempt(attempt.attempt_id)
         ledger.finish_attempt(
-            attempt.attempt_id, "unknown", usage=None, cost_microusd=None, error_code="unknown"
+            attempt.attempt_id, "unknown", usage=None, cost_microusd=None, error_code=code
         )
-        ledger.finish_call(call.call_id, "unknown", error_code="unknown")
+        ledger.finish_call(call.call_id, "unknown", error_code=code)
+        return action_id, call.call_id
+
+    async def test_unknown_review_is_not_resent_on_next_day(self) -> None:
+        await self._unknown_review("unknown")
         self.now += timedelta(days=1)
         self.assertEqual(await self.worker.run_due(), "expression_review_wait")
         self.assertEqual(len(self.provider.requests), 1)
         self.assertEqual(PublicArchive(self.db).admin(self.subject), [])
+
+    async def test_sleep_retires_only_unsent_draft_without_settling_unknown_cost(self) -> None:
+        from noyra.sleep import SleepEngine
+
+        action, call = await self._unknown_review("provider_outcome_unknown")
+        self.assertEqual(await self.worker.run_due(), "expression_review_wait")
+        engine = SleepEngine(self.db, self.subject)
+        with (
+            patch.object(engine.lifecycle, "_transition_connection", side_effect=RuntimeError),
+            self.assertRaises(RuntimeError),
+        ):
+            engine.start("schedule", "rest")
+        self.assertEqual(ActionLedger(self.db).recoverable(self.subject)[0].action_id, action)
+        run = engine.start("schedule", "rest")
+        self.assertEqual(engine.start("schedule", "rest").sleep_id, run.sleep_id)
+        with self.db.connection() as c:
+            self.assertEqual(
+                c.execute("SELECT status FROM actions WHERE action_id=?", (action,)).fetchone()[0],
+                "cancelled",
+            )
+            self.assertEqual(
+                c.execute(
+                    "SELECT count(*) FROM events WHERE event_type='expression_round_terminal'"
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                c.execute("SELECT status FROM model_attempts WHERE call_id=?", (call,)).fetchone()[
+                    0
+                ],
+                "unknown",
+            )
+        self.assertEqual(ModelLedger(self.db).get_call(call).status, "unknown")
+        self.assertEqual(len(self.provider.requests), 1)
+        self.assertEqual(PublicArchive(self.db).admin(self.subject), [])
+        ActionLedger(self.db).verify_integrity(self.subject)
+
+    async def test_charged_draft_remains_a_sleep_blocker(self) -> None:
+        from noyra.sleep import SleepEngine
+        from noyra.sleep.errors import SleepStateConflictError
+
+        action, _ = await self._unknown_review("provider_outcome_unknown")
+        self.worker.store.capabilities.use(
+            self.subject, "publish", "instance:" + self.subject, side_effect=True, action_id=action
+        )
+        with self.assertRaises(SleepStateConflictError):
+            SleepEngine(self.db, self.subject).start("schedule", "rest")
+        self.assertEqual(ActionLedger(self.db).recoverable(self.subject)[0].action_id, action)
+
+    async def test_sleep_preserves_unrecognized_review_and_started_action(self) -> None:
+        from noyra.sleep import SleepEngine
+        from noyra.sleep.errors import SleepStateConflictError
+
+        action, _ = await self._unknown_review("unknown")
+        engine = SleepEngine(self.db, self.subject)
+        with self.assertRaises(SleepStateConflictError):
+            engine.start("schedule", "rest")
+        ActionLedger(self.db).start(action)
+        with self.assertRaises(SleepStateConflictError):
+            engine.start("schedule", "rest")
 
     def test_public_expression_context_excludes_private_memories_goals_and_messages(self) -> None:
         from noyra.core import EventStore

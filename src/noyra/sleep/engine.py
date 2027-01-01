@@ -4,15 +4,16 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from noyra.core.actions import ActionLedger
 from noyra.core.cognitive_waits import cancel_terminal_waits
-from noyra.core.database import Database
+from noyra.core.database import Database, action_state_hash
 from noyra.core.errors import IntegrityError, NotFoundError
 from noyra.core.events import EventStore
 from noyra.core.identity import IdentityStore
 from noyra.core.lifecycle import LifecycleManager
 from noyra.core.private_sources import private_call_withdrawn, private_event_inputs
 from noyra.core.snapshots import SnapshotStore
-from noyra.core.types import canonical_json, content_hash, new_id, utc_now
+from noyra.core.types import canonical_json, content_hash, new_id, strict_json_loads, utc_now
 from noyra.mind.belief import BeliefStore
 from noyra.mind.memory import MemoryStore
 from noyra.mind.validation import validate_causal_source_ids, validate_event_ids
@@ -99,7 +100,7 @@ class SleepEngine:
                 return self._from_row(existing)
             if self.lifecycle.mutation_guard is not None:
                 self.lifecycle.mutation_guard(connection)
-            self._require_quiescent_actions(connection)
+            self._require_quiescent_actions(connection, entering_sleep=True)
             lifecycle = connection.execute(
                 "SELECT state FROM runtime_state WHERE subject_id = ?", (self.subject_id,)
             ).fetchone()
@@ -746,16 +747,113 @@ class SleepEngine:
             ),
         )
 
-    def _require_quiescent_actions(self, connection: Any) -> None:
-        row = connection.execute(
-            "SELECT action_id, status FROM actions WHERE subject_id = ? "
-            "AND status IN ('prepared', 'executing') LIMIT 1",
-            (self.subject_id,),
+    def _retire_unreviewed_draft(self, connection: Any, action: Any) -> bool:
+        """Settle only a never-started draft at the sleep boundary, not its model call.
+
+        The same write transaction guards the evidence, cancellation, receipt and
+        sleep transition. Any other blocker rolls the entire operation back.
+        """
+        key = action["idempotency_key"] or ""
+        if (
+            action["status"] != "prepared"
+            or action["action_type"] != "expression"
+            or action["tool"] != "autonomous_expression"
+            or not key.startswith("expression:")
+            or key.startswith("expression:help:")
+            or action["started_at"] is not None
+            or action["completed_at"] is not None
+            or action["result_json"] is not None
+            or action["retry_count"] != 0
+            or action["side_effect"] != 1
+        ):
+            return False
+        action_id = action["action_id"]
+        planner = key.removeprefix("expression:")
+        terminal = "evt_expression_done_" + content_hash(planner)
+        revisions = connection.execute(
+            "SELECT subject_id,revision_number,status,state_hash FROM action_revisions "
+            "WHERE action_id=? LIMIT 2",
+            (action_id,),
+        ).fetchall()
+        if (
+            len(revisions) != 1
+            or tuple(revisions[0]) != (self.subject_id, 1, "prepared", action_state_hash(action))
+            or connection.execute(
+                "SELECT 1 FROM capability_uses WHERE action_id=? LIMIT 1", (action_id,)
+            ).fetchone()
+            or connection.execute(
+                "SELECT 1 FROM behavior_logs WHERE action_id=? LIMIT 1", (action_id,)
+            ).fetchone()
+            or connection.execute("SELECT 1 FROM events WHERE event_id=?", (terminal,)).fetchone()
+        ):
+            return False
+        draft = connection.execute(
+            "SELECT e.payload_json,e.payload_hash FROM events e JOIN model_calls p "
+            "ON p.subject_id=e.subject_id AND p.call_id=? AND p.status='succeeded' "
+            "AND p.purpose GLOB 'expression_plan:*' WHERE e.subject_id=? AND e.event_id=? "
+            "AND e.source='subject' AND e.event_type='expression_draft' "
+            "AND e.payload_archive_key IS NULL",
+            (planner, self.subject_id, "evt_expression_draft_" + content_hash(action_id)),
         ).fetchone()
-        if row is not None:
-            raise SleepStateConflictError(
-                f"sleep requires action {row['action_id']} in {row['status']} to settle"
-            )
+        if not draft:
+            return False
+        payload = strict_json_loads(draft[0])
+        if (
+            not isinstance(payload, dict)
+            or content_hash(payload) != draft[1]
+            or payload.get("action_id") != action_id
+            or payload.get("planner_call_id") != planner
+            or payload.get("draft_hash") != action["input_hash"]
+            or content_hash(payload.get("draft")) != action["input_hash"]
+        ):
+            return False
+        reviews = connection.execute(
+            "SELECT m.status,m.error_code,m.completed_at,a.status,a.error_code,a.completed_at "
+            "FROM model_calls m LEFT JOIN model_attempts a ON a.call_id=m.call_id "
+            "AND a.subject_id=m.subject_id WHERE m.subject_id=? AND m.purpose=? LIMIT 2",
+            (self.subject_id, "expression_review:" + action_id),
+        ).fetchall()
+        if len(reviews) != 1:
+            return False
+        status, code, completed, attempt, error, ended = reviews[0]
+        if not (
+            status == attempt == "unknown"
+            and code == error == "provider_outcome_unknown"
+            and completed
+            and ended
+        ):
+            return False
+        ActionLedger(self.database)._cancel_connection(
+            connection, action_id, "Draft withheld before sleep: review outcome unknown."
+        )
+        self.events._append_connection(
+            connection,
+            self.subject_id,
+            "expression_round_terminal",
+            "subject",
+            {"planner_call_id": planner, "action_id": action_id, "status": "cancelled"},
+            privacy_level="private",
+            causal_parent_ids=(),
+            occurred_at=self.clock(),
+            event_id=terminal,
+        )
+
+        return True
+
+    def _require_quiescent_actions(self, connection: Any, *, entering_sleep: bool = False) -> None:
+        rows = connection.execute(
+            "SELECT * FROM actions WHERE subject_id = ? "
+            "AND status IN ('prepared', 'executing') LIMIT 2",
+            (self.subject_id,),
+        ).fetchall()
+        if not rows:
+            return
+        row = rows[0]
+        if entering_sleep and len(rows) == 1 and self._retire_unreviewed_draft(connection, row):
+            return
+        raise SleepStateConflictError(
+            f"sleep requires action {row['action_id']} in {row['status']} to settle"
+        )
 
     def _mark_fatigue_sleeping(self, connection: Any, reason: str) -> None:
         row = connection.execute(
