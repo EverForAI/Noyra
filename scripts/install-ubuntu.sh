@@ -937,7 +937,12 @@ on_error() {
     # Migrations can succeed before component publication fails. Never restart
     # schema-incompatible old code or discard the only compatible new runtime.
     local old_data_compatible=true
-    if [[ "$migration_started" == true && -f "$DATA_DIR/noyra.sqlite3" ]]; then
+    if [[ "$migration_started" == true && ! -f "$DATA_DIR/noyra.sqlite3" ]]; then
+      old_data_compatible=false
+      database_recovery_required=true
+      service_was_stopped=false
+      echo 'Database unavailable after migration started; retaining both releases and leaving Noyra stopped.' >&2
+    elif [[ "$migration_started" == true ]]; then
       if [[ -z "$old_current" ]] || ! verify_release_schema_contract "$RELEASES_DIR/$old_current"; then
         old_data_compatible=false
         database_recovery_required=true
