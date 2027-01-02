@@ -803,6 +803,31 @@ If the service was stopped, the installer preserves that state. The upgrade task
 confirmation for the installed release, including when the installer cannot persist its readiness marker.
 `phase: readiness_verified` confirms that the installer recorded a successful readiness check.
 
+### Encrypted restart and recovery after migration
+
+After unlocking the verified mount, the stock helper starts the application and
+restores the enabled upgrade watcher if absent. It first runs the enabled
+interruption recovery unit unless an upgrade is active. Disabled watchers remain
+disabled. The installer refreshes the known unmodified legacy helper only; review
+locally customized copies separately. Re-running unlock on the mounted volume
+also retries watcher startup. Do not submit another request during recovery.
+
+The default readiness budget is 360 seconds after service start, including
+time for a delayed SQLite recheck. Only HTTP 200 from loopback counts. For
+custom scan budgets set an appropriate explicit --ready-timeout (maximum 1800).
+Read-only Git status probes disable optional writes so a root refresh under
+umask 0027 does not replace the service-readable index. Existing unreadable
+indexes require an operator to verify the official root-owned checkout and
+restore read access to the index before the first upgrade. Never grant write access.
+
+If readiness fails after migration, inspect the root installation report,
+selected release, actual schema, verified backup and live health separately.
+An incompatible prior release must not be selected for automatic restart.
+A retained target is not proof of success. Keep the service stopped until
+the selected release, components and schema are confirmed compatible. Verify
+the cold backup before a controlled start or a matching code-and-data restore.
+A later recovery never rewrites the original failed job as successful.
+
 Stable is the default. Provision the release reviewer's **public** Ed25519 key
 (base64 raw 32 bytes, independently obtained) as root-owned mode 0644 at
 `/etc/noyra/release-evidence-public-key`; never download the trust key together

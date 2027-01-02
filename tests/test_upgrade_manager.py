@@ -80,6 +80,7 @@ class UpgradeManagerTestCase(unittest.TestCase):
             self.manager._git("status", "--porcelain", "--untracked-files=all")
 
         command = run.call_args.args[0]
+        self.assertIn("--no-optional-locks", command)
         self.assertIn(f"safe.directory={self.repo.resolve()}", command)
 
     def test_version_check_returns_bounded_safe_projection(self: Self) -> None:

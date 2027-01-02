@@ -11,6 +11,8 @@ test_root="$(mktemp -d "${TMPDIR:-/tmp}/noyra-upgrade-runner.XXXXXX")"
 cleanup() { rm -rf --one-file-system -- "$test_root"; }
 trap cleanup EXIT
 
+# Keep the fixture independent of host Git filters and line endings.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export NOYRA_UPGRADE_TEST_MODE=1
 export NOYRA_UPGRADE_TEST_ROOT="$test_root"
 export NOYRA_UPGRADE_TEST_REMOTE_URL="$test_root/origin.git"
@@ -221,5 +223,69 @@ done
 rm -rf -- "$test_root/state"
 bash "$runner" --recover-only
 [[ ! -e "$test_root/state" ]] || fail 'recovery recreated unavailable storage'
+
+# A root status refresh under umask 0027 must not replace the shared index.
+(
+  source "$root/scripts/lib/release-source.sh"
+  umask 0027
+  mkdir "$test_root/snapshot"
+  chmod 0644 "$work/.git/index"
+  touch -d '2001-01-01' "$work/source.txt"
+  before="$(stat -c '%i:%a' "$work/.git/index")"
+  noyra_snapshot_release_source "$work" "$(git -C "$work" rev-parse HEAD)" "$test_root/snapshot"
+  [[ "$(stat -c '%i:%a' "$work/.git/index")" == "$before" ]] || fail 'snapshot replaced the shared Git index'
+)
+
+# Run the real readiness loop against a virtual clock without a system service.
+(
+  source <(sed -n '/^start_and_check() {$/,/^}$/p' "$root/scripts/install-ubuntu.sh")
+  env_value() { echo 8765; }
+  systemctl() { return 0; }
+  SECONDS=0
+  sleep() { SECONDS=$((SECONDS + 10)); }
+  curl() { if (( SECONDS < 90 )); then echo 503; else echo 200; fi; }
+  unset NOYRA_READY_TIMEOUT_SECONDS
+  source <(sed -n '/^ready_timeout=/p' "$root/scripts/install-ubuntu.sh")
+  [[ "$ready_timeout" -ge 300 ]] || fail 'default budget cannot cover a cold recheck'
+  start_and_check || fail 'delayed integrity recovery failed'
+  ready_timeout=2
+  curl() { echo 302; }
+  if start_and_check 2>/dev/null; then fail 'redirect counted as ready'; fi
+  systemctl() { return 1; }
+  curl() { echo 200; }
+  if start_and_check; then fail 'start failure counted as ready'; fi
+)
+
+# Exercise actual error handling without touching real service units or pointers.
+for mode in compatible incompatible unavailable stop_failed; do
+  (
+    source <(sed -n '/^on_error() {$/,/^}$/p' "$root/scripts/install-ubuntu.sh")
+    CONTROL_LAYOUT_CHANGED=false UPGRADE_COMPONENTS_CHANGED=false MIGRATION_COMPONENTS_CHANGED=false
+    cleanup_failed=false switched=true old_current=old release_id=new service_active=true
+    migration_completed=true backup_restore_verified=true backup_path=verified
+    upgrade_components_restored=true migration_components_restored=true
+    database_recovery_required=false DATA_DIR="$test_root/db-$mode" RELEASES_DIR="$test_root/releases"
+    mkdir "$DATA_DIR"
+    if [[ "$mode" != unavailable ]]; then touch "$DATA_DIR/noyra.sqlite3"; fi
+    cleanup_staging() { :; }
+    noyra_control_layout_restore() { :; }
+    restore_profile_dropin_after_failure() { :; }
+    read_pointer() { echo new; }
+    CURRENT_LINK=unused
+    verify_release_schema_contract() { [[ "$mode" == compatible || "$1" == "$RELEASES_DIR/new" ]]; }
+    restore_pointers_after_failure() { touch "$DATA_DIR/switched"; }
+    systemctl() {
+      if [[ "$1" == stop && "$mode" == stop_failed ]]; then return 1; fi
+      if [[ "$1" == start ]]; then touch "$DATA_DIR/started"; fi
+    }
+    on_error 17 from-exit 2>/dev/null && fail 'failure became success' || [[ $? == 17 ]]
+    if [[ "$mode" == compatible ]]; then
+      [[ -f "$DATA_DIR/switched" && -f "$DATA_DIR/started" ]] || fail 'compatible rollback missing'
+    else
+      [[ ! -e "$DATA_DIR/switched" && ! -e "$DATA_DIR/started" ]] || fail 'unsafe rollback'
+      [[ "$mode" == stop_failed || "$database_recovery_required" == true ]] || fail 'missing recovery flag'
+    fi
+  )
+done
 
 echo 'upgrade runner contract checks passed'

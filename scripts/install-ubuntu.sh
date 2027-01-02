@@ -9,7 +9,8 @@ profile="${NOYRA_INSTALL_PROFILE:-base}"
 release_id="${NOYRA_RELEASE_ID:-}"
 rollback=false
 start_requested=false
-ready_timeout="${NOYRA_READY_TIMEOUT_SECONDS:-60}"
+# Allow a cold startup plus a delayed dedicated SQLite recheck (60s + 180s).
+ready_timeout="${NOYRA_READY_TIMEOUT_SECONDS:-360}"
 backup_dir="${NOYRA_UPGRADE_BACKUP_DIR:-/var/backups/noyra}"
 backup_dir_default=false
 if [[ -z "${NOYRA_UPGRADE_BACKUP_DIR+x}" ]]; then
@@ -111,6 +112,8 @@ TARGET_ACTIVATION_RECOVER_UNIT=/etc/systemd/system/noyra-target-activation-recov
 SOAK_COLLECTOR=/usr/local/libexec/noyra-soak-collector.py
 SOAK_SERVICE_UNIT=/etc/systemd/system/noyra-soak.service
 SOAK_TIMER_UNIT=/etc/systemd/system/noyra-soak.timer
+UNLOCK_HELPER=/usr/local/sbin/noyra-storage-unlock
+managed_unlock=()
 BACKUP_KEYRING="$CONFIG_DIR/backup-keyring.json"
 BACKUP_STORAGE_IDENTITY="$CONFIG_DIR/backup-storage-identity.conf"
 RECOVERY_MANIFEST="$CONFIG_DIR/recovery-manifest.json"
@@ -804,18 +807,18 @@ PY
 }
 
 start_and_check() {
-  local port elapsed
+  local port started code
   port="$(env_value NOYRA_PORT 8765)"
   [[ "$port" =~ ^[0-9]+$ ]] || { echo 'NOYRA_PORT is invalid.' >&2; return 1; }
-  systemctl start noyra
-  elapsed=0
-  while (( elapsed < ready_timeout )); do
-    if systemctl is-active --quiet noyra && \
-      curl --fail --silent --show-error --max-time 3 "http://127.0.0.1:${port}/health/ready" >/dev/null; then
+  systemctl start noyra || return 1
+  started=$SECONDS
+  while (( SECONDS - started < ready_timeout )); do
+    if systemctl is-active --quiet noyra &&
+      code="$(curl --noproxy '*' --silent --max-time 3 --output /dev/null --write-out '%{http_code}' \
+        "http://127.0.0.1:${port}/health/ready")" && [[ "$code" == 200 ]]; then
       return 0
     fi
     sleep 1
-    ((elapsed += 1))
   done
   echo "Noyra release did not become ready within ${ready_timeout}s." >&2
   return 1
@@ -864,7 +867,7 @@ on_error() {
     if ! noyra_upgrade_components_restore \
       "$UPGRADE_RUNNER" "$UPGRADE_PATH_UNIT" "$UPGRADE_RUNNER_UNIT" "$UPGRADE_RECOVER_UNIT" \
       "$UNIT_FILE" "$SIGNER_UNIT" "$STORAGE_DROPIN" \
-      "$SOAK_COLLECTOR" "$SOAK_SERVICE_UNIT" "$SOAK_TIMER_UNIT"; then
+      "$SOAK_COLLECTOR" "$SOAK_SERVICE_UNIT" "$SOAK_TIMER_UNIT" "${managed_unlock[@]}"; then
       upgrade_components_restored=false
       echo 'Failed to restore root upgrade components; Noyra will remain stopped.' >&2
       status=1
@@ -888,27 +891,45 @@ on_error() {
     status=1
   fi
   if [[ "$switched" == true ]]; then
-    systemctl stop noyra >/dev/null 2>&1 || true
     local restored=true
-    if ! restore_pointers_after_failure; then
+    # Never repoint current at a binary that cannot open the migrated data.
+    # Keep the compatible release stopped for recovery; this is NOT readiness.
+    if ! systemctl stop noyra >/dev/null 2>&1; then
+      restored=false
+      echo 'Could not stop the selected release. Check the service before recovery.' >&2
+    elif [[ "$backup_restore_verified" == true && ! -f "$DATA_DIR/noyra.sqlite3" ]]; then
+      restored=false
+      database_recovery_required=true
+      echo 'Migrated data is unavailable. Verify the mount before recovery.' >&2
+    elif [[ -n "$old_current" && -f "$DATA_DIR/noyra.sqlite3" ]] &&
+      ! verify_release_schema_contract "$RELEASES_DIR/$old_current"; then
+      restored=false
+      database_recovery_required=true
+      echo 'Previous release failed the schema contract check after rollback assessment; leaving Noyra stopped.' >&2
+      if [[ "$migration_completed" == true && "$backup_restore_verified" == true &&
+            "$(read_pointer "$CURRENT_LINK")" == "$release_id" ]] &&
+         verify_release_schema_contract "$RELEASES_DIR/$release_id"; then
+        echo 'Migrated data matches the selected release. Verify service readiness before resuming.' >&2
+      else
+        echo 'Compatibility is unconfirmed. Inspect the verified backup before any restart.' >&2
+      fi
+    elif ! restore_pointers_after_failure; then
       restored=false
       echo 'Failed to restore the previous release pointers; service will remain stopped.' >&2
     fi
     if [[ "$upgrade_components_restored" != true || "$migration_components_restored" != true ]]; then
       restored=false
     fi
-    if [[ "$restored" == true && -n "$old_current" && -f "$DATA_DIR/noyra.sqlite3" ]] && \
-      ! verify_release_schema_contract "$RELEASES_DIR/$old_current"; then
-      restored=false
-      database_recovery_required=true
-      echo 'Previous release failed the schema contract check after rollback; leaving Noyra stopped.' >&2
-    fi
     restore_profile_dropin_after_failure
     if [[ "$service_active" == true && "$restored" == true && "$cleanup_failed" == false ]]; then
       systemctl daemon-reload >/dev/null 2>&1 || true
       systemctl start noyra >/dev/null 2>&1 || true
     fi
-    echo "Upgrade failed after pointer switch; old release ${old_current:-unknown} was restored." >&2
+    if [[ "$restored" == true ]]; then
+      echo "Upgrade failed after pointer switch; old release ${old_current:-unknown} was restored." >&2
+    else
+      echo 'Upgrade failed; inspect the selected release and database compatibility before restart.' >&2
+    fi
     if [[ -n "$backup_path" ]]; then
       echo "The data backup is at ${backup_path}. Keep the service stopped until migration compatibility is confirmed; restore data manually if the new release ran migrations." >&2
     fi
@@ -1314,11 +1335,20 @@ noyra_control_layout_record_file "$UPGRADE_HANDOFF_LOCK"
 LIBEXEC_DIR=/usr/local/libexec
 UPGRADE_RUNNER="$LIBEXEC_DIR/noyra-upgrade-runner.sh"
 UPGRADE_COMPONENT_BACKUP_DIR="$INSTALL_DIR/.upgrade-components.$$.$RANDOM"
+# Update only the stock pre-watcher helper. Keep local customizations intact.
+if [[ -f "$UNLOCK_HELPER" && ! -L "$UNLOCK_HELPER" &&
+      "$(stat -c '%u:%g:%a:%h' "$UNLOCK_HELPER")" == 0:0:755:1 &&
+      "$(sha256sum "$UNLOCK_HELPER" | cut -d' ' -f1)" == d946b6a47a8d9c3f3c770a4d9b5b596d20893aca5274b57dc64fd180f3cf3faa ]]; then
+  managed_unlock+=("$UNLOCK_HELPER")
+fi
 noyra_upgrade_components_snapshot \
   "$UPGRADE_COMPONENT_BACKUP_DIR" "$UPGRADE_RUNNER" "$UPGRADE_PATH_UNIT" \
   "$UPGRADE_RUNNER_UNIT" "$UPGRADE_RECOVER_UNIT" "$UNIT_FILE" "$SIGNER_UNIT" "$STORAGE_DROPIN" \
-  "$SOAK_COLLECTOR" "$SOAK_SERVICE_UNIT" "$SOAK_TIMER_UNIT"
+  "$SOAK_COLLECTOR" "$SOAK_SERVICE_UNIT" "$SOAK_TIMER_UNIT" "${managed_unlock[@]}"
 noyra_upgrade_components_mark_changed
+if (( ${#managed_unlock[@]} )); then
+  install -o root -g root -m 0755 "$SOURCE_DIR/scripts/unlock-ubuntu-single-disk-storage.sh" "$UNLOCK_HELPER"
+fi
 systemctl stop noyra-soak.timer >/dev/null 2>&1 || true
 install -o root -g root -m 0644 "$SOURCE_DIR/deploy/systemd/noyra.service" "$UNIT_FILE"
 for upgrade_file in \
@@ -1518,7 +1548,7 @@ if [[ "$service_active" == true || "$start_requested" == true ]]; then
   if start_and_check; then
     readiness_verified=true
   else
-    echo 'New release failed readiness; restoring the previous code pointer.' >&2
+    echo 'New release failed readiness; assessing rollback compatibility.' >&2
     on_error 1
   fi
 fi

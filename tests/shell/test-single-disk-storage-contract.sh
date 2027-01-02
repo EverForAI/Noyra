@@ -45,7 +45,7 @@ stub find 'exit 0'
 stub findmnt 'exit 1'
 stub mount 'exit 1'
 stub umount 'exit 0'
-stub systemctl '[[ "${1:-}" == is-active ]] && exit 3; exit 0'
+stub systemctl '[[ "$1" == show ]] && echo inactive; [[ "$1" == is-active ]] && exit 3; exit 0'
 stub df 'printf "%s\n" "Filesystem 1024-blocks Used Available Capacity Mounted on" "contract 100000000 0 100000000 0%% /"'
 
 run_setup() {
@@ -114,5 +114,46 @@ if PATH="$stub_dir:$PATH" bash "$unlock_script" --config "$test_root/config-link
   fail 'configuration symlink was accepted'
 fi
 grep -F 'Storage configuration is unavailable' "$test_root/unlock.stderr" >/dev/null || fail 'configuration symlink error was not reported'
+
+# Isolated systemd contract: no host mounts or service changes.
+(
+  source <(sed -n '/^upgrade_busy() {$/,/^}$/p; /^restore_upgrade_watcher() {$/,/^}$/p' "$unlock_script")
+  systemctl() {
+    case "$1" in
+      show) if [[ "$mode" == busy ]]; then echo activating; else echo inactive; fi ;;
+      is-enabled) [[ "$mode" != disabled ]] ;;
+      is-active)
+        if [[ "$3" == noyra-upgrade.path ]]; then [[ "$watching" == true ]]
+        else [[ "$mode" == busy ]]; fi ;;
+      start)
+        calls+=" $2"
+        if [[ "$2" == noyra-upgrade.path ]]; then watching=true; fi ;;
+      *) fail 'unexpected systemd operation' ;;
+    esac
+  }
+  for mode in disabled busy normal; do
+    watching=false calls=''
+    restore_upgrade_watcher
+    restore_upgrade_watcher
+    case "$mode" in
+      disabled) [[ -z "$calls" ]] || fail 'disabled watcher started' ;;
+      busy) [[ "$calls" == ' noyra-upgrade.path' ]] || fail 'active task misclassified' ;;
+      normal) [[ "$calls" == ' noyra-upgrade-recover.service noyra-upgrade.path' ]] || fail 'wrong watcher order' ;;
+    esac
+  done
+  # The already-mounted path must repair the watcher too, but only after
+  # validating the expected mount and successfully starting the application.
+  source <(sed -n '/^unlock_storage() {$/,/^}$/p' "$unlock_script")
+  ensure_mount_point() { :; }
+  cleanup_on_error() { :; }
+  mountpoint() { return 0; }
+  findmnt() { [[ "$valid" == true ]]; }
+  MOUNT_POINT=/var/lib/noyra MAPPER=noyra-data
+  mode=normal watching=false calls='' valid=true
+  unlock_storage >/dev/null
+  [[ "$calls" == ' noyra noyra-upgrade-recover.service noyra-upgrade.path' ]] || fail 'mounted retry skipped watcher'
+  valid=false
+  if (unlock_storage) >/dev/null 2>&1; then fail 'unexpected mount accepted'; fi
+)
 
 echo 'single-disk storage contract checks passed'
