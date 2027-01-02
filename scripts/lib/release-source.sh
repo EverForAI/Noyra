@@ -8,7 +8,7 @@ noyra_snapshot_release_source() {
   [[ -d "$destination" && ! -L "$destination" ]] || return 1
   [[ -z "$(find "$destination" -mindepth 1 -print -quit)" ]] || return 1
   [[ "$(git -C "$source_dir" rev-parse --verify 'HEAD^{commit}')" == "$source_sha" ]] || return 1
-  status="$(git -C "$source_dir" status --porcelain --untracked-files=all)" || return 1
+  status="$(git --no-optional-locks -C "$source_dir" status --porcelain --untracked-files=all)" || return 1
   if [[ -n "$status" ]]; then
     echo 'Release source is dirty; commit or remove changes before installing.' >&2
     return 1

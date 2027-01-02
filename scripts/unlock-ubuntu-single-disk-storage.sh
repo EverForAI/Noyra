@@ -174,7 +174,32 @@ cleanup_on_error() {
   exit "$status"
 }
 
+upgrade_busy() {
+  local state
+  # A oneshot runner remains "activating" throughout the install.
+  state="$(systemctl show -p ActiveState --value noyra-upgrade.service)" ||
+    fail 'Cannot confirm upgrade state.'
+  case "$state" in
+    inactive|failed) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 lock_storage() {
+  if mountpoint -q "$MOUNT_POINT"; then
+    findmnt -rn -S "/dev/mapper/$MAPPER" -T "$MOUNT_POINT" >/dev/null ||
+      fail "The data mount is occupied by another device: $MOUNT_POINT"
+  fi
+  if upgrade_busy; then
+    fail 'Upgrade in progress; storage remains mounted.'
+  fi
+  if systemctl is-active --quiet noyra-upgrade.path; then
+    systemctl stop noyra-upgrade.path || fail 'Could not stop the upgrade watcher.'
+    if upgrade_busy; then
+      systemctl start noyra-upgrade.path
+      fail 'Upgrade in progress; storage remains mounted.'
+    fi
+  fi
   if systemctl is-active --quiet noyra; then
     systemctl stop noyra || fail 'Could not stop the noyra service.'
   fi
@@ -194,6 +219,19 @@ lock_storage() {
   echo "Locked Noyra storage: $IMAGE"
 }
 
+restore_upgrade_watcher() {
+  # The path unit may have been skipped before the encrypted mount existed.
+  systemctl is-enabled --quiet noyra-upgrade.path || return 0
+  if systemctl is-active --quiet noyra-upgrade.path; then return 0; fi
+  if ! upgrade_busy &&
+     systemctl is-enabled --quiet noyra-upgrade-recover.service; then
+    systemctl start noyra-upgrade-recover.service ||
+      fail 'Storage mounted; upgrade recovery failed. Check the journal.'
+  fi
+  systemctl start noyra-upgrade.path && systemctl is-active --quiet noyra-upgrade.path ||
+    fail 'Storage mounted; upgrade watcher did not start. Check the journal.'
+}
+
 unlock_storage() {
   local existing_loop
   trap cleanup_on_error EXIT
@@ -202,6 +240,7 @@ unlock_storage() {
     findmnt -rn -S "/dev/mapper/$MAPPER" -T "$MOUNT_POINT" >/dev/null ||
       fail "The data mount is occupied by another device: $MOUNT_POINT"
     systemctl start noyra
+    restore_upgrade_watcher
     echo "Noyra storage is already mounted: $MOUNT_POINT"
     return 0
   fi
@@ -228,6 +267,7 @@ unlock_storage() {
     echo 'Storage is mounted, but the noyra service failed to start.' >&2
     exit 1
   fi
+  restore_upgrade_watcher
   echo "Unlocked and mounted Noyra storage: $MOUNT_POINT"
 }
 

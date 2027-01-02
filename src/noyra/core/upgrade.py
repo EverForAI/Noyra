@@ -37,7 +37,7 @@ _RECOMMENDATIONS = {
     "upgrade_interrupted": "检查磁盘和服务状态后重新执行版本检查, 再发起升级。",
     "storage_unavailable": "确认 /var/lib/noyra 的存储已挂载且可写, 然后重试升级或恢复。",
     "upgrade_install_failed": (
-        "保留当前版本, 查看升级日志和 /health/ready; 确认旧版本健康后再重试。"
+        "核对安装报告、当前版本、数据库兼容性和 /health/ready; 不要盲目重试或回退代码。"
     ),
 }
 
@@ -123,6 +123,7 @@ class UpgradeManager:
             result = subprocess.run(
                 [
                     "git",
+                    "--no-optional-locks",
                     "-c",
                     f"safe.directory={repository}",
                     "-C",

@@ -20,6 +20,10 @@ remove_mode="$4"
 migration_started="$5"
 schema_compatible="$6"
 switched="$7"
+backup_restore_verified="$8"
+migration_completed="$9"
+release_id=failed-release
+CURRENT_LINK="$root/current"
 CONTROL_LAYOUT_CHANGED=false
 UPGRADE_COMPONENTS_CHANGED=false
 MIGRATION_COMPONENTS_CHANGED=false
@@ -40,8 +44,12 @@ release_root="$RELEASES_DIR/failed-release"
 cleanup_staging(){ :; }
 noyra_control_layout_restore(){ :; }
 restore_profile_dropin_after_failure(){ :; }
-restore_pointers_after_failure(){ :; }
-verify_release_schema_contract(){ [[ "$schema_compatible" == true ]]; }
+restore_pointers_after_failure(){ printf old > "$CURRENT_LINK"; }
+read_pointer(){ cat "$1"; }
+verify_release_schema_contract(){
+  printf '%s\n' "$1" >> "$root/schema.log"
+  [[ "$1" == "$release_root" || "$schema_compatible" == true ]]
+}
 systemctl(){ printf '%s\n' "$*" >> "$root/service.log"; }
 write_install_report(){
   printf '%s:%s:%s:%s\n' "$1" "$cleanup_failed" "$service_was_stopped" \
@@ -97,7 +105,10 @@ def invoke(
     migration: bool = True,
     compatible: bool = True,
     switched: bool = False,
+    backup_verified: bool = True,
+    migration_completed: bool = True,
 ) -> subprocess.CompletedProcess[str]:
+    (root / "current").write_text("failed-release" if switched else "old")
     return subprocess.run(
         [
             "bash",
@@ -111,6 +122,8 @@ def invoke(
             str(migration).lower(),
             str(compatible).lower(),
             str(switched).lower(),
+            str(backup_verified and migration).lower(),
+            str(migration_completed and migration).lower(),
         ],
         capture_output=True,
         text=True,
@@ -214,6 +227,7 @@ def test_new_cleanup_keeps_schema_and_pointer_recovery_gates(
     assert not (root / "rm.args").exists()
     report = (root / "report").read_text().strip()
     if switched:
+        assert (root / "current").read_text() == "old"
         assert report == "9:false:true:false"
         assert "start noyra" in (root / "service.log").read_text()
     else:
@@ -263,7 +277,7 @@ else
   [[ "$(stat -c %d "$point")" == "$(stat -c %d "$root")" ]] || exit 92
 fi
 status=0
-bash -c "$handler" installer-cleanup-native "$root" "$trigger" real normal true true false \
+bash -c "$handler" cleanup-native "$root" "$trigger" real normal true true false true false \
   || status=$?
 if [[ -f "$foreign/keep" ]]; then payload=present; else payload=missing; fi
 printf 'native-handler-status=%s; payload=%s\n' "$status" "$payload"
@@ -300,3 +314,50 @@ printf 'native-private-mount-preserved\n'
     assert (root / "releases/failed-release/runtime").read_bytes() == b"disposable-new-code"
     assert (root / "report").read_text().strip() == "1:true:false:false"
     assert_subject_retained(root)
+
+
+@pytest.mark.parametrize("trigger", ["error", "explicit-exit"])
+@pytest.mark.parametrize(("verified", "completed"), [(True, True), (False, True), (True, False)])
+def test_switched_incompatible_schema_never_restores_old_pointer(
+    tmp_path: Path, trigger: str, verified: bool, completed: bool
+) -> None:
+    root = workspace(tmp_path, spaced=True)
+    result = invoke(
+        root,
+        trigger=trigger,
+        switched=True,
+        compatible=False,
+        backup_verified=verified,
+        migration_completed=completed,
+    )
+    assert result.returncode == 9, result.stderr
+    assert (root / "current").read_text() == "failed-release"
+    assert (root / "service.log").read_text().splitlines() == ["stop noyra"]
+    assert (root / "report").read_text().strip() == "9:false:true:true"
+    checks = [str(root / "releases/old")]
+    if verified and completed:
+        checks.append(str(root / "releases/failed-release"))
+    assert (root / "schema.log").read_text().splitlines() == checks
+    assert ("Migrated data matches" in result.stderr) == (verified and completed)
+    assert (root / "releases/failed-release/runtime").is_file()
+    assert_subject_retained(root)
+
+
+@pytest.mark.parametrize("trigger", ["error", "explicit-exit"])
+@pytest.mark.parametrize("switched", [True, False])
+def test_database_disappearing_during_migration_retains_both_releases(
+    tmp_path: Path, trigger: str, switched: bool
+) -> None:
+    root = workspace(tmp_path)
+    (root / "data/noyra.sqlite3").rename(root / "data/unavailable")
+    result = invoke(root, trigger=trigger, switched=switched)
+    assert result.returncode == 9, result.stderr
+    assert (root / "current").read_text() == ("failed-release" if switched else "old")
+    log = root / "service.log"
+    assert not log.exists() or "start noyra" not in log.read_text()
+    assert (root / "report").read_text().strip().endswith(":true")
+    assert not (root / "rm.args").exists()
+    assert (root / "releases/failed-release/runtime").is_file()
+    assert (root / "data/unavailable").read_bytes() == b"synthetic-data-do-not-delete"
+    assert (root / "encrypted-backup").read_bytes() == b"synthetic-backup-do-not-delete"
+    assert (root / "releases/old/runtime").read_bytes() == b"old-code"

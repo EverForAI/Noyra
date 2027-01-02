@@ -57,6 +57,22 @@ test("wallet amounts retain exact values across zero and maximum precision", () 
   assert.ok(!sandbox.walletAmount("1e18", "eth").includes("ETH"));
 });
 
+test("a failed task never proves readiness even if its target is now selected", () => {
+  const { sandbox, nodes } = context({
+    upgradeCheckResult: null, upgradeStatusAvailable: true, upgradeTaskId: null,
+    errorText: () => "未通过", upgradeConfirmedTarget: null,
+  });
+  vm.runInContext(functionsBetween("let upgradeTaskMismatchSince = null;", "async function loadUpgradeCheck("), sandbox);
+  const task = { status: "failed", phase: "failed", target_sha: "a".repeat(40) };
+  sandbox.renderUpgradeStatus(task, task.target_sha);
+  assert.match(nodes.get("#upgrade-status-label").textContent, /历史任务失败/);
+  assert.match(nodes.get("#upgrade-status").textContent, /单独核对服务就绪/);
+  for (const sha of [null, "b".repeat(40)]) {
+    sandbox.renderUpgradeStatus(task, sha);
+    assert.equal(nodes.get("#upgrade-status-label").textContent, "升级失败");
+  }
+});
+
 test("upgrade polling preserves the readiness outcome after refreshing version metadata", async () => {
   const result = { task_id: "task-1", status: "completed", phase: "installed_not_verified" };
   const { sandbox, nodes } = context({

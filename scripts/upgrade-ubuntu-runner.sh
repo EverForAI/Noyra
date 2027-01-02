@@ -459,7 +459,11 @@ git -C "$SOURCE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
 }
 remote_url="$(git -C "$SOURCE_DIR" remote get-url origin 2>/dev/null || true)"
 [[ "$remote_url" == "$REMOTE_URL" ]] || { error_code=upgrade_unavailable; exit 1; }
-[[ -z "$(git -C "$SOURCE_DIR" status --porcelain --untracked-files=all 2>/dev/null || true)" ]] || {
+source_status="$(git --no-optional-locks -C "$SOURCE_DIR" status --porcelain --untracked-files=all 2>/dev/null)" || {
+  error_code=upgrade_unavailable
+  exit 1
+}
+[[ -z "$source_status" ]] || {
   error_code=upgrade_source_dirty
   exit 1
 }
@@ -474,7 +478,11 @@ git -C "$SOURCE_DIR" checkout --quiet --detach "$target_sha" >/dev/null 2>&1 || 
   error_code=upgrade_unavailable
   exit 1
 }
-[[ -z "$(git -C "$SOURCE_DIR" status --porcelain --untracked-files=all 2>/dev/null || true)" ]] || {
+source_status="$(git --no-optional-locks -C "$SOURCE_DIR" status --porcelain --untracked-files=all 2>/dev/null)" || {
+  error_code=upgrade_unavailable
+  exit 1
+}
+[[ -z "$source_status" ]] || {
   error_code=upgrade_source_dirty
   exit 1
 }
